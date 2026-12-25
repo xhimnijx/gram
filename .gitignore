@@ -1,0 +1,5 @@
+/target/
+artifacts/
+/.phase1/
+/tools/
+*.log

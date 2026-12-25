@@ -1,0 +1,12 @@
+[package]
+name = "gram-vectors"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+gram-note = { path = "../../core/gram-note" }
+gram-state = { path = "../../core/gram-state" }
+gram-tx = { path = "../../core/gram-tx" }
+gram-types = { path = "../../core/gram-types" }
+serde_json = "1.0"

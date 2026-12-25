@@ -1,0 +1,12 @@
+[package]
+name = "gram-state"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+gram-codec = { path = "../gram-codec" }
+gram-note = { path = "../gram-note" }
+gram-tx = { path = "../gram-tx" }
+gram-types = { path = "../gram-types" }
+sha2 = "0.10"

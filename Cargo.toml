@@ -5,7 +5,16 @@ edition = "2021"
 publish = false
 
 [workspace]
-members = ["methods", "relation"]
+members = [
+    "methods",
+    "relation",
+    "core/gram-types",
+    "core/gram-codec",
+    "core/gram-note",
+    "core/gram-tx",
+    "core/gram-state",
+    "spec/vector-generator",
+]
 
 [dependencies]
 gram-phase1-relation = { path = "relation" }

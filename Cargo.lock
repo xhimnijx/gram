@@ -978,6 +978,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "gram-codec"
+version = "0.1.0"
+
+[[package]]
+name = "gram-note"
+version = "0.1.0"
+dependencies = [
+ "gram-types",
+ "hmac",
+ "sha2",
+]
+
+[[package]]
 name = "gram-phase1"
 version = "0.1.0"
 dependencies = [
@@ -1003,6 +1016,45 @@ version = "0.1.0"
 dependencies = [
  "hmac",
  "sha2",
+]
+
+[[package]]
+name = "gram-state"
+version = "0.1.0"
+dependencies = [
+ "gram-codec",
+ "gram-note",
+ "gram-tx",
+ "gram-types",
+ "sha2",
+]
+
+[[package]]
+name = "gram-tx"
+version = "0.1.0"
+dependencies = [
+ "gram-codec",
+ "gram-types",
+ "sha2",
+]
+
+[[package]]
+name = "gram-types"
+version = "0.1.0"
+dependencies = [
+ "gram-codec",
+ "sha2",
+]
+
+[[package]]
+name = "gram-vectors"
+version = "0.1.0"
+dependencies = [
+ "gram-note",
+ "gram-state",
+ "gram-tx",
+ "gram-types",
+ "serde_json",
 ]
 
 [[package]]

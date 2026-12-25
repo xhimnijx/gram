@@ -1,0 +1,13 @@
+[package]
+name = "gram-wallet"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+gram-crypto = { path = "../gram-crypto", default-features = false, features = ["wallet"] }
+gram-note = { path = "../gram-note" }
+gram-tx = { path = "../gram-tx" }
+gram-types = { path = "../gram-types" }
+gram-codec = { path = "../gram-codec" }
+getrandom = "=0.3.4"

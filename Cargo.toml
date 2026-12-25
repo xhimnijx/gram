@@ -13,6 +13,8 @@ members = [
     "core/gram-note",
     "core/gram-tx",
     "core/gram-state",
+    "core/gram-crypto",
+    "core/gram-wallet",
     "spec/vector-generator",
 ]
 

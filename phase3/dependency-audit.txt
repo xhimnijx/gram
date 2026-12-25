@@ -1,0 +1,21 @@
+Phase 3 dependency audit (Cargo tree, normal+build edges)
+
+gram-crypto default features: wallet + ml-dsa
+  Direct: aes-gcm 0.10.3, getrandom 0.3.4, hkdf 0.12.4, hmac 0.12.1,
+          libcrux-ml-dsa 0.0.13, libcrux-ml-kem 0.0.13, sha2 0.10.9.
+  No RISC Zero, RSA, ring, NIST classical EC, Curve25519, Ed25519 or pairing
+  package appears in the full 72-line tree. See tree-crypto.txt.
+
+gram-wallet enables gram-crypto with default-features=false, features=["wallet"].
+  The 73-line tree includes libcrux-ml-kem and symmetric/hash crates.
+  libcrux-ml-dsa is absent; there is no user spend signature dependency.
+  No RISC Zero or classical public-key package appears. See tree-wallet.txt.
+
+RUSTSEC-2026-0076 and RUSTSEC-2026-0077 are fixed in libcrux-ml-dsa >= 0.0.8;
+the pinned version is 0.0.13. This is a version/advisory boundary check, not a
+new formal audit or proof of constant-time behaviour.
+
+The KEM implementation is feature-neutral to validator signing. ML-DSA types
+exist only under gram-crypto feature "ml-dsa" and are used in the validator
+module and KAT tests, never in gram-wallet's address derivation, encryption,
+trial decryption or view-key path.

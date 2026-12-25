@@ -11,6 +11,9 @@ use gram_phase1_relation::{
 use risc0_zkvm::{
     default_executor, default_prover, Digest, ExecutorEnv, InnerReceipt, ProverOpts, Receipt,
 };
+use gram_zk_verifier::{
+    expected_claim_digest, verify_canonical, CanonicalProof, MerkleProof as CanonicalMerkleProof,
+};
 use serde::Serialize;
 use sha2::{Digest as Sha2Digest, Sha512};
 
@@ -38,18 +41,8 @@ fn bytes64(label: &[u8]) -> [u8; 64] {
 }
 
 fn test_chain_id() -> [u8; 64] {
-    let mut h = Sha512::new();
-    h.update(b"gram/phase1/v3/test-chain-id");
-    h.update([0u8]);
-    h.update(0u32.to_le_bytes());
-    h.update(b"gram-phase1-public");
-    h.update(1u32.to_le_bytes());
-    h.update(b"public-validator-placeholder");
-    h.update(0u64.to_le_bytes());
-    let digest = h.finalize();
-    let mut out = [0u8; 64];
-    out.copy_from_slice(&digest);
-    out
+    let keys = [[0x31u8; 2592]; 4];
+    gram_types::derive_chain_id(0, b"gram-phase4-visibility", &keys, 0)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -226,10 +219,7 @@ fn prove_scenario(scenario: Scenario, hashfn: &str) -> Result<ProofReport, Strin
     let prove_ms = started.elapsed().as_millis();
     let stats = info.stats;
     let receipt = info.receipt;
-    let journal: Vec<u8> = receipt
-        .journal
-        .decode()
-        .map_err(|e| format!("journal decode: {e:?}"))?;
+    let journal: Vec<u8> = receipt.journal.bytes.clone();
     let journal_matches_expected = journal == expected.statement;
     let started = Instant::now();
     let verify_result = verify_only_succinct(&receipt, GRAM_PHASE1_GUEST_ID);
@@ -264,6 +254,30 @@ fn prove_scenario(scenario: Scenario, hashfn: &str) -> Result<ProofReport, Strin
         ),
     )
     .map_err(|e| format!("write cycles: {e}"))?;
+    // Receipt-to-canonical converter. This is in the isolated prover binary,
+    // never in the node or consensus crates.
+    let succinct = receipt
+        .inner
+        .succinct()
+        .map_err(|e| format!("not succinct: {e}"))?;
+    let canonical = CanonicalProof {
+        seal: succinct.seal.clone().into_boxed_slice(),
+        control_id: succinct.control_id,
+        claim_digest: expected_claim_digest(GRAM_PHASE1_GUEST_ID, &expected.statement),
+        control_inclusion_proof: CanonicalMerkleProof {
+            index: succinct.control_inclusion_proof.index,
+            digests: succinct.control_inclusion_proof.digests.clone(),
+        },
+    }
+    .encode()
+    .map_err(|e| format!("canonical encode: {e}"))?;
+    if canonical.len() != 223_007 {
+        return Err(format!("canonical proof length {}", canonical.len()));
+    }
+    verify_canonical(GRAM_PHASE1_GUEST_ID, &expected.statement, &canonical)
+        .map_err(|e| format!("canonical verify: {e}"))?;
+    fs::write(format!("artifacts/canonical-{name}.bin"), &canonical)
+        .map_err(|e| format!("write canonical: {e}"))?;
 
     Ok(ProofReport {
         scenario: name,
@@ -403,10 +417,7 @@ fn run_cycles() -> Result<(), String> {
         let info = default_executor()
             .execute(env, GRAM_PHASE1_GUEST_ELF)
             .map_err(|e| format!("execute: {e:#}"))?;
-        let journal: Vec<u8> = info
-            .journal
-            .decode()
-            .map_err(|e| format!("journal decode: {e:?}"))?;
+        let journal: Vec<u8> = info.journal.bytes.clone();
         let cycles = info.cycles();
         counts.push((name, cycles));
         println!("scenario={name} guard_cycles={cycles} segments={} journal_matches={}", info.segments.len(), journal == expected.statement);

@@ -15,12 +15,16 @@ members = [
     "core/gram-state",
     "core/gram-crypto",
     "core/gram-wallet",
+    "gram-zk-verifier",
     "spec/vector-generator",
 ]
 
 [dependencies]
 gram-phase1-relation = { path = "relation" }
 gram-phase1-methods = { path = "methods" }
+gram-types = { path = "core/gram-types" }
+gram-tx = { path = "core/gram-tx" }
+gram-zk-verifier = { path = "gram-zk-verifier" }
 bincode = "1.3"
 risc0-zkvm = { version = "=3.2.0", default-features = false, features = ["client", "disable-dev-mode"] }
 serde = { version = "1.0", features = ["derive"] }

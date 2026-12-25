@@ -1,0 +1,14 @@
+﻿risc0-zkvm-platform v2.2.3
+├── risc0-binfmt v3.0.6
+│   └── risc0-binfmt feature "std"
+│       └── gram-zk-verifier v0.1.0 (C:\gram-backend-rnd\gram-zk-verifier)
+│           └── gram-zk-verifier feature "default" (command-line)
+└── risc0-zkp v3.0.6
+    ├── risc0-binfmt v3.0.6 (*)
+    └── risc0-circuit-recursion v4.2.0
+        └── risc0-circuit-recursion feature "std"
+            └── gram-zk-verifier v0.1.0 (C:\gram-backend-rnd\gram-zk-verifier) (*)
+    └── risc0-zkp feature "std"
+        └── gram-zk-verifier v0.1.0 (C:\gram-backend-rnd\gram-zk-verifier) (*)
+        ├── risc0-binfmt feature "std" (*)
+        └── risc0-circuit-recursion feature "std" (*)

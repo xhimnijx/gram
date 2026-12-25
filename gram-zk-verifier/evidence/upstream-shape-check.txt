@@ -1,0 +1,11 @@
+﻿params digest parity: d6f799c1857ba2e9471f6eaae59ddea2e2763c2cc9489429ae4ef10b073dd5c2
+claim digest parity: b98e53acd8e4be32fd4c91d26f87d4f35c0747f4747d08e8900ff8ab872a53c6
+upstream decoded gram-zk-verifier bincode bytes: OK (649 bytes)
+bincode reserialization byte-for-byte identical: OK
+upstream decoded claim digest parity: OK
+direct verifier invalid-seal error: invalid receipt format
+upstream verifier invalid-seal error: invalid receipt format
+invalid-seal error parity: OK
+CROSS-CHECK PASSED (structurally invalid seal parity)
+upstream unmodified verifier accepts public v3.2.0 succinct receipt: OK
+gram-zk-verifier accepts same receipt and image ID: OK

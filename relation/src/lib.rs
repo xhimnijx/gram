@@ -8,7 +8,7 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha512};
 
 pub const DEPTH: usize = 32;
-pub const STATEMENT_TAG: &[u8] = b"gram/phase1/v3/statement";
+pub const STATEMENT_TAG: &[u8] = b"gram/v0/statement";
 pub const WITNESS_MAGIC: &[u8; 8] = b"GRAMP1\x00\x03";
 pub const CT_LEN: usize = 1852;
 pub const MAX_FEE: u64 = u32::MAX as u64;
@@ -82,19 +82,19 @@ fn hash_parts(tag: &[u8], parts: &[&[u8]]) -> Hash {
 }
 
 pub fn h_spend(g: &Hash, sk: &[u8; 32]) -> Hash {
-    hash_parts(b"gram/phase1/v3/spend", &[g, sk])
+    hash_parts(b"gram/v0/spend", &[g, sk])
 }
 
 pub fn h_nfpk(g: &Hash, nk: &[u8; 32]) -> Hash {
-    hash_parts(b"gram/phase1/v3/nfpk", &[g, nk])
+    hash_parts(b"gram/v0/nfpk", &[g, nk])
 }
 
 pub fn h_ek(g: &Hash, ek: &[u8]) -> Hash {
-    hash_parts(b"gram/phase1/v3/ek", &[g, ek])
+    hash_parts(b"gram/v0/ek", &[g, ek])
 }
 
 pub fn address_from_ak(g: &Hash, ak: &Hash, nfpk: &Hash, h_ek: &Hash) -> Hash {
-    hash_parts(b"gram/phase1/v3/address", &[g, ak, nfpk, h_ek])
+    hash_parts(b"gram/v0/address", &[g, ak, nfpk, h_ek])
 }
 
 pub fn derive_address(g: &Hash, sk: &[u8; 32], nk: &[u8; 32], h_ek: &Hash) -> Hash {
@@ -113,7 +113,7 @@ pub fn note_commitment(
     rcm: &[u8; 32],
 ) -> Hash {
     hash_parts(
-        b"gram/phase1/v3/note",
+        b"gram/v0/note",
         &[
             g,
             &[version],
@@ -127,20 +127,20 @@ pub fn note_commitment(
 }
 
 pub fn h_leaf(g: &Hash, commitment: &Hash) -> Hash {
-    hash_parts(b"gram/phase1/v3/leaf", &[g, commitment])
+    hash_parts(b"gram/v0/leaf", &[g, commitment])
 }
 
 pub fn h_node(g: &Hash, level: u8, left: &Hash, right: &Hash) -> Hash {
-    hash_parts(b"gram/phase1/v3/node", &[g, &[level], left, right])
+    hash_parts(b"gram/v0/node", &[g, &[level], left, right])
 }
 
 pub fn h_ct(g: &Hash, index: u8, ciphertext: &[u8]) -> Hash {
-    hash_parts(b"gram/phase1/v3/ct", &[g, &[index], ciphertext])
+    hash_parts(b"gram/v0/ct", &[g, &[index], ciphertext])
 }
 
 fn prf_nf(g: &Hash, nk: &[u8; 32], commitment: &Hash) -> Hash {
     let mut mac: Hmac<Sha512> = Hmac::new_from_slice(nk).expect("HMAC accepts any key length");
-    mac.update(b"gram/phase1/v3/nf");
+    mac.update(b"gram/v0/nf");
     mac.update(&[0u8]);
     mac.update(g);
     mac.update(commitment);
@@ -152,7 +152,7 @@ fn prf_nf(g: &Hash, nk: &[u8; 32], commitment: &Hash) -> Hash {
 
 pub fn empty_roots(g: &Hash) -> [Hash; DEPTH + 1] {
     let mut roots = [[0u8; 64]; DEPTH + 1];
-    roots[0] = h_leaf(g, &[0u8; 64]);
+    roots[0] = hash_parts(b"gram/v0/empty-leaf", &[g]);
     for level in 0..DEPTH {
         roots[level + 1] = h_node(g, level as u8, &roots[level], &roots[level]);
     }

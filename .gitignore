@@ -1,4 +1,5 @@
 /target/
+/gram-zk-verifier/target/
 artifacts/
 /.phase1/
 /tools/

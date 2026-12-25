@@ -1,0 +1,4 @@
+﻿Command: PowerShell Select-String -Path Cargo.lock -Pattern <classical/prover-only package pattern>
+This scans every [[package]] name in Cargo.lock, including all-target/dev resolution entries.
+Cargo.lock blocks=107; unique names=99
+NO MATCHES: risc0-circuit-rv32im, risc0-circuit-keccak, risc0-circuit-recursion-{sys,zkrs,control-zkrs}, risc0-sys, risc0-groth16{,-sys}, risc0-zkvm, risc0-build, ark-*, rsa, rzup, bonsai*, prost, gdbstub*, circom-witnesscalc, wtns-file

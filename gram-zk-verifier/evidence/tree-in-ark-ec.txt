@@ -1,0 +1,3 @@
+﻿$ CARGO_BUILD_JOBS=2 cargo +stable-x86_64-pc-windows-gnu tree -i ark-ec --offline
+error: package ID specification `ark-ec` did not match any packages
+exit=101

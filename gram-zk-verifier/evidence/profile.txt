@@ -1,0 +1,11 @@
+﻿risc0-zkvm pinned expected: 3.2.0 (tag v3.2.0, 31f6d18c3aac6032f2d1730f9886af3c2724ad6d)
+accepted inner receipt: Succinct only
+hashfn: poseidon2
+recursion po2: 18
+allowed-control Merkle depth: 8
+control_root: 361e9e5b78c94f38bce5bb51b4c8c0464ade2e6b1a57500bb857a33443d0d775
+inner_control_root: none (defaults to control_root)
+proof_system_info: RISC0_STARK:v1__
+circuit_info: RECURSION:rev1v1
+verifier_parameters digest: d6f799c1857ba2e9471f6eaae59ddea2e2763c2cc9489429ae4ef10b073dd5c2
+max bincode receipt bytes: 2097152

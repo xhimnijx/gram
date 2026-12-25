@@ -1,0 +1,5 @@
+﻿$ CARGO_BUILD_JOBS=2 cargo +stable-x86_64-pc-windows-gnu tree -i rsa --offline
+error: package ID specification `rsa` did not match any packages
+System.Management.Automation.RemoteException
+help: a package with a similar name exists: `rmp`
+exit=101

@@ -1,0 +1,4 @@
+﻿$ CARGO_BUILD_JOBS=2 cargo +stable-x86_64-pc-windows-gnu tree -i rsa --locked --offline
+error: package ID specification `rsa` did not match any packages
+help: a package with a similar name exists: `borsh`
+exit=101

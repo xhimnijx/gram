@@ -1,0 +1,15 @@
+﻿params digest parity: d6f799c1857ba2e9471f6eaae59ddea2e2763c2cc9489429ae4ef10b073dd5c2
+claim digest parity: f20632f630c0a7e35d56d46f884f69d357c23157f9bac0fa24285bbe3c9b53ab
+zkverify-v3.2.0-succinct_16: upstream claim digest parity: db8db829c0296049c9195eb2845af5b449ef8c2f51e8f329cde7b8a86754883f
+zkverify-v3.2.0-succinct_16: upstream bincode bytes=223242 cbor bytes=278927 seal words=55667
+zkverify-v3.2.0-succinct_16: canonical bytes=223007 canonical_sha256=bc2ddbac68a3298ac397aa557337c3834fccead02923cdd462952cce2b76e324
+zkverify-v3.2.0-succinct_16: upstream unmodified verifier accepts receipt: OK
+zkverify-v3.2.0-succinct_16: gram canonical verifier accepts converted proof: OK
+zkverify-v3.2.0-succinct_16: wrote canonical proof/statement under C:\gram-backend-rnd\research\canonical-artifacts
+zkverify-v3.2.0-succinct_22: upstream claim digest parity: 5e2f7b36476fceb46b9ebb46fd79063cc67538d1de18a5710955021d8d80e564
+zkverify-v3.2.0-succinct_22: upstream bincode bytes=223242 cbor bytes=278925 seal words=55667
+zkverify-v3.2.0-succinct_22: canonical bytes=223007 canonical_sha256=ac03802e9640124c5a8f212f9c797b7bb04bac269cf41670dbbb33b8f6958aaf
+zkverify-v3.2.0-succinct_22: upstream unmodified verifier accepts receipt: OK
+zkverify-v3.2.0-succinct_22: gram canonical verifier accepts converted proof: OK
+zkverify-v3.2.0-succinct_22: wrote canonical proof/statement under C:\gram-backend-rnd\research\canonical-artifacts
+CROSS-CHECK PASSED (upstream vs hardened canonical verifier)

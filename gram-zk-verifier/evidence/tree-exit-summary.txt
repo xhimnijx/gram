@@ -1,0 +1,8 @@
+﻿cargo tree --offline: exit=0
+cargo tree -i risc0-groth16: exit=101; error: package ID specification `risc0-groth16` did not match any packages
+cargo tree -i ark-groth16: exit=101; error: package ID specification `ark-groth16` did not match any packages
+cargo tree -i ark-bn254: exit=101; error: package ID specification `ark-bn254` did not match any packages
+cargo tree -i ark-ec: exit=101; error: package ID specification `ark-ec` did not match any packages
+cargo tree -i ark-snark: exit=101; error: package ID specification `ark-snark` did not match any packages
+cargo tree -i rsa: exit=101; error: package ID specification `rsa` did not match any packages
+cargo tree -i rzup: exit=101; error: package ID specification `rzup` did not match any packages

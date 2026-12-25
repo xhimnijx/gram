@@ -1,0 +1,30 @@
+[package]
+name = "gram-zk-verifier"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+description = "Standalone RISC Zero v3.2.0 succinct-receipt verifier prototype without Groth16/EC/RSA dependencies"
+
+[dependencies]
+bytemuck = { version = "=1.25.2", features = ["extern_crate_alloc"] }
+hex = "=0.4.3"
+risc0-binfmt = { version = "=3.0.6", default-features = false, features = ["std"] }
+risc0-circuit-recursion = { version = "=4.2.0", default-features = false, features = ["std"] }
+risc0-core = { version = "=3.0.2", default-features = false }
+risc0-zkp = { version = "=3.0.6", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# Fixture-only decoding of the public upstream CBOR receipts. Neither crate is
+# linked into the verifier library or the consensus proof path.
+ciborium = "=0.2.2"
+serde = { version = "=1.0.230", features = ["derive"] }
+
+# The host-side `risc0-zkvm-platform` syscall stub is only needed to link the
+# GNU/MinGW COFF objects produced on Windows. Linux ELF dead-code elimination
+# drops the unreachable host stub, so Linux does not enable this feature.
+[target.'cfg(all(windows, target_env = "gnu"))'.dependencies]
+risc0-zkvm-platform = { version = "=2.2.3", default-features = false, features = ["export-syscalls"] }
+
+[profile.dev]
+opt-level = 1

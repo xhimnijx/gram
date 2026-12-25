@@ -1,0 +1,4 @@
+﻿$ CARGO_BUILD_JOBS=2 cargo +stable-x86_64-pc-windows-gnu tree -i risc0-zkvm --locked --offline
+error: package ID specification `risc0-zkvm` did not match any packages
+help: a package with a similar name exists: `risc0-zkp`
+exit=101

@@ -1,0 +1,3 @@
+﻿decoded: InnerReceipt::Succinct; seal=55667 words (222668 bytes); hashfn=poseidon2; journal=8 bytes
+journal SHA-256: 539e3f93da712abc9c666649f08f3d45bbd9e4b21edae0dceecb14f37e82ce20 (8 bytes)
+VERIFIED: image_id=d4159abd977c0f1f166404b689ebeef76a1d748fb3ddd8ae0fe35e55966fadfa journal_bytes=8

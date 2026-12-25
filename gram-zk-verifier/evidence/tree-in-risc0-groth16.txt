@@ -1,0 +1,3 @@
+﻿$ CARGO_BUILD_JOBS=2 cargo +stable-x86_64-pc-windows-gnu tree -i risc0-groth16 --offline
+error: package ID specification `risc0-groth16` did not match any packages
+exit=101

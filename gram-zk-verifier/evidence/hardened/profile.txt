@@ -1,0 +1,15 @@
+﻿risc0-zkvm pinned: 3.2.0 (tag v3.2.0, 31f6d18c3aac6032f2d1730f9886af3c2724ad6d)
+gram canonical format version: 1
+hash profile id: 1 (Poseidon2 over BabyBear)
+magic: "GRAMZKP\0"
+accepted proof: canonical v1, Poseidon2 succinct only
+recursion po2: 18
+seal words: 55667
+canonical proof bytes: 223007
+max canonical proof bytes: 524288
+control_root: 361e9e5b78c94f38bce5bb51b4c8c0464ade2e6b1a57500bb857a33443d0d775
+inner_control_root: none (defaults to control_root)
+allowed-control Merkle depth: 8
+pinned verifier_parameters digest: d6f799c1857ba2e9471f6eaae59ddea2e2763c2cc9489429ae4ef10b073dd5c2
+statement binding: exact byte slice supplied by caller
+metadata carried on wire: none

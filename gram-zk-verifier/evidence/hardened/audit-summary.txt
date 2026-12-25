@@ -1,0 +1,32 @@
+﻿Hardened gram-zk-verifier dependency audit (2026-12-25 follow-up)
+Commands were run in C:\gram-backend-rnd\gram-zk-verifier with CARGO_BUILD_JOBS=2.
+
+cargo tree --locked --offline (includes dev-dependencies): exit=0
+unique all-edge package specs (includes dev): 74
+cargo tree --locked --offline --edges normal,build (consensus/library graph, no dev): exit=0
+unique production package specs (normal+build): 68
+unique Linux-target production package specs (normal+build): 68
+
+cargo tree -i risc0-groth16 --locked --offline: error: package ID specification `risc0-groth16` did not match any packages | exit=101
+cargo tree -i ark-bn254 --locked --offline: error: package ID specification `ark-bn254` did not match any packages | exit=101
+cargo tree -i ark-ec --locked --offline: error: package ID specification `ark-ec` did not match any packages | exit=101
+cargo tree -i rsa --locked --offline: error: package ID specification `rsa` did not match any packages | exit=101
+cargo tree -i rzup --locked --offline: error: package ID specification `rzup` did not match any packages | exit=101
+cargo tree -i risc0-zkvm --locked --offline: error: package ID specification `risc0-zkvm` did not match any packages | exit=101
+
+Production (normal+build) risc0 packages and active features:
+risc0-binfmt v3.0.6 [std]
+risc0-circuit-recursion v4.2.0 [std]
+risc0-core v3.0.2 []
+risc0-zkp v3.0.6 [std]
+risc0-zkvm-platform v2.2.3 [export-syscalls]
+
+Production tree forbidden/production-codec scan:
+NO MATCHES for risc0-groth16, ark-*, rsa, rzup, risc0-zkvm, risc0-build, risc0-circuit-rv32im, bonsai, bincode, ciborium, serde_json, rmp-serde.
+Cargo.lock extended classical/prover-only scan: NO MATCHES (see lockfile-prover-only-scan.txt).
+
+Target gating for risc0-zkvm-platform/export-syscalls:
+  Windows GNU feature query: export-syscalls edge present.
+  Linux feature query: NO export-syscalls feature edge.
+  Linux target check (library, binary, tests): PASS; see linux-target-check.txt.
+  Linux check is a cross-target cargo check on the Windows host; no Linux linker/runtime was available.

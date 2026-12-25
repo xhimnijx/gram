@@ -1,0 +1,25 @@
+﻿cargo tree --offline: exit=0
+cargo tree -i risc0-groth16: exit=101; error: package ID specification `risc0-groth16` did not match any packages
+cargo tree -i ark-groth16: exit=101; error: package ID specification `ark-groth16` did not match any packages
+cargo tree -i ark-bn254: exit=101; error: package ID specification `ark-bn254` did not match any packages
+cargo tree -i ark-ec: exit=101; error: package ID specification `ark-ec` did not match any packages
+cargo tree -i ark-snark: exit=101; error: package ID specification `ark-snark` did not match any packages
+cargo tree -i rsa: exit=101; error: package ID specification `rsa` did not match any packages
+cargo tree -i rzup: exit=101; error: package ID specification `rzup` did not match any packages
+unique resolved packages: 83
+--- risc0 packages and active features ---
+risc0-binfmt v3.0.6 [std]
+risc0-circuit-recursion v4.2.0 [std]
+risc0-core v3.0.2 []
+risc0-zkp v3.0.6 [std]
+risc0-zkvm-platform v2.2.3 [export-syscalls]
+--- full-tree forbidden-substring scan ---
+NO MATCHES in full enabled tree
+--- lockfile forbidden-package scan ---
+NO MATCHES: risc0-groth16, ark-*, rsa, rzup, risc0-zkvm, risc0-build, bonsai-sdk
+--- lockfile risc0 package names ---
+name = "risc0-binfmt"
+name = "risc0-circuit-recursion"
+name = "risc0-core"
+name = "risc0-zkp"
+name = "risc0-zkvm-platform"

@@ -1,0 +1,3 @@
+﻿decoded: InnerReceipt::Succinct; seal=55667 words (222668 bytes); hashfn=poseidon2; journal=8 bytes
+journal SHA-256: 539e3f93da712abc9c666649f08f3d45bbd9e4b21edae0dceecb14f37e82ce20 (8 bytes)
+REJECTED (verifier): claim digest does not match the expected digest db8db829c0296049c9195eb2845af5b449ef8c2f51e8f329cde7b8a86754883f; expected 413ac85f21c51037179a706ea43e5e03b4719a6a2fd37166eddef1547d2d3c5e

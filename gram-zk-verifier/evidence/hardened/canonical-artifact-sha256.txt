@@ -1,0 +1,4 @@
+﻿Canonical v1 proof artifacts converted from the genuine public RISC Zero v3.2.0 fixtures.
+Each proof is 223,007 bytes. Each statement is 8 bytes.
+bc2ddbac68a3298ac397aa557337c3834fccead02923cdd462952cce2b76e324  zkverify-v3.2.0-succinct_16.proof.bin
+ac03802e9640124c5a8f212f9c797b7bb04bac269cf41670dbbb33b8f6958aaf  zkverify-v3.2.0-succinct_22.proof.bin

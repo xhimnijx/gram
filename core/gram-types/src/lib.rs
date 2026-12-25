@@ -17,11 +17,14 @@ pub const ANCHOR_WINDOW: u64 = 2_000;
 pub const MIN_FEE: u64 = 1;
 pub const MAX_FEE: u64 = u32::MAX as u64;
 pub const CIPHERTEXT_LEN: usize = 1_852;
-pub const STATEMENT_DOMAIN: &[u8] = b"gram/phase1/v3/statement";
+pub const ML_DSA_87_PUBLIC_KEY_LEN: usize = 2_592;
+pub const VALIDATOR_ID_LEN: usize = 64;
+pub const STATEMENT_DOMAIN: &[u8] = b"gram/v0/statement";
 /// Includes the fixed domain tag and NUL separator.
-pub const STATEMENT_LEN: usize = 554;
+pub const STATEMENT_LEN: usize = 547;
 
 pub const DOMAIN_CHAIN_ID: &str = "gram/v0/chainid";
+pub const DOMAIN_VALIDATOR_ID: &str = "gram/v0/validator-id";
 pub const DOMAIN_SPEND: &str = "gram/v0/spend";
 pub const DOMAIN_NFPK: &str = "gram/v0/nfpk";
 pub const DOMAIN_EK: &str = "gram/v0/ek";
@@ -49,12 +52,20 @@ pub fn hash_tagged(tag: &str, parts: &[&[u8]]) -> Hash {
     out
 }
 
-/// Pre-state chain ID. All fields use the canonical codec and no note,
-/// address, commitment, empty tree leaf or genesis block hash enters here.
+/// Validator identity used in the chain-ID preimage. The raw ML-DSA-87 key is
+/// never a 32-byte application digest or an on-chain g field.
+pub fn validator_id(raw_public_key: &[u8; ML_DSA_87_PUBLIC_KEY_LEN]) -> Hash {
+    hash_tagged(DOMAIN_VALIDATOR_ID, &[raw_public_key])
+}
+
+/// Pre-state chain ID. The validator entries in the encoded preimage are
+/// 64-byte SHA-512 validator IDs derived from raw 2,592-byte ML-DSA-87
+/// public keys. No note, address, commitment, empty tree leaf or genesis
+/// block hash enters here.
 pub fn derive_chain_id(
     protocol_version: u32,
     network_label: &[u8],
-    genesis_validator_pubkeys: &[[u8; 32]],
+    genesis_validator_pubkeys: &[[u8; ML_DSA_87_PUBLIC_KEY_LEN]],
     genesis_nonce: u64,
 ) -> Hash {
     let mut e = Encoder::new();
@@ -63,7 +74,7 @@ pub fn derive_chain_id(
     let count = u32::try_from(genesis_validator_pubkeys.len()).expect("validator count fits u32");
     e.put_u32(count);
     for key in genesis_validator_pubkeys {
-        e.put_fixed(key);
+        e.put_fixed(&validator_id(key));
     }
     e.put_u64(genesis_nonce);
     let encoded = e.finish();
@@ -85,7 +96,7 @@ mod tests {
 
     #[test]
     fn chain_id_is_domain_separated_and_pre_state_only() {
-        let keys = [[7u8; 32]; 4];
+        let keys = [[7u8; ML_DSA_87_PUBLIC_KEY_LEN]; 4];
         let a = derive_chain_id(0, b"gram-test", &keys, 99);
         let b = derive_chain_id(0, b"gram-test", &keys, 99);
         let c = derive_chain_id(0, b"gram-test", &keys, 100);
@@ -99,7 +110,7 @@ mod tests {
             e.put_bytes(b"gram-test");
             e.put_u32(4);
             for key in keys {
-                e.put_fixed(&key);
+                e.put_fixed(&validator_id(&key));
             }
             e.put_u64(99);
             e.finish()
@@ -107,7 +118,7 @@ mod tests {
     }
 
     #[test]
-    fn statement_domain_framing_is_the_exact_554_byte_layout() {
+    fn statement_domain_framing_is_the_exact_v0_byte_layout() {
         let body = 64 + 1 + 64 + 8 + 8 + 128 + 256;
         assert_eq!(STATEMENT_DOMAIN.len() + 1 + body, STATEMENT_LEN);
     }

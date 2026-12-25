@@ -54,7 +54,7 @@ impl std::error::Error for ProofVerifyError {}
 
 /// Backend-neutral integration boundary for Track B.
 ///
-/// A verifier MUST accept only the exact 554-byte canonical statement produced
+/// A verifier MUST accept only the exact 547-byte canonical statement produced
 /// by `Transaction::statement`, reject any other length or layout, verify only
 /// canonical proof bytes, and bind the complete statement and pinned verifier
 /// identity. It MUST NOT trust proof-envelope metadata or accept other receipt
@@ -72,7 +72,7 @@ pub fn h_ct(g: &Hash, output_index: u8, ct: &[u8]) -> Hash {
 }
 
 impl Transaction {
-    /// Versioned proof journal, 554 bytes:
+    /// Versioned proof journal, 547 bytes:
     /// domain || 0x00 || g || version || anchor || valid_until || fee ||
     /// nf1 || nf2 || C1 || Hct1 || C2 || Hct2.
     pub fn statement(&self) -> [u8; STATEMENT_LEN] {
@@ -91,7 +91,7 @@ impl Transaction {
             out.extend_from_slice(&output.commitment);
             out.extend_from_slice(&h_ct(&self.chain_id, j as u8, &output.ciphertext.0));
         }
-        out.try_into().expect("statement layout is exactly 554 bytes")
+        out.try_into().expect("statement layout is exactly 547 bytes")
     }
 
     /// Proof-independent state effect. Ciphertexts are included in full.
@@ -295,17 +295,21 @@ mod tests {
     fn statement_is_exact_layout_and_length() {
         let tx = tx();
         let statement = tx.statement();
-        assert_eq!(statement.len(), 554);
-        assert_eq!(&statement[..24], STATEMENT_DOMAIN);
-        assert_eq!(statement[24], 0);
-        assert_eq!(&statement[25..89], &tx.chain_id);
-        assert_eq!(statement[89], 0);
+        assert_eq!(statement.len(), 547);
+        let prefix = STATEMENT_DOMAIN.len();
+        assert_eq!(&statement[..prefix], STATEMENT_DOMAIN);
+        assert_eq!(statement[prefix], 0);
+        let g_start = prefix + 1;
+        assert_eq!(&statement[g_start..g_start + 64], &tx.chain_id);
+        assert_eq!(statement[g_start + 64], 0);
         let h1 = h_ct(&tx.chain_id, 0, &tx.outputs[0].ciphertext.0);
         let h2 = h_ct(&tx.chain_id, 1, &tx.outputs[1].ciphertext.0);
-        assert_eq!(&statement[298..362], &tx.outputs[0].commitment);
-        assert_eq!(&statement[362..426], &h1);
-        assert_eq!(&statement[426..490], &tx.outputs[1].commitment);
-        assert_eq!(&statement[490..554], &h2);
+        let nf_start = g_start + 64 + 1 + 64 + 8 + 8;
+        let c1 = nf_start + 128;
+        assert_eq!(&statement[c1..c1 + 64], &tx.outputs[0].commitment);
+        assert_eq!(&statement[c1 + 64..c1 + 128], &h1);
+        assert_eq!(&statement[c1 + 128..c1 + 192], &tx.outputs[1].commitment);
+        assert_eq!(&statement[c1 + 192..c1 + 256], &h2);
     }
 
     #[test]
@@ -388,7 +392,7 @@ mod tests {
             let encoded = tx.encode();
             let decoded = Transaction::decode(&encoded).unwrap();
             assert_eq!(decoded, tx);
-            assert_eq!(tx.statement().len(), 554);
+            assert_eq!(tx.statement().len(), 547);
             let mut altered = tx.clone();
             altered.proof.push(0xff);
             assert_eq!(altered.txid(), tx.txid());

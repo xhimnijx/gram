@@ -1,52 +1,56 @@
-    Finished `test` profile [optimized + debuginfo] target(s) in 1.57s
+   Compiling gram-types v0.1.0 (/home/gram/gram/core/gram-types)
+   Compiling gram-tx v0.1.0 (/home/gram/gram/core/gram-tx)
+   Compiling gram-note v0.1.0 (/home/gram/gram/core/gram-note)
+   Compiling gram-state v0.1.0 (/home/gram/gram/core/gram-state)
+    Finished `test` profile [optimized + debuginfo] target(s) in 21.72s
      Running unittests src/lib.rs (target/debug/deps/gram_codec-62e54200c77bed76)
 
 running 3 tests
-test tests::encoder_length_is_not_a_choice ... ok
 test tests::malformed_values_are_rejected_without_alternatives ... ok
+test tests::encoder_length_is_not_a_choice ... ok
 test tests::primitive_roundtrip_is_exact ... ok
 
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
      Running unittests src/lib.rs (target/debug/deps/gram_note-664e5fe3a37ff213)
 
 running 3 tests
-test tests::dummy_is_value_zero_only_and_keeps_nullifier_distribution ... ok
 test tests::address_commitment_and_nullifier_bind_all_parts ... ok
+test tests::dummy_is_value_zero_only_and_keeps_nullifier_distribution ... ok
 test tests::tree_is_append_only_and_paths_recompute_roots ... ok
 
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
 
      Running unittests src/lib.rs (target/debug/deps/gram_state-36849016920c204a)
 
 running 6 tests
 test tests::genesis_chain_id_is_independent_of_allocations ... ok
-test tests::fee_expiry_inclusive_anchor_and_supply_invariant ... ok
 test tests::maximum_fee_is_inclusive_when_supply_can_pay_it ... ok
+test tests::fee_expiry_inclusive_anchor_and_supply_invariant ... ok
 test tests::cumulative_overlay_rejects_duplicate_spend_or_commit_in_a_block ... ok
 test tests::zero_fee_above_max_and_supply_underflow_reject_atomically ... ok
 test tests::anchor_window_clamps_at_genesis_and_retains_exactly_2000_heights ... ok
 
-test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.64s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.22s
 
      Running unittests src/lib.rs (target/debug/deps/gram_tx-67d757782a3d52a6)
 
 running 5 tests
 test tests::codec_roundtrip_is_canonical ... ok
 test tests::statement_is_exact_layout_and_length ... ok
-test tests::mock_is_test_only_and_rejects_wrong_inputs ... ok
 test tests::txid_is_independent_of_proof_bytes_and_statement_is_proof_free ... ok
+test tests::mock_is_test_only_and_rejects_wrong_inputs ... ok
 test tests::deterministic_roundtrip_property_over_256_generated_transactions ... ok
 
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
 
      Running unittests src/lib.rs (target/debug/deps/gram_types-235ac2519729dc53)
 
 running 2 tests
-test tests::statement_domain_framing_is_the_exact_554_byte_layout ... ok
+test tests::statement_domain_framing_is_the_exact_v0_byte_layout ... ok
 test tests::chain_id_is_domain_separated_and_pre_state_only ... ok
 
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
 
    Doc-tests gram_codec
 

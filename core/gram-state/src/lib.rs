@@ -11,14 +11,16 @@ use gram_note::{NoteTree, TreeError};
 use gram_tx::{ProofVerifier, Transaction, TxError};
 use gram_types::{
     derive_chain_id, hash_tagged, Hash, ANCHOR_WINDOW, DOMAIN_STATE_ROOT, PROTOCOL_VERSION,
-    TRANSACTION_VERSION,
+    TRANSACTION_VERSION, ML_DSA_87_PUBLIC_KEY_LEN,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GenesisConfig {
     pub protocol_version: u32,
     pub network_label: Vec<u8>,
-    pub genesis_validator_pubkeys: Vec<[u8; 32]>,
+    /// Raw ML-DSA-87 keys. Their 64-byte SHA-512 validator IDs, not these raw
+    /// keys or 32-byte hashes, are the entries inside the chain-ID preimage.
+    pub genesis_validator_pubkeys: Vec<[u8; ML_DSA_87_PUBLIC_KEY_LEN]>,
     pub genesis_nonce: u64,
 }
 
@@ -202,8 +204,14 @@ impl State {
     }
 
     /// Deterministic public-state digest. It commits to the chain ID, height,
-    /// note/tree state, burn, and the sorted global and spent sets. It is not
-    /// a proof statement and has no consensus authority beyond this model.
+    /// note/tree state, burn, and the sorted global and spent sets.
+    ///
+    /// Scaling boundary: sorting the global commitment and spent-nullifier
+    /// sets is O(N log N) on every call. This is acceptable for Phase 2/3
+    /// testnets and model tests only. A production consensus design must
+    /// replace this whole-set sort with a maintained Merkle/accumulator
+    /// commitment and incremental proofs; this method is not claimed scalable
+    /// or suitable as a mainnet state-root algorithm.
     pub fn state_root(&self) -> Hash {
         let mut e = Encoder::new();
         e.put_fixed(&self.chain_id);
@@ -323,7 +331,7 @@ mod tests {
     #[cfg(test)]
     impl ProofVerifier for AcceptAll {
         fn verify(&self, statement: &[u8], _proof: &[u8]) -> Result<(), ProofVerifyError> {
-            if statement.len() != 554 {
+            if statement.len() != 547 {
                 return Err(ProofVerifyError::InvalidStatementLength {
                     actual: statement.len(),
                 });
@@ -336,7 +344,9 @@ mod tests {
         GenesisConfig {
             protocol_version: 0,
             network_label: b"gram-phase2-unit".to_vec(),
-            genesis_validator_pubkeys: vec![[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]],
+            genesis_validator_pubkeys: (1u8..=4)
+                .map(|b| [b; ML_DSA_87_PUBLIC_KEY_LEN])
+                .collect(),
             genesis_nonce: 7,
         }
     }

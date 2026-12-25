@@ -5,7 +5,8 @@ use gram_note::{derive_address, h_ek, note_commitment, nullifier, NoteTree};
 use gram_state::{GenesisAllocation, GenesisConfig, State};
 use gram_tx::{h_ct, Ciphertext, ProofVerifier, ProofVerifyError, Transaction, TxOutput};
 use gram_types::{
-    hash_tagged, Hash, CIPHERTEXT_LEN, MAX_FEE, PROTOCOL_VERSION, STATEMENT_DOMAIN,
+    hash_tagged, Hash, CIPHERTEXT_LEN, MAX_FEE, ML_DSA_87_PUBLIC_KEY_LEN, PROTOCOL_VERSION,
+    STATEMENT_DOMAIN,
 };
 use serde_json::{json, Value};
 
@@ -57,7 +58,9 @@ fn config() -> GenesisConfig {
     GenesisConfig {
         protocol_version: PROTOCOL_VERSION,
         network_label: b"gram-phase2-public".to_vec(),
-        genesis_validator_pubkeys: (0u8..4).map(|i| [0x20 + i; 32]).collect(),
+        genesis_validator_pubkeys: (0u8..4)
+            .map(|i| [0x20 + i; ML_DSA_87_PUBLIC_KEY_LEN])
+            .collect(),
         genesis_nonce: 0x0123_4567_89ab_cdef,
     }
 }
@@ -126,7 +129,7 @@ struct AcceptAll;
 
 impl ProofVerifier for AcceptAll {
     fn verify(&self, statement: &[u8], _proof: &[u8]) -> Result<(), ProofVerifyError> {
-        if statement.len() != 554 {
+        if statement.len() != 547 {
             return Err(ProofVerifyError::InvalidStatementLength {
                 actual: statement.len(),
             });
@@ -327,7 +330,7 @@ fn main() {
         "negative_vectors": neg,
         "constants": {
             "statement_domain": String::from_utf8(STATEMENT_DOMAIN.to_vec()).unwrap(),
-            "statement_len": 554,
+            "statement_len": 547,
             "max_fee": MAX_FEE
         }
     });

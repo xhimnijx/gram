@@ -54,12 +54,14 @@ def byte_len(value: bytes) -> bytes:
 
 
 def chain_id(config: dict) -> bytes:
-    keys = [hx(k) for k in config["validator_pubkeys"]]
+    raw_keys = [hx(k) for k in config["validator_pubkeys"]]
+    require(all(len(k) == 2592 for k in raw_keys), "validator public key length")
+    ids = [tagged("gram/v0/validator-id", k) for k in raw_keys]
     body = (
         u32(config["protocol_version"])
         + byte_len(hx(config["network_label"]))
-        + u32(len(keys))
-        + b"".join(keys)
+        + u32(len(ids))
+        + b"".join(ids)
         + u64(config["genesis_nonce"])
     )
     return tagged("gram/v0/chainid", body)
@@ -164,7 +166,7 @@ def txid(g: bytes, tx: dict) -> bytes:
 
 
 def statement(g: bytes, tx: dict) -> bytes:
-    prefix = b"gram/phase1/v3/statement"
+    prefix = b"gram/v0/statement"
     body = prefix + b"\0" + g + bytes([tx["version"]]) + hx(tx["anchor_root"])
     body += u64(tx["valid_until"]) + u64(tx["fee"])
     for nf in tx["nullifiers"]:
@@ -343,7 +345,7 @@ def main() -> int:
     }
     eq(txid(g, tx), hx(stored["txid"]), "txid")
     statement_bytes = statement(g, tx)
-    eq(len(statement_bytes), 554, "statement length")
+    eq(len(statement_bytes), 547, "statement length")
     eq(statement_bytes.hex(), stored["statement"], "statement bytes")
     proof = hx(stored["proof"])
     encoded = encode_tx(tx, proof)
@@ -395,7 +397,7 @@ def main() -> int:
     print(
         "PASS independent Gram Phase 2 oracle: "
         f"2 inputs, 2 outputs, 16 property notes, {len(negatives)} negative cases; "
-        f"statement=554 bytes; vectors sha256={hashlib.sha256(raw).hexdigest()}"
+        f"statement=547 bytes; vectors sha256={hashlib.sha256(raw).hexdigest()}"
     )
     return 0
 

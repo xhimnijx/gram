@@ -1,5 +1,5 @@
    Compiling gram-vectors v0.1.0 (/home/gram/gram/spec/vector-generator)
-    Finished `dev` profile [optimized + debuginfo] target(s) in 29.19s
+    Finished `dev` profile [optimized + debuginfo] target(s) in 17.20s
      Running `target/debug/gram-vectors`
-wrote 125191 bytes
-PASS independent Gram Phase 2 oracle: 2 inputs, 2 outputs, 16 property notes, 8 negative cases; statement=554 bytes; vectors sha256=0f13c7baf02a0a69370080ece41cea1e0fa5dad75f2ddf379a9f6d8486b2e37f
+wrote 145650 bytes
+PASS independent Gram Phase 2 oracle: 2 inputs, 2 outputs, 16 property notes, 8 negative cases; statement=547 bytes; vectors sha256=1066882aca2bee35133995b4216de52cd56662ddf6900d3f703512098a411a0a

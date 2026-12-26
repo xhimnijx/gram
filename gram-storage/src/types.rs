@@ -7,7 +7,7 @@
 use gram_note::note_commitment;
 use gram_pow::{
     CoinbaseV1, ExitOpening, Header, CIPHERTEXT_LEN, COINBASE_V1_LEN, HEADER_LEN,
-    MAX_REGULAR_TXS,
+    MAX_BLOCK_BYTES, MAX_REGULAR_TXS,
 };
 use gram_tx::Transaction;
 use gram_types::Hash;
@@ -72,6 +72,25 @@ impl<'a> Reader<'a> {
     pub(crate) fn bytes(&mut self) -> Result<Vec<u8>, StorageError> {
         let len = self.u32()? as usize;
         Ok(self.take(len)?.to_vec())
+    }
+
+    /// Read a `u32` vector count and reject it before the caller reserves a
+    /// buffer when the remaining payload cannot possibly hold that many
+    /// minimum-size elements.  This prevents a corrupt undo payload from
+    /// requesting a multi-gigabyte allocation before the bounds check fails.
+    pub(crate) fn bounded_count(
+        &mut self,
+        min_bytes_per_element: usize,
+        what: &str,
+    ) -> Result<usize, StorageError> {
+        let count = self.u32()? as usize;
+        let remaining = self.remaining();
+        if min_bytes_per_element == 0 || count > remaining / min_bytes_per_element {
+            return codec(format!(
+                "{what} count {count} cannot fit in the remaining {remaining} payload bytes"
+            ));
+        }
+        Ok(count)
     }
 
     pub(crate) fn finish(&self) -> Result<(), StorageError> {
@@ -299,6 +318,12 @@ impl BlockBody {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, StorageError> {
+        if bytes.len() > MAX_BLOCK_BYTES {
+            return codec(format!(
+                "block body is {} bytes, above MAX_BLOCK_BYTES ({MAX_BLOCK_BYTES})",
+                bytes.len()
+            ));
+        }
         if bytes.len() == HEADER_LEN {
             let header = Header::decode(bytes)
                 .map_err(|error| StorageError::Codec(format!("header decode: {error}")))?;
@@ -545,6 +570,13 @@ impl ExitClaim {
 pub enum ReorgPhase {
     Disconnecting = 0,
     Connecting = 1,
+    /// A target block failed deterministic contextual validation after zero
+    /// or more target blocks were already attached.  Roll the partial target
+    /// back one committed block at a time until the common ancestor is reached.
+    AbortDisconnecting = 2,
+    /// Reattach the original persisted canonical branch from the common
+    /// ancestor back to `from_tip` after the poisoned target was unwound.
+    AbortReattaching = 3,
 }
 
 impl ReorgPhase {
@@ -552,6 +584,8 @@ impl ReorgPhase {
         match value {
             0 => Some(Self::Disconnecting),
             1 => Some(Self::Connecting),
+            2 => Some(Self::AbortDisconnecting),
+            3 => Some(Self::AbortReattaching),
             _ => None,
         }
     }
@@ -759,12 +793,12 @@ impl UndoBlock {
         let prior_nullifier_root = r.hash()?;
         let prior_nullifier_root_ref = r.bytes()?;
 
-        let nullifier_count = r.u32()? as usize;
+        let nullifier_count = r.bounded_count(64, "nullifiers_added")?;
         let mut nullifiers_added = Vec::with_capacity(nullifier_count);
         for _ in 0..nullifier_count {
             nullifiers_added.push(r.hash()?);
         }
-        let node_count = r.u32()? as usize;
+        let node_count = r.bounded_count(5, "nullifier_nodes_before")?;
         let mut nullifier_nodes_before = Vec::with_capacity(node_count);
         for _ in 0..node_count {
             nullifier_nodes_before.push(RawBefore {
@@ -774,7 +808,7 @@ impl UndoBlock {
         }
 
         let prior_anchor_ring_root = r.hash()?;
-        let anchor_count = r.u32()? as usize;
+        let anchor_count = r.bounded_count(3, "anchor_slots_before")?;
         let mut anchor_slots_before = Vec::with_capacity(anchor_count);
         for _ in 0..anchor_count {
             let slot = r.u16()?;
@@ -786,7 +820,7 @@ impl UndoBlock {
             anchor_slots_before.push(AnchorSlotBefore { slot, prior });
         }
         let prior_immature_root = r.hash()?;
-        let immature_count = r.u32()? as usize;
+        let immature_count = r.bounded_count(2, "immature_buckets_before")?;
         let mut immature_buckets_before = Vec::with_capacity(immature_count);
         for _ in 0..immature_count {
             let bucket = r.u8()?;
@@ -804,7 +838,7 @@ impl UndoBlock {
         for hash in &mut prior_exit_frontier {
             *hash = r.hash()?;
         }
-        let exit_count = r.u32()? as usize;
+        let exit_count = r.bounded_count(64, "exit_claims_added")?;
         let mut exit_claims_added = Vec::with_capacity(exit_count);
         for _ in 0..exit_count {
             exit_claims_added.push(r.hash()?);
@@ -812,13 +846,13 @@ impl UndoBlock {
         let prior_supply = SupplyCounters::decode(r.take(SupplyCounters::ENCODED_LEN)?)?;
         let prior_pool_version = r.u8()?;
 
-        let activated_count = r.u32()? as usize;
+        let activated_count = r.bounded_count(64, "activated_leaves")?;
         let mut activated_leaves = Vec::with_capacity(activated_count);
         for _ in 0..activated_count {
             activated_leaves.push(r.hash()?);
         }
 
-        let before_count = r.u32()? as usize;
+        let before_count = r.bounded_count(6, "state_before")?;
         let mut state_before = Vec::with_capacity(before_count);
         for _ in 0..before_count {
             state_before.push(BeforeImage {
@@ -892,5 +926,83 @@ pub fn coinbase_output_for(
         rcm: *rcm,
         commitment,
         ciphertext,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gram_pow::MAX_BLOCK_BYTES;
+
+    fn minimal_undo() -> UndoBlock {
+        UndoBlock {
+            block_id: [1u8; 64],
+            block_height: 1,
+            prior_tip: [2u8; 64],
+            prior_height: 0,
+            prior_cumulative_work: [0u8; 32],
+            prior_state_root: [3u8; 64],
+            prior_commitment_leaf_count: 0,
+            prior_commitment_frontier: [[0u8; 64]; 32],
+            prior_commitment_root: [4u8; 64],
+            prior_nullifier_root: [5u8; 64],
+            prior_nullifier_root_ref: Vec::new(),
+            nullifiers_added: Vec::new(),
+            nullifier_nodes_before: Vec::new(),
+            prior_anchor_ring_root: [6u8; 64],
+            anchor_slots_before: Vec::new(),
+            prior_immature_root: [7u8; 64],
+            immature_buckets_before: Vec::new(),
+            prior_exit_ledger_root: [8u8; 64],
+            prior_exit_claim_count: 0,
+            prior_exit_frontier: [[0u8; 64]; 32],
+            exit_claims_added: Vec::new(),
+            prior_supply: SupplyCounters::default(),
+            prior_pool_version: 0,
+            activated_leaves: Vec::new(),
+            state_before: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn block_body_decode_rejects_input_above_max_block_bytes() {
+        let oversized = vec![0u8; MAX_BLOCK_BYTES + 1];
+        let err = BlockBody::decode(&oversized).unwrap_err();
+        assert!(
+            matches!(&err, StorageError::Codec(message) if message.contains("MAX_BLOCK_BYTES")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn undo_decode_rejects_every_hostile_vector_count_before_allocation() {
+        let payload = minimal_undo().encode_payload();
+        assert_eq!(payload.len(), 4801);
+        // Offsets of each u32 count in the canonical payload for the minimal
+        // undo above.  A huge count must fail against the remaining bytes
+        // before Vec::with_capacity is called.
+        let counts = [
+            ("nullifiers_added", 2428usize, 64usize),
+            ("nullifier_nodes_before", 2432, 5),
+            ("anchor_slots_before", 2500, 3),
+            ("immature_buckets_before", 2568, 2),
+            ("exit_claims_added", 4692, 64),
+            ("activated_leaves", 4793, 64),
+            ("state_before", 4797, 6),
+        ];
+        for (label, offset, min_bytes) in counts {
+            let remaining = payload.len() - (offset + 4);
+            let boundary = (remaining / min_bytes + 1) as u32;
+            for count in [u32::MAX, boundary] {
+                let mut hostile = payload.clone();
+                hostile[offset..offset + 4].copy_from_slice(&count.to_le_bytes());
+                let sealed = seal_record(UNDO_MAGIC, &hostile);
+                let err = UndoBlock::decode_checked(&sealed).unwrap_err();
+                assert!(
+                    matches!(&err, StorageError::CorruptUndo(message) if message.contains("cannot fit")),
+                    "{label} count {count}: {err:?}"
+                );
+            }
+        }
     }
 }

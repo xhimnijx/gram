@@ -103,6 +103,9 @@ pub const M_TIP_ID: &[u8] = b"tip.id";
 pub const M_TIP_STATE_ROOT: &[u8] = b"tip.state_root";
 pub const M_TIP_WORK: &[u8] = b"tip.work";
 pub const M_BLOCK1_TIMESTAMP: &[u8] = b"block1.timestamp";
+/// Human-readable cause of the target validation failure while a poison-abort
+/// journal is active.  Cleared in the same transaction as the journal.
+pub const M_REORG_ABORT_REASON: &[u8] = b"reorg.abort_reason";
 pub const M_COMMITMENT_COUNT: &[u8] = b"commitment.count";
 pub const M_COMMITMENT_FRONTIER: &[u8] = b"commitment.frontier";
 pub const M_COMMITMENT_ROOT: &[u8] = b"commitment.root";

@@ -1,0 +1,21 @@
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+    Finished `test` profile [optimized + debuginfo] target(s) in 1.05s
+     Running unittests src/lib.rs (target/debug/deps/gram_storage-fa188d80f73d050b)
+
+running 5 tests
+test trees::tests::commitment_tree_matches_note_tree_for_every_prefix_through_512 ... ok
+test trees::tests::exit_tree_matches_independent_full_recompute_for_every_prefix_through_512 ... ok
+test trees::tests::root_ref_leaf_decode_requires_zero_depth ... ok
+test types::tests::block_body_decode_rejects_input_above_max_block_bytes ... ok
+test types::tests::undo_decode_rejects_every_hostile_vector_count_before_allocation ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.98s
+
+   Doc-tests gram_storage
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

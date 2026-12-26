@@ -11,3 +11,14 @@ gram-tx = { path = "../core/gram-tx" }
 gram-types = { path = "../core/gram-types" }
 redb = "=5.0.1"
 sha2 = "=0.10.9"
+
+[features]
+default = []
+# Opt-in only: enables ValidationMode::SkipPow, Storage::open_with_mode and
+# test-only corruption hooks.  Production builds must stay on strict defaults.
+test-utils = []
+
+[[test]]
+name = "phase_a2"
+path = "tests/phase_a2.rs"
+required-features = ["test-utils"]

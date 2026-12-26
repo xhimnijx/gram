@@ -8,6 +8,9 @@
 //! r0vm/proving is explicitly forbidden in this phase; the tests do exercise
 //! that the verifier is invoked with the exact 547-byte statement and that a
 //! rejection or missing verified-proof record aborts.
+//!
+//! Run with `--features test-utils`: these integration tests intentionally use
+//! the opt-in relaxed-PoW mode to build long chains cheaply.
 
 use std::collections::BTreeSet;
 use std::env;
@@ -15,14 +18,14 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use gram_note::{empty_roots, h_leaf, h_node, note_commitment};
+use gram_note::{empty_roots, h_leaf, h_node, note_commitment, path_root, NoteTree};
 use gram_pow::{
     subsidy_atoms, turnstile_exit_ciphertext, CoinbaseV1, ExitOpening, Header, CIPHERTEXT_LEN,
     EXIT_CT_MAGIC, GENESIS_TIME, MAX_TARGET, STATEMENT_BYTES,
 };
 use gram_storage::{
-    coinbase_output_for, empty_state_root, Storage, StorageError, SupplyCounters, TxKind,
-    UndoBlock, ValidationMode,
+    coinbase_output_for, empty_state_root, ExitClaim, ReorgFailpoint, Storage, StorageError,
+    SupplyCounters, TxKind, UndoBlock, ValidationMode,
 };
 use gram_tx::{Ciphertext, ProofVerifier, ProofVerifyError, Transaction, TxOutput};
 use gram_types::{hash_tagged, Hash, STATEMENT_LEN};
@@ -1061,7 +1064,6 @@ impl RefState {
                 self.commit_zeros[level]
             } else {
                 let left = self.commit_frontier[level];
-                self.commit_frontier[level] = self.commit_zeros[level];
                 left
             };
             let (left, right) = if ((index >> level) & 1) == 0 {
@@ -1084,7 +1086,6 @@ impl RefState {
                 self.exit_zeros[level]
             } else {
                 let left = self.exit_frontier[level];
-                self.exit_frontier[level] = self.exit_zeros[level];
                 left
             };
             let (left, right) = if ((index >> level) & 1) == 0 {
@@ -1298,7 +1299,7 @@ fn from_genesis_differential_randomized_chains_and_deep_journaled_reorg() {
     let mut ref_b = reference.clone();
     let mut rng_b = SplitMix64(0xB0B0_0001);
     let mut salt_b = 500_000u64;
-    let b_len = 28u64;
+    let b_len = 36u64;
     for _ in 0..b_len {
         let timestamp = ref_b.last_timestamp + 60 + rng_b.below(121);
         let body = craft_random_block(&st, &ref_b, timestamp, &mut salt_b, &mut rng_b, true);
@@ -1319,11 +1320,13 @@ fn from_genesis_differential_randomized_chains_and_deep_journaled_reorg() {
     assert!(st.block_by_id(&tip_b).unwrap().is_some());
     assert!(st.header_by_id(&tip_b).unwrap().is_some());
 
-    // Branch A (deeper than B) built canonically from the common ancestor.
+    // Branch A (shorter / lower work than B) built canonically from the common
+    // ancestor.  Building it does not require it to beat B; begin_reorg later
+    // enforces that the target is strictly heavier than the current tip.
     let mut ref_a = reference.clone();
     let mut rng_a = SplitMix64(0xA0A0_0002);
     let mut salt_a = 900_000u64;
-    let a_len = 36u64;
+    let a_len = 28u64;
     for _ in 0..a_len {
         let timestamp = ref_a.last_timestamp + 60 + rng_a.below(121);
         let body = craft_random_block(&st, &ref_a, timestamp, &mut salt_a, &mut rng_a, true);
@@ -1332,10 +1335,9 @@ fn from_genesis_differential_randomized_chains_and_deep_journaled_reorg() {
         ref_assert(&st, &ref_a);
     }
     let tip_a = st.tip().unwrap().block_id;
-    let state_a = st.state().unwrap();
     assert_eq!(st.tip().unwrap().height, common_ref.height + a_len);
 
-    // Deep journaled reorg A -> B: roll back 36, attach 28, one atomic
+    // Deep journaled reorg A -> B: roll back 28, attach 36, one atomic
     // immediate transaction per step.  Final public state must be byte-for-byte
     // equal to the earlier canonical B state (all roots/counters/counts).
     let outcome = st.reorg_to(common, tip_b).unwrap();
@@ -1353,21 +1355,22 @@ fn from_genesis_differential_randomized_chains_and_deep_journaled_reorg() {
     assert!(st.block_by_id(&tip_a).unwrap().is_some());
     assert!(st.header_by_id(&tip_a).unwrap().is_some());
 
-    // Reorg back B -> A with the same journal path.
-    let outcome = st.reorg_to(common, tip_a).unwrap();
-    assert_eq!(outcome.rolled_back, b_len);
-    assert_eq!(outcome.attached, a_len);
-    assert_eq!(st.tip().unwrap().block_id, tip_a);
-    assert_eq!(st.state().unwrap(), state_a);
-    ref_assert(&st, &ref_a);
-    assert!(st.block_by_id(&tip_b).unwrap().is_some());
+    // Reorg back B -> A is rejected before any journal write: A has strictly
+    // lower cumulative work even though it is a valid persisted branch.
+    let err = st.reorg_to(common, tip_a).unwrap_err();
+    assert!(matches!(err, StorageError::InvalidInput(_)), "{err:?}");
+    assert_eq!(st.tip().unwrap().block_id, tip_b);
+    assert_eq!(st.state().unwrap(), state_b);
+    ref_assert(&st, &ref_b);
+    assert!(st.journal().unwrap().is_none());
+    assert!(st.block_by_id(&tip_a).unwrap().is_some());
 
     // Reopen redb: the selected branch and all published state survive.
     drop(st);
     let st = reopen_relaxed(&db);
-    assert_eq!(st.tip().unwrap().block_id, tip_a);
-    assert_eq!(st.state().unwrap(), state_a);
-    ref_assert(&st, &ref_a);
+    assert_eq!(st.tip().unwrap().block_id, tip_b);
+    assert_eq!(st.state().unwrap(), state_b);
+    ref_assert(&st, &ref_b);
 }
 
 // ===========================================================================
@@ -1398,8 +1401,9 @@ fn reorg_failpoints_are_atomic_resumable_and_invisible_before_recovery() {
         let common = st.tip().unwrap().block_id;
         let common_ts = ts;
 
-        // Persist B branch as briefly canonical.
-        for _ in 0..10u64 {
+        // Persist B branch as briefly canonical.  It is the strictly heavier
+        // branch (16 blocks at the same per-block work as A's 10 blocks).
+        for _ in 0..16u64 {
             ts += 120;
             let body = seal_plain(&st, ts, salt);
             salt += 1;
@@ -1408,10 +1412,10 @@ fn reorg_failpoints_are_atomic_resumable_and_invisible_before_recovery() {
         let tip_b = st.tip().unwrap().block_id;
         let state_b = st.state().unwrap();
 
-        // Return to the common ancestor and build a longer A branch.
+        // Return to the common ancestor and build a shorter A branch.
         st.rollback_to(common).unwrap();
         ts = common_ts;
-        for _ in 0..12u64 {
+        for _ in 0..10u64 {
             ts += 120;
             let body = seal_plain(&st, ts, salt);
             salt += 1;
@@ -1919,6 +1923,775 @@ fn compact_radix_smt_matches_naive_root_and_is_linear_in_entries() {
     let body = seal_plain(&st, ts, 60_000);
     connect(&mut st, &body);
     assert_eq!(st.state().unwrap().nullifier_root, ref_nf_root(&all));
+}
+
+// ===========================================================================
+// 10. Phase A2 remediation regressions
+// ===========================================================================
+
+fn commit_node_at_test(
+    gp0: &Hash,
+    zeros: &[Hash; 33],
+    leaves: &[Hash],
+    depth: usize,
+    index: usize,
+) -> Hash {
+    let start = index.checked_shl(depth as u32).unwrap_or(usize::MAX);
+    if start >= leaves.len() {
+        return zeros[depth];
+    }
+    if depth == 0 {
+        return h_leaf(gp0, &leaves[start]);
+    }
+    let left = commit_node_at_test(gp0, zeros, leaves, depth - 1, index * 2);
+    let right = commit_node_at_test(gp0, zeros, leaves, depth - 1, index * 2 + 1);
+    h_node(gp0, (depth - 1) as u8, &left, &right)
+}
+
+fn expected_commit_frontier_test(gp0: &Hash, leaves: &[Hash]) -> [Hash; 32] {
+    let zeros = empty_roots(gp0);
+    let mut out = [[0u8; 64]; 32];
+    if leaves.is_empty() {
+        out.copy_from_slice(&zeros[..32]);
+        return out;
+    }
+    for (level, slot) in out.iter_mut().enumerate() {
+        let index = ((leaves.len() - 1) >> level) & !1usize;
+        *slot = commit_node_at_test(gp0, &zeros, leaves, level, index);
+    }
+    out
+}
+
+fn exit_node_at_test(
+    zeros: &[Hash; 33],
+    leaves: &[Hash],
+    depth: usize,
+    index: usize,
+) -> Hash {
+    let start = index.checked_shl(depth as u32).unwrap_or(usize::MAX);
+    if start >= leaves.len() {
+        return zeros[depth];
+    }
+    if depth == 0 {
+        return leaves[start];
+    }
+    let left = exit_node_at_test(zeros, leaves, depth - 1, index * 2);
+    let right = exit_node_at_test(zeros, leaves, depth - 1, index * 2 + 1);
+    hash_tagged(
+        "gram/v0/exit-node",
+        &[&[(depth - 1) as u8], &left, &right],
+    )
+}
+
+fn expected_exit_frontier_test(zeros: &[Hash; 33], leaves: &[Hash]) -> [Hash; 32] {
+    let mut out = [[0u8; 64]; 32];
+    if leaves.is_empty() {
+        out.copy_from_slice(&zeros[..32]);
+        return out;
+    }
+    for (level, slot) in out.iter_mut().enumerate() {
+        let index = ((leaves.len() - 1) >> level) & !1usize;
+        *slot = exit_node_at_test(zeros, leaves, level, index);
+    }
+    out
+}
+
+fn full_exit_root_test(zeros: &[Hash; 33], leaves: &[Hash]) -> Hash {
+    if leaves.is_empty() {
+        return zeros[32];
+    }
+    let mut level = leaves.to_vec();
+    for depth in 0..32usize {
+        let mut next = Vec::with_capacity((level.len() + 1) / 2);
+        for pair in level.chunks(2) {
+            let left = pair[0];
+            let right = if pair.len() == 2 { pair[1] } else { zeros[depth] };
+            next.push(hash_tagged(
+                "gram/v0/exit-node",
+                &[&[depth as u8], &left, &right],
+            ));
+        }
+        level = next;
+    }
+    level[0]
+}
+
+#[test]
+fn storage_commitment_path_and_root_match_note_tree_through_512_leaves() {
+    let db = TempDb::new("commitment-path-512");
+    let mut st = init_relaxed(&db);
+    let gp0 = st.g_pool0();
+    let zeros = empty_roots(&gp0);
+    let mut note = NoteTree::new(gp0);
+    let mut leaves: Vec<Hash> = Vec::new();
+    assert_eq!(st.state().unwrap().commitment_root, note.root());
+    assert_eq!(st.commitment_path(0).unwrap(), None);
+
+    // One Normal transaction gives two leaves per block; from height 101 the
+    // matured height-1 coinbase adds another two leaves before the tx outputs.
+    // After 178 blocks: 100*2 + 78*4 = 512 leaves exactly.
+    for height in 1..=178u64 {
+        let timestamp = GENESIS_TIME + 120 * height;
+        let anchor = st.state().unwrap().commitment_root;
+        let tx = normal_tx(&gp0, anchor, 1, 20_000 + height);
+        let cm = [
+            tx.tx.outputs[0].commitment,
+            tx.tx.outputs[1].commitment,
+        ];
+        let body = seal_with(
+            &st,
+            timestamp,
+            0,
+            vec![tx],
+            1,
+            30_000 + height,
+        );
+        connect(&mut st, &body);
+        let tip = st.tip().unwrap();
+        let undo = UndoBlock::decode_checked(
+            &st.raw_undo_bytes(&tip.block_id).unwrap().unwrap(),
+        )
+        .unwrap();
+        for leaf in &undo.activated_leaves {
+            note.append(leaf).unwrap();
+            leaves.push(*leaf);
+        }
+        for leaf in cm {
+            note.append(&leaf).unwrap();
+            leaves.push(leaf);
+        }
+        let state = st.state().unwrap();
+        assert_eq!(state.commitment_leaf_count, leaves.len() as u64);
+        assert_eq!(
+            state.commitment_root,
+            note.root(),
+            "storage commitment root diverged at height {height}"
+        );
+        for (index, leaf) in leaves.iter().enumerate() {
+            let path = st.commitment_path(index as u64).unwrap().unwrap();
+            assert_eq!(
+                path,
+                note.path(index as u64).unwrap(),
+                "storage path diverged for leaf {index} at height {height}"
+            );
+            assert_eq!(
+                path_root(&gp0, leaf, index as u32, &path),
+                state.commitment_root
+            );
+        }
+    }
+    assert_eq!(leaves.len(), 512);
+    assert_eq!(st.state().unwrap().commitment_leaf_count, 512);
+    assert_eq!(st.commitment_path(512).unwrap(), None);
+    assert_ne!(st.state().unwrap().commitment_root, zeros[32]);
+}
+
+#[derive(Clone, Default)]
+struct BranchTrace {
+    leaves: Vec<Hash>,
+    exit_claims: Vec<ExitClaim>,
+}
+
+impl BranchTrace {
+    fn exit_leaves(&self) -> Vec<Hash> {
+        self.exit_claims
+            .iter()
+            .map(|claim| hash_tagged("gram/v0/exit-leaf", &[&claim.encode()]))
+            .collect()
+    }
+}
+
+/// Seal and connect one block containing a Normal transaction (two commitment
+/// leaves) and a TurnstileExit (one exit-ledger claim), recording the exact
+/// leaf/claim order for independent frontier recomputation.
+fn connect_mixed_block(
+    st: &mut Storage,
+    height: u64,
+    seed: u64,
+    trace: &mut BranchTrace,
+) -> gram_storage::BlockBody {
+    let gp0 = st.g_pool0();
+    let anchor = st.state().unwrap().commitment_root;
+    let normal = normal_tx(&gp0, anchor, 3, seed);
+    let exit = exit_tx(&gp0, anchor, 5, seed + 1, [1_000 + seed, 2_000 + seed]);
+    let openings = exit.exit_openings.as_ref().unwrap().clone();
+    let claim = ExitClaim::from_openings(
+        exit.tx.txid(),
+        height,
+        &openings,
+        openings[0].value + openings[1].value,
+        exit.tx.nullifiers[0],
+        exit.tx.nullifiers[1],
+    );
+    let leaves = [
+        normal.tx.outputs[0].commitment,
+        normal.tx.outputs[1].commitment,
+    ];
+    let body = seal_with(
+        st,
+        GENESIS_TIME + 120 * height,
+        0,
+        vec![normal, exit],
+        8,
+        seed + 2,
+    );
+    st.connect_block(&body, &AcceptAll).unwrap();
+    trace.leaves.extend(leaves);
+    trace.exit_claims.push(claim);
+    body
+}
+
+#[test]
+fn multi_block_reorg_above_four_restores_exact_undo_frontiers_and_paths() {
+    let db = TempDb::new("reorg-frontier");
+    let mut st = init_relaxed(&db);
+    let gp0 = st.g_pool0();
+    let genesis = st.genesis_header().unwrap().block_id();
+
+    // Branch B: 7 blocks, 14 commitment leaves and 7 exit claims, built first
+    // (canonical briefly) with fixed 120s spacing so every block has the same
+    // per-block work and B is strictly heavier than the 5-block A branch.
+    let mut trace_b = BranchTrace::default();
+    let mut bodies_b = Vec::new();
+    for height in 1..=7u64 {
+        bodies_b.push(connect_mixed_block(
+            &mut st,
+            height,
+            100_000 + height * 10,
+            &mut trace_b,
+        ));
+    }
+    let tip_b = st.tip().unwrap().block_id;
+    let state_b = st.state().unwrap();
+
+    st.rollback_to(genesis).unwrap();
+    let mut trace_a = BranchTrace::default();
+    let mut bodies_a = Vec::new();
+    for height in 1..=5u64 {
+        bodies_a.push(connect_mixed_block(
+            &mut st,
+            height,
+            200_000 + height * 10,
+            &mut trace_a,
+        ));
+    }
+    let tip_a = st.tip().unwrap().block_id;
+    assert_eq!(trace_b.leaves.len(), 14);
+    assert_eq!(trace_b.exit_claims.len(), 7);
+
+    let outcome = st.reorg_to(genesis, tip_b).unwrap();
+    assert_eq!(outcome.from_tip, tip_a);
+    assert_eq!(outcome.target_tip, tip_b);
+    assert_eq!(outcome.rolled_back, 5);
+    assert_eq!(outcome.attached, 7);
+    assert_eq!(st.tip().unwrap().block_id, tip_b);
+    assert_eq!(st.state().unwrap(), state_b);
+    assert!(st.journal().unwrap().is_none());
+
+    // Recompute B's roots and every public path with gram-note's NoteTree.
+    let mut note = NoteTree::new(gp0);
+    for leaf in &trace_b.leaves {
+        note.append(leaf).unwrap();
+    }
+    let state = st.state().unwrap();
+    assert_eq!(state.commitment_root, note.root());
+    for (index, leaf) in trace_b.leaves.iter().enumerate() {
+        let path = st.commitment_path(index as u64).unwrap().unwrap();
+        assert_eq!(path, note.path(index as u64).unwrap());
+        assert_eq!(
+            path_root(&gp0, leaf, index as u32, &path),
+            state.commitment_root
+        );
+    }
+    let exit_zeros = ref_exit_zeros();
+    let exit_leaves_b = trace_b.exit_leaves();
+    assert_eq!(
+        state.exit_ledger_root,
+        full_exit_root_test(&exit_zeros, &exit_leaves_b)
+    );
+
+    // Undo records on the reattached B branch must carry the exact canonical
+    // prior commitment/exit frontiers for every prefix, not the stale or
+    // zero-reset frontier from the incremental-tree bug.
+    for (index, body) in bodies_b.iter().enumerate() {
+        let block_id = body.header.block_id();
+        let undo = UndoBlock::decode_checked(
+            &st.raw_undo_bytes(&block_id).unwrap().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(undo.prior_commitment_leaf_count, (index * 2) as u64);
+        assert_eq!(
+            undo.prior_commitment_frontier,
+            expected_commit_frontier_test(&gp0, &trace_b.leaves[..index * 2]),
+            "B undo commitment frontier at block {index}"
+        );
+        assert_eq!(undo.prior_exit_claim_count, index as u64);
+        let exit_leaves = trace_b.exit_leaves();
+        assert_eq!(
+            undo.prior_exit_frontier,
+            expected_exit_frontier_test(&exit_zeros, &exit_leaves[..index]),
+            "B undo exit frontier at block {index}"
+        );
+    }
+    // The rolled-back A undo rows remain intact and exact for A's own path.
+    for (index, body) in bodies_a.iter().enumerate() {
+        let block_id = body.header.block_id();
+        let undo = UndoBlock::decode_checked(
+            &st.raw_undo_bytes(&block_id).unwrap().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            undo.prior_commitment_frontier,
+            expected_commit_frontier_test(&gp0, &trace_a.leaves[..index * 2]),
+            "A undo commitment frontier at block {index}"
+        );
+        let exit_leaves = trace_a.exit_leaves();
+        assert_eq!(
+            undo.prior_exit_frontier,
+            expected_exit_frontier_test(&exit_zeros, &exit_leaves[..index]),
+            "A undo exit frontier at block {index}"
+        );
+    }
+
+    // The first append after the reorg records exactly the restored top
+    // frontier in its undo, and continues to agree with NoteTree.
+    let extra = seal_plain(&st, GENESIS_TIME + 120 * 8, 77_777);
+    connect(&mut st, &extra);
+    let undo = UndoBlock::decode_checked(
+        &st.raw_undo_bytes(&extra.header.block_id()).unwrap().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        undo.prior_commitment_frontier,
+        expected_commit_frontier_test(&gp0, &trace_b.leaves)
+    );
+    assert_eq!(
+        undo.prior_exit_frontier,
+        expected_exit_frontier_test(&exit_zeros, &exit_leaves_b)
+    );
+    assert_eq!(st.state().unwrap().commitment_root, note.root());
+}
+
+#[test]
+fn begin_reorg_requires_strictly_better_work_and_a_non_ancestor_target() {
+    let db = TempDb::new("reorg-work");
+    let mut st = init_relaxed(&db);
+    let mut ts = GENESIS_TIME;
+    let mut canonical = Vec::new();
+    for height in 1..=3u64 {
+        ts += 120;
+        let body = seal_plain(&st, ts, 40_000 + height);
+        connect(&mut st, &body);
+        canonical.push(body);
+    }
+    let common = canonical[0].header.block_id(); // height 1
+    let from_tip = canonical[2].header.block_id(); // height 3
+    let genesis = st.genesis_header().unwrap().block_id();
+    let tip_before = st.tip().unwrap();
+    let state_before = st.state().unwrap();
+
+    // Lower work: a one-block branch from the common ancestor at MAX_TARGET
+    // loses to the canonical two remaining blocks (both work >= MAX work).
+    let mut lower = canonical[1].clone();
+    lower.header.parent_block_id = common;
+    lower.header.target = MAX_TARGET;
+    lower.header.nonce = 9;
+    let lower_tip = st.store_block(&lower, &AcceptAll).unwrap();
+    let err = st.begin_reorg(common, lower_tip).unwrap_err();
+    assert!(
+        matches!(&err, StorageError::InvalidInput(message) if message.contains("work")),
+        "{err:?}"
+    );
+    assert!(st.journal().unwrap().is_none());
+    assert_eq!(st.tip().unwrap(), tip_before);
+    assert_eq!(st.state().unwrap(), state_before);
+
+    // Equal work with a lexicographically larger target id: clone the same
+    // height/target sequence onto a competing branch, then pick a nonce whose
+    // tip id sorts after the current tip.  The id tie-break must not be used.
+    let mut equal2 = canonical[1].clone();
+    equal2.header.parent_block_id = common;
+    equal2.header.target = canonical[1].header.target;
+    equal2.header.nonce = 11;
+    let equal2_id = equal2.header.block_id();
+    let mut equal3 = canonical[2].clone();
+    equal3.header.parent_block_id = equal2_id;
+    equal3.header.target = canonical[2].header.target;
+    let mut chosen = None;
+    for nonce in 0..1_000_000u64 {
+        equal3.header.nonce = nonce;
+        if equal3.header.block_id() > from_tip {
+            chosen = Some(nonce);
+            break;
+        }
+    }
+    let nonce = chosen.expect("find a larger-id equal-work target tip");
+    equal3.header.nonce = nonce;
+    let equal_tip = st.store_block(&equal3, &AcceptAll).unwrap();
+    let equal2_id = st.store_block(&equal2, &AcceptAll).unwrap();
+    assert_eq!(equal3.header.parent_block_id, equal2_id);
+    assert!(equal_tip > from_tip, "equal-work target id must be larger");
+    let err = st.begin_reorg(common, equal_tip).unwrap_err();
+    assert!(
+        matches!(&err, StorageError::InvalidInput(message) if message.contains("work")),
+        "{err:?}"
+    );
+    assert!(st.journal().unwrap().is_none());
+    assert_eq!(st.tip().unwrap(), tip_before);
+    assert_eq!(st.state().unwrap(), state_before);
+
+    // The current tip is not a reorg target.
+    let err = st.begin_reorg(common, from_tip).unwrap_err();
+    assert!(
+        matches!(&err, StorageError::InvalidInput(message) if message.contains("already the current tip")),
+        "{err:?}"
+    );
+    // Neither is a canonical ancestor, including the genesis and the common
+    // ancestor itself when named as the target of a genesis-rooted plan.
+    let err = st.begin_reorg(genesis, genesis).unwrap_err();
+    assert!(
+        matches!(&err, StorageError::InvalidInput(message) if message.contains("ancestor")),
+        "{err:?}"
+    );
+    let err = st.begin_reorg(genesis, common).unwrap_err();
+    assert!(
+        matches!(&err, StorageError::InvalidInput(message) if message.contains("ancestor")),
+        "{err:?}"
+    );
+    assert!(st.journal().unwrap().is_none());
+    assert_eq!(st.tip().unwrap(), tip_before);
+    assert_eq!(st.state().unwrap(), state_before);
+}
+
+struct AcceptTwoProofs;
+
+impl ProofVerifier for AcceptTwoProofs {
+    fn verify(
+        &self,
+        canonical_statement: &[u8],
+        canonical_proof: &[u8],
+    ) -> Result<(), ProofVerifyError> {
+        if canonical_statement.len() != STATEMENT_LEN {
+            return Err(ProofVerifyError::InvalidStatementLength {
+                actual: canonical_statement.len(),
+            });
+        }
+        if canonical_proof == b"accept-1" || canonical_proof == b"accept-2" {
+            Ok(())
+        } else {
+            Err(ProofVerifyError::Rejected)
+        }
+    }
+}
+
+#[test]
+fn verified_proof_keys_distinguish_same_txid_with_different_proofs_across_reorg() {
+    let db = TempDb::new("verified-proof-composite");
+    let mut st = init_relaxed(&db);
+    let gp0 = st.g_pool0();
+    let common = st.genesis_header().unwrap().block_id();
+    let anchor = st.state().unwrap().commitment_root;
+    let mut tx1 = normal_tx(&gp0, anchor, 1, 90_001);
+    let txid = tx1.tx.txid();
+    tx1.tx.proof = b"accept-1".to_vec();
+
+    // Heavier B branch: 4 blocks, block 1 carries tx X with proof P1.
+    let b1 = seal_with(&st, GENESIS_TIME + 120, 0, vec![tx1.clone()], 1, 80_001);
+    st.connect_block(&b1, &AcceptTwoProofs).unwrap();
+    for height in 2..=4u64 {
+        let body = seal_plain(&st, GENESIS_TIME + 120 * height, 80_000 + height);
+        st.connect_block(&body, &AcceptTwoProofs).unwrap();
+    }
+    let tip_b = st.tip().unwrap().block_id;
+    let state_b = st.state().unwrap();
+    assert_eq!(st.counts().unwrap().verified_proofs, 1);
+
+    st.rollback_to(common).unwrap();
+    // Lighter A branch: 2 blocks, block 1 carries the same txid X with a
+    // different proof P2.  The old txid-only key overwrote B's verification
+    // provenance here and made the later heavier reorg fail.
+    let mut tx2 = tx1.clone();
+    tx2.tx.proof = b"accept-2".to_vec();
+    assert_eq!(tx2.tx.txid(), txid);
+    let a1 = seal_with(&st, GENESIS_TIME + 120, 0, vec![tx2.clone()], 1, 90_001);
+    st.connect_block(&a1, &AcceptTwoProofs).unwrap();
+    let a2 = seal_plain(&st, GENESIS_TIME + 240, 90_002);
+    st.connect_block(&a2, &AcceptTwoProofs).unwrap();
+    let tip_a = st.tip().unwrap().block_id;
+    assert_eq!(st.counts().unwrap().verified_proofs, 2);
+
+    let outcome = st.reorg_to(common, tip_b).unwrap();
+    assert_eq!(outcome.from_tip, tip_a);
+    assert_eq!(outcome.attached, 4);
+    assert_eq!(outcome.rolled_back, 2);
+    assert_eq!(st.tip().unwrap().block_id, tip_b);
+    assert_eq!(st.state().unwrap(), state_b);
+    assert_eq!(st.counts().unwrap().verified_proofs, 2);
+    assert!(st.is_proof_verified(&txid).unwrap());
+    assert!(st.journal().unwrap().is_none());
+}
+
+struct PoisonScenario {
+    db: TempDb,
+    st: Storage,
+    common: Hash,
+    tip_a: Hash,
+    state_a: gram_storage::StateInfo,
+    poisoned_tip: Hash,
+}
+
+/// Common genesis; persisted four-block B branch; original canonical two-block
+/// A branch; then a re-stored B block #3 whose header state_root is poisoned.
+/// B block #4 is re-parented to the poisoned block #3 so the target path is
+/// well-formed and heavier than A, and contextual validation fails only when
+/// attaching target block #3 after blocks #1 and #2 were already applied.
+fn build_poison_scenario(tag: &str) -> PoisonScenario {
+    let db = TempDb::new(tag);
+    let mut st = init_relaxed(&db);
+    let mut b_bodies = Vec::new();
+    for height in 1..=4u64 {
+        let body = seal_plain(&st, GENESIS_TIME + 120 * height, 40_000 + height);
+        connect(&mut st, &body);
+        b_bodies.push(body);
+    }
+    let common = st.genesis_header().unwrap().block_id();
+    st.rollback_to(common).unwrap();
+    for height in 1..=2u64 {
+        let body = seal_plain(&st, GENESIS_TIME + 120 * height, 50_000 + height);
+        connect(&mut st, &body);
+    }
+    let tip_a = st.tip().unwrap().block_id;
+    let state_a = st.state().unwrap();
+    let mut poison3 = b_bodies[2].clone();
+    poison3.header.state_root[0] ^= 0x80;
+    let poison3_id = st.store_block(&poison3, &AcceptAll).unwrap();
+    let mut poison4 = b_bodies[3].clone();
+    poison4.header.parent_block_id = poison3_id;
+    let poisoned_tip = st.store_block(&poison4, &AcceptAll).unwrap();
+    PoisonScenario {
+        db,
+        st,
+        common,
+        tip_a,
+        state_a,
+        poisoned_tip,
+    }
+}
+
+#[test]
+fn poisoned_four_block_target_failing_at_block_three_restores_honest_tip() {
+    let mut scenario = build_poison_scenario("poison-live");
+    let common = scenario.common;
+    let target = scenario.poisoned_tip;
+    let tip_a = scenario.tip_a;
+    let state_a = scenario.state_a.clone();
+    let err = scenario.st.reorg_to(common, target).unwrap_err();
+    let message = err.to_string();
+    assert!(matches!(err, StorageError::InvalidBlock(_)), "{err:?}");
+    assert!(message.contains("poison"), "{message}");
+    assert!(message.contains("restored"), "{message}");
+    assert!(message.contains("state root mismatch"), "{message}");
+    assert_eq!(scenario.st.tip().unwrap().block_id, tip_a);
+    assert_eq!(scenario.st.state().unwrap(), state_a);
+    assert!(scenario.st.journal().unwrap().is_none());
+    assert!(!scenario.st.recovery_required().unwrap());
+    assert!(scenario.st.block_by_id(&target).unwrap().is_some());
+    assert!(scenario.st.block_by_id(&tip_a).unwrap().is_some());
+    // The poison block itself remains persisted by id (never deleted); only
+    // its partial canonical application was undone.
+}
+
+#[test]
+fn poison_abort_crash_mid_disconnect_or_reattach_resumes_to_original_tip() {
+    for (failpoint, expected_phase, tag) in [
+        (
+            ReorgFailpoint::MidAbortDisconnect,
+            gram_storage::ReorgPhase::AbortDisconnecting,
+            "poison-crash-disconnect",
+        ),
+        (
+            ReorgFailpoint::MidAbortReattach,
+            gram_storage::ReorgPhase::AbortReattaching,
+            "poison-crash-reattach",
+        ),
+    ] {
+        let mut scenario = build_poison_scenario(tag);
+        let common = scenario.common;
+        let target = scenario.poisoned_tip;
+        let tip_a = scenario.tip_a;
+        let state_a = scenario.state_a.clone();
+        let err = scenario
+            .st
+            .reorg_to_with_failpoint(common, target, failpoint)
+            .unwrap_err();
+        assert!(matches!(err, StorageError::Failpoint(_)), "{tag}: {err:?}");
+        let journal = scenario.st.journal().unwrap().unwrap();
+        assert_eq!(journal.phase, expected_phase, "{tag}");
+        assert_eq!(journal.from_tip, tip_a, "{tag}");
+
+        drop(scenario.st);
+        let mut st = reopen_relaxed(&scenario.db);
+        assert!(st.recovery_required().unwrap(), "{tag}");
+        assert_eq!(
+            st.tip().unwrap_err(),
+            StorageError::RecoveryRequired,
+            "{tag}"
+        );
+        let resumed = st.resume_reorg().unwrap_err();
+        assert!(matches!(resumed, StorageError::InvalidBlock(_)), "{tag}: {resumed:?}");
+        assert!(resumed.to_string().contains("poison"), "{tag}");
+        assert_eq!(st.tip().unwrap().block_id, tip_a, "{tag}");
+        assert_eq!(st.state().unwrap(), state_a, "{tag}");
+        assert!(st.journal().unwrap().is_none(), "{tag}");
+        assert!(!st.recovery_required().unwrap(), "{tag}");
+        drop(st);
+
+        let st = reopen_relaxed(&scenario.db);
+        assert_eq!(st.tip().unwrap().block_id, tip_a, "{tag}");
+        assert_eq!(st.state().unwrap(), state_a, "{tag}");
+        assert!(st.journal().unwrap().is_none(), "{tag}");
+    }
+}
+
+fn overwrite_meta_row(db: &TempDb, key: &[u8], value: &[u8]) {
+    let database = redb::Database::open(&db.path).unwrap();
+    let txn = database.begin_write().unwrap();
+    {
+        let mut table = txn
+            .open_table(gram_storage::schema::TABLE_META)
+            .unwrap();
+        table.insert(key, value).unwrap();
+    }
+    txn.commit().unwrap();
+}
+
+fn overwrite_header_row(db: &TempDb, key: &Hash, value: &[u8]) {
+    let database = redb::Database::open(&db.path).unwrap();
+    let txn = database.begin_write().unwrap();
+    {
+        let mut table = txn
+            .open_table(gram_storage::schema::TABLE_HEADERS)
+            .unwrap();
+        table.insert(&key[..], value).unwrap();
+    }
+    txn.commit().unwrap();
+}
+
+#[test]
+fn open_rejects_corrupted_tip_state_root_and_truncated_tip_height() {
+    let g = g_main();
+    let empty = empty_state_root(&g);
+
+    let db = TempDb::new("open-tip-state-root");
+    let mut st = init_relaxed(&db);
+    let one = seal_plain(&st, GENESIS_TIME + 120, 61_001);
+    connect(&mut st, &one);
+    let mut bad_root = st.state().unwrap().state_root;
+    bad_root[0] ^= 0x80;
+    drop(st);
+    overwrite_meta_row(
+        &db,
+        gram_storage::schema::M_TIP_STATE_ROOT,
+        &bad_root,
+    );
+    let err = Storage::open_with_mode(&db.path, g, Some(empty), ValidationMode::SkipPow)
+        .err()
+        .expect("corrupt tip state root must not open");
+    assert!(matches!(err, StorageError::CorruptState(_)), "{err:?}");
+
+    let db2 = TempDb::new("open-tip-height");
+    let mut st = init_relaxed(&db2);
+    let one = seal_plain(&st, GENESIS_TIME + 120, 61_002);
+    connect(&mut st, &one);
+    let height = st.tip().unwrap().height;
+    assert_eq!(height, 1);
+    drop(st);
+    overwrite_meta_row(
+        &db2,
+        gram_storage::schema::M_TIP_HEIGHT,
+        &height.to_le_bytes()[..7],
+    );
+    let err = Storage::open_with_mode(&db2.path, g, Some(empty), ValidationMode::SkipPow)
+        .err()
+        .expect("truncated tip height must not open");
+    assert!(matches!(err, StorageError::CorruptState(_)), "{err:?}");
+}
+
+#[test]
+fn open_rejects_mutated_genesis_identity_and_honors_pinned_genesis_id() {
+    let g = g_main();
+    let empty = empty_state_root(&g);
+
+    // A correct pinned id opens successfully; a different pinned id does not.
+    let db = TempDb::new("open-genesis-pinned");
+    let st = init_relaxed(&db);
+    let genesis_id = st.genesis_header().unwrap().block_id();
+    drop(st);
+    let pinned = Storage::open_pinned(&db.path, g, Some(empty), genesis_id).unwrap();
+    assert_eq!(pinned.tip().unwrap().block_id, genesis_id);
+    drop(pinned);
+    let err = Storage::open_pinned(&db.path, g, Some(empty), [0x33; 64])
+        .err()
+        .expect("wrong pinned genesis id must be rejected");
+    assert!(matches!(err, StorageError::InvalidGenesis(_)), "{err:?}");
+
+    // Mutate each persisted genesis identity field in its own fresh database.
+    let db = TempDb::new("open-genesis-id");
+    let st = init_relaxed(&db);
+    let genesis = st.genesis_header().unwrap();
+    drop(st);
+    overwrite_meta_row(
+        &db,
+        gram_storage::schema::M_GENESIS_ID,
+        &[0xAA; 64],
+    );
+    let err = Storage::open_with_mode(&db.path, g, Some(empty), ValidationMode::SkipPow)
+        .err()
+        .expect("mutated genesis.id must be rejected");
+    assert!(matches!(err, StorageError::CorruptState(_)), "{err:?}");
+
+    let db = TempDb::new("open-genesis-nonce");
+    let st = init_relaxed(&db);
+    drop(st);
+    overwrite_meta_row(
+        &db,
+        gram_storage::schema::M_GENESIS_NONCE,
+        &1u64.to_le_bytes(),
+    );
+    let err = Storage::open_with_mode(&db.path, g, Some(empty), ValidationMode::SkipPow)
+        .err()
+        .expect("mutated genesis.nonce must be rejected");
+    assert!(matches!(err, StorageError::CorruptState(_)), "{err:?}");
+
+    let db = TempDb::new("open-genesis-time");
+    let st = init_relaxed(&db);
+    drop(st);
+    overwrite_meta_row(
+        &db,
+        gram_storage::schema::M_GENESIS_TIME,
+        &(GENESIS_TIME + 1).to_le_bytes(),
+    );
+    let err = Storage::open_with_mode(&db.path, g, Some(empty), ValidationMode::SkipPow)
+        .err()
+        .expect("mutated genesis.time must be rejected");
+    assert!(matches!(err, StorageError::CorruptState(_)), "{err:?}");
+
+    // Mutate the stored genesis header itself: its canonical block id no
+    // longer equals genesis.id (and its nonce no longer equals genesis.nonce).
+    let db = TempDb::new("open-genesis-header");
+    let st = init_relaxed(&db);
+    let mut header = st.genesis_header().unwrap();
+    let genesis_header_id = header.block_id();
+    drop(st);
+    header.nonce += 1;
+    let encoded = header.encode();
+    overwrite_header_row(&db, &genesis_header_id, &encoded);
+    let err = Storage::open_with_mode(&db.path, g, Some(empty), ValidationMode::SkipPow)
+        .err()
+        .expect("mutated genesis header must be rejected");
+    assert!(matches!(err, StorageError::CorruptState(_)), "{err:?}");
+
+    assert_eq!(genesis.block_id(), genesis_header_id);
 }
 
 // A tiny compile-time statement-size constant check (keeps the verifier

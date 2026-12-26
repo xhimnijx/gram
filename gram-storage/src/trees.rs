@@ -162,7 +162,7 @@ impl RootRef {
                 }
             }
             1 => {
-                if hash != nf_leaf_hash(&bits) {
+                if depth != 0 || hash != nf_leaf_hash(&bits) {
                     return Err(StorageError::CorruptState(
                         "nullifier leaf root hash mismatch".into(),
                     ));
@@ -614,7 +614,6 @@ impl CommitmentTree {
                 self.zeros[level]
             } else {
                 let left = self.frontier[level];
-                self.frontier[level] = self.zeros[level];
                 left
             };
             let (left, right) = if ((index >> level) & 1) == 0 {
@@ -686,7 +685,6 @@ impl ExitTree {
                 self.zeros[level]
             } else {
                 let left = self.frontier[level];
-                self.frontier[level] = self.zeros[level];
                 left
             };
             let (left, right) = if ((index >> level) & 1) == 0 {
@@ -848,4 +846,209 @@ pub(crate) fn parse_u32(bytes: &[u8]) -> Result<u32, StorageError> {
 #[allow(dead_code)]
 fn _schema_anchor(id: u8) -> bool {
     schema::is_state_table(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::ExitClaim;
+    use gram_note::{path_root, NoteTree};
+    use std::collections::HashMap;
+
+    fn tree_leaf(index: u64) -> Hash {
+        hash_tagged("gram/test/tree-leaf", &[&index.to_le_bytes()])
+    }
+
+    /// Independent frontier oracle derived from the definition of the
+    /// left-to-right append tree, not from the incremental frontier algorithm.
+    fn expected_commit_frontier(gp0: &Hash, leaves: &[Hash]) -> [Hash; 32] {
+        let zeros = empty_roots(gp0);
+        let mut out = [[0u8; 64]; 32];
+        if leaves.is_empty() {
+            out.copy_from_slice(&zeros[..32]);
+            return out;
+        }
+        let mut levels: Vec<Vec<Hash>> = vec![leaves.iter().map(|leaf| h_leaf(gp0, leaf)).collect()];
+        for depth in 1..=32usize {
+            let mut next = Vec::with_capacity((levels[depth - 1].len() + 1) / 2);
+            for pair in levels[depth - 1].chunks(2) {
+                let left = pair[0];
+                let right = if pair.len() == 2 { pair[1] } else { zeros[depth - 1] };
+                next.push(h_node(gp0, (depth - 1) as u8, &left, &right));
+            }
+            levels.push(next);
+        }
+        for (level, slot) in out.iter_mut().enumerate() {
+            let index = ((leaves.len() - 1) >> level) & !1usize;
+            *slot = levels[level]
+                .get(index)
+                .copied()
+                .unwrap_or(zeros[level]);
+        }
+        out
+    }
+
+    #[test]
+    fn commitment_tree_matches_note_tree_for_every_prefix_through_512() {
+        let g = hash_tagged("gram/test/tree-chain", &[]);
+        let gp0 = gram_pow::pool_context(&g, 0);
+        let zeros = empty_roots(&gp0);
+        let mut tree = CommitmentTree::new(
+            gp0,
+            0,
+            zeros[..32].try_into().unwrap(),
+            zeros[32],
+        );
+        let mut note = NoteTree::new(gp0);
+        let mut leaves: Vec<Hash> = Vec::new();
+        let mut nodes: HashMap<(u8, u32), Hash> = HashMap::new();
+        let mut consumed_writes = 0usize;
+        assert_eq!(tree.root, note.root());
+        assert_eq!(tree.frontier, zeros[..32]);
+        for index in 0..512u64 {
+            let commitment = tree_leaf(index);
+            let (note_index, note_root) = note.append(&commitment).unwrap();
+            assert_eq!(note_index, index);
+            tree.append(&commitment).unwrap();
+            for &(level, node_index, hash) in &tree.node_writes[consumed_writes..] {
+                nodes.insert((level, node_index), hash);
+            }
+            consumed_writes = tree.node_writes.len();
+            leaves.push(commitment);
+            assert_eq!(tree.count, index + 1);
+            assert_eq!(
+                tree.root, note_root,
+                "commitment root diverged after {} leaves",
+                index + 1
+            );
+            assert_eq!(tree.frontier, expected_commit_frontier(&gp0, &leaves));
+            if index < 16 || (index + 1).is_power_of_two() || index == 511 {
+                for j in 0..=index {
+                    let note_path = note.path(j).unwrap();
+                    let mut path = [[0u8; 64]; 32];
+                    for (level, slot) in path.iter_mut().enumerate() {
+                        let sibling = ((j as u32) >> level) ^ 1;
+                        *slot = nodes
+                            .get(&(level as u8, sibling))
+                            .copied()
+                            .unwrap_or(zeros[level]);
+                    }
+                    assert_eq!(
+                        path,
+                        note_path,
+                        "path for leaf {j} diverged after {} leaves",
+                        index + 1
+                    );
+                    assert_eq!(
+                        path_root(&gp0, &leaves[j as usize], j as u32, &path),
+                        tree.root
+                    );
+                }
+            }
+        }
+        assert_eq!(leaves.len(), 512);
+    }
+
+    fn sample_claim(index: u64) -> ExitClaim {
+        let h = |tag: &str, slot: u8| {
+            hash_tagged(tag, &[&index.to_le_bytes(), &[slot]])
+        };
+        ExitClaim {
+            txid: h("gram/test/exit-txid", 0),
+            height: index + 1,
+            v0: index + 1,
+            v1: index + 2,
+            exit_value: 2 * index + 3,
+            openings_digest: h("gram/test/exit-digest", 1),
+            nf0: h("gram/test/exit-nf0", 2),
+            nf1: h("gram/test/exit-nf1", 3),
+        }
+    }
+
+    /// Independent full recomputation from the leaf prefix, padding every
+    /// missing sibling with the canonical exit empty root at that level.
+    fn full_exit_root(zeros: &[Hash; 33], leaves: &[Hash]) -> Hash {
+        if leaves.is_empty() {
+            return zeros[32];
+        }
+        let mut level = leaves.to_vec();
+        for depth in 0..32usize {
+            let mut next = Vec::with_capacity((level.len() + 1) / 2);
+            for pair in level.chunks(2) {
+                let left = pair[0];
+                let right = if pair.len() == 2 { pair[1] } else { zeros[depth] };
+                next.push(hash_tagged(
+                    "gram/v0/exit-node",
+                    &[&[depth as u8], &left, &right],
+                ));
+            }
+            level = next;
+        }
+        level[0]
+    }
+
+    fn expected_exit_frontier(zeros: &[Hash; 33], leaves: &[Hash]) -> [Hash; 32] {
+        let mut out = [[0u8; 64]; 32];
+        if leaves.is_empty() {
+            out.copy_from_slice(&zeros[..32]);
+            return out;
+        }
+        let mut levels: Vec<Vec<Hash>> = vec![leaves.to_vec()];
+        for depth in 1..=32usize {
+            let mut next = Vec::with_capacity((levels[depth - 1].len() + 1) / 2);
+            for pair in levels[depth - 1].chunks(2) {
+                let left = pair[0];
+                let right = if pair.len() == 2 { pair[1] } else { zeros[depth - 1] };
+                next.push(hash_tagged(
+                    "gram/v0/exit-node",
+                    &[&[(depth - 1) as u8], &left, &right],
+                ));
+            }
+            levels.push(next);
+        }
+        for (level, slot) in out.iter_mut().enumerate() {
+            let index = ((leaves.len() - 1) >> level) & !1usize;
+            *slot = levels[level]
+                .get(index)
+                .copied()
+                .unwrap_or(zeros[level]);
+        }
+        out
+    }
+
+    #[test]
+    fn exit_tree_matches_independent_full_recompute_for_every_prefix_through_512() {
+        let zeros = exit_zero_roots();
+        let mut tree = ExitTree::new(0, zeros[..32].try_into().unwrap(), zeros[32]);
+        let mut claims = Vec::new();
+        let mut leaves: Vec<Hash> = Vec::new();
+        assert_eq!(tree.root, zeros[32]);
+        assert_eq!(tree.frontier, zeros[..32]);
+        for index in 0..512u64 {
+            let claim = sample_claim(index);
+            tree.append(&claim).unwrap();
+            claims.push(claim);
+            leaves.push(exit_leaf_hash(&claims[index as usize]));
+            assert_eq!(tree.count, index + 1);
+            assert_eq!(
+                tree.root,
+                full_exit_root(&zeros, &leaves),
+                "exit root diverged after {} claims",
+                index + 1
+            );
+            assert_eq!(tree.frontier, expected_exit_frontier(&zeros, &leaves));
+        }
+        assert_eq!(claims.len(), 512);
+    }
+
+    #[test]
+    fn root_ref_leaf_decode_requires_zero_depth() {
+        let key = tree_leaf(999);
+        let bytes = RootRef::leaf(&key).encode();
+        assert_eq!(RootRef::decode(&bytes).unwrap(), RootRef::leaf(&key));
+        let mut bad = bytes.clone();
+        bad[1] = 1; // depth u16 LE = 1, illegal for a leaf root reference
+        let err = RootRef::decode(&bad).unwrap_err();
+        assert!(matches!(err, StorageError::CorruptState(_)), "{err:?}");
+    }
 }

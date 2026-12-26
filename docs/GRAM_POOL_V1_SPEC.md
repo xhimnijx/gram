@@ -8,7 +8,7 @@ The circuit proves knowledge of a valid fixed-arity 2-input/2-output shielded sp
 
 ## 2. Field, extension and frozen primitives
 
-- Base field: **KoalaBear**, `p = 2^31 - 2^24 + 1 = 0x7f800001`, via `p3-koala-bear = "=0.8.0"`. Every serialized base-field value is a 4-byte `u32` little-endian and MUST be strictly `< p`.
+- Base field: **KoalaBear**, `p = 2^31 - 2^24 + 1 = 0x7f000001`, via `p3-koala-bear = "=0.8.0"`. Every serialized base-field value is a 4-byte `u32` little-endian and MUST be strictly `< p`.
 - Challenge field: quartic extension **`KoalaBear^4`** (`BinomialExtensionField<KoalaBear, 4>`), challenge dimension 4. This is the Plonky3 FRI challenge field and provides the ~124-bit extension-field batching/challenge space. It is not a second execution field.
 - Poseidon1: the exact `default_koalabear_poseidon1_24` parameters, width 24, round constants `KOALABEAR_POSEIDON1_RC_24`, cubic S-box `x^3`, provided by `p3-poseidon1 = "=0.8.0"`. All permutations in trace and reference evaluator use this single primitive. No custom round constants, optimized S-box variant or reduced-round variant is permitted in V1.
 - Digest: **12 base-field elements**, each `< p`; canonical encoding is 12 `u32` little-endian words = 48 bytes. `12*31 = 372` bits. Poseidon1 collision security is the ~124-bit BHT quantum-collision target (`2^(372/3)`), not 128-bit. The outer PCS uses SHA-512 independently and does not reduce the algebraic-hash assumption to Poseidon1.

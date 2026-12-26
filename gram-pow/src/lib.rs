@@ -1,19 +1,33 @@
 #![forbid(unsafe_code)]
-//! Gram Option A Phase A1: canonical 316-byte headers, Argon2d PoW,
-//! Block-1-anchored integer ASERT, work, emission, public coinbase checks and
-//! the frozen-statement transaction-kind binding. This crate is pure Rust and
-//! deliberately has no signature, verifier, proving or classical-PK dependency.
+//! Gram PoW consensus primitives: canonical 316-byte headers, Argon2d PoW,
+//! Block-1-anchored integer ASERT, work, emission and the transaction Merkle
+//! root, together with the Phase V1-2 `pool_v1` public coinbase, ciphertext
+//! layout and TurnstileExit helpers. This crate is pure Rust, keeps
+//! `#![forbid(unsafe_code)]`, and adds no signature or classical-PK dependency.
 
 use std::fmt;
 
 use argon2::{Algorithm, Argon2, AssociatedData, ParamsBuilder, Version};
-use gram_note::note_commitment;
+use gram_circuit_v1::native::{
+    ct_binding_digest_v1 as native_ct_binding_digest_v1, hash_note_v1,
+    hash_pool_v1 as native_hash_pool_v1, sponge_v1,
+};
+use gram_circuit_v1::types::Val;
 use gram_types::{hash_tagged, Hash};
 use num_bigint::BigUint;
+use p3_field::PrimeField32;
 use sha2::{Digest as _, Sha512};
+use subtle::{Choice, ConstantTimeEq};
 
 pub type U256Bytes = [u8; 32];
-pub type CiphertextBytes = [u8; CIPHERTEXT_LEN];
+pub type CiphertextV1 = [u8; CT_V1_LEN];
+/// Compatibility alias for callers that used the pre-V1-2 ciphertext name.
+pub type CiphertextBytes = CiphertextV1;
+/// A canonical 12-element KoalaBear digest, serialized as 12 little-endian
+/// `u32` words. Every word must be strictly below [`KOALA_BEAR_MODULUS`].
+pub type DigestV1 = [u32; DIGEST_V1_WORDS];
+/// Four canonical KoalaBear words (`rho` or `rcm`).
+pub type Words4V1 = [u32; 4];
 
 pub const HEADER_VERSION: u32 = 1;
 pub const HEADER_LEN: usize = 316;
@@ -29,24 +43,87 @@ pub const ASERT_A1: u128 = 2_986_841_303;
 pub const ASERT_A2: u128 = 974_731_910;
 pub const ASERT_A3: u128 = 332_319_709;
 pub const MAX_BLOCK_BYTES: usize = 8 * 1024 * 1024;
-pub const MAX_REGULAR_TXS: usize = 8;
+pub const MAX_REGULAR_TXS: usize = 16;
 pub const HALVING_INTERVAL: u64 = 1_051_200;
 pub const INITIAL_SUBSIDY_ATOMS: u64 = 5_000_000_000;
 pub const TAIL_SUBSIDY_ATOMS: u64 = 78_125_000;
 pub const ATOMS_PER_GRAM: u64 = 100_000_000;
 pub const MATURITY_BLOCKS: u64 = 100;
 pub const ANCHOR_WINDOW: usize = 2000;
+// These two names are retained from the archived v0 consensus layer. They are
+// not the pool_v1 wire sizes (pool_v1 uses gram-circuit-v1's 345-byte
+// StatementV1 and ProofV1 <= 524288 bytes).
 pub const STATEMENT_BYTES: usize = 547;
 pub const CANONICAL_PROOF_BYTES: usize = 223_007;
-pub const CIPHERTEXT_LEN: usize = 1852;
-pub const EXIT_CT_MAGIC: [u8; 16] = *b"GRAM/V0/EXIT\x00\x00\x00\x00";
-pub const EXIT_OPENINGS_V1_LEN: usize = 272;
-pub const EXIT_CT_HASH_RANGE: std::ops::Range<usize> = 16..80;
+
+// ---------------------------------------------------------------------------
+// Phase V1-2: pool_v1 native field encodings
+// ---------------------------------------------------------------------------
+
+/// KoalaBear prime modulus, `2^31 - 2^24 + 1`.
+pub const KOALA_BEAR_MODULUS: u32 = 0x7f00_0001;
+pub const DIGEST_V1_WORDS: usize = 12;
+pub const DIGEST_V1_BYTES: usize = DIGEST_V1_WORDS * 4;
+pub const WORDS4_V1_BYTES: usize = 16;
+
+// ---------------------------------------------------------------------------
+// Phase V1-2: canonical `pool_v1` ciphertext (ct) layout
+// ---------------------------------------------------------------------------
+
+pub const CT_V1_LEN: usize = 1852;
+/// Compatibility alias: pool_v1 ciphertexts keep the 1,852-byte arity.
+pub const CIPHERTEXT_LEN: usize = CT_V1_LEN;
+pub const CT_V1_VERSION: u8 = 0x01;
+/// Byte 0 is the version; byte 1 is the view tag for Normal ciphertexts.
+pub const CT_V1_VIEW_TAG_OFFSET: usize = 1;
+pub const CT_V1_KEM_RANGE: std::ops::Range<usize> = 2..1570;
+pub const CT_V1_KEM_LEN: usize = 1568;
+pub const CT_V1_AEAD_RANGE: std::ops::Range<usize> = 1570..1852;
+pub const CT_V1_AEAD_LEN: usize = 282;
+pub const NOTE_AEAD_TAG_LEN: usize = 16;
+pub const NOTE_PLAINTEXT_V1_LEN: usize = 266;
+pub const NOTE_VALUE_RANGE_V1: std::ops::Range<usize> = 0..8;
+pub const NOTE_RHO_RANGE_V1: std::ops::Range<usize> = 8..24;
+pub const NOTE_RCM_RANGE_V1: std::ops::Range<usize> = 24..40;
+pub const NOTE_PLAINTEXT_PADDING_LEN: usize = 226;
+pub const VIEW_TAG_DOMAIN_V1: &[u8] = b"gram/v1/view-tag";
+pub const NOTE_AEAD_DOMAIN_V1: &[u8] = b"gram/v1/note-aead";
+pub const NOTE_AEAD_AAD_V1_LEN: usize = 17 + DIGEST_V1_BYTES + 1570;
+
+// A V1-2 choice (not part of the frozen V1-1 domain table): the exit opening
+// digest uses the next Poseidon1 sponge domain and the same field layout as a
+// note opening. See `exit_openings_digest_v1` and docs/PHASE_V1_2_REPORT.md.
+pub const H_EXIT_V1: u32 = 0x1008;
+
+/// New 16-byte TurnstileExit magic, deliberately distinct from the archived
+/// `GRAM/V0/EXIT\0\0\0\0` marker.
+pub const EXIT_CT_MAGIC_V1: [u8; 16] = *b"GRAMEXIT/V1\x00\x00\x00\x00\x00";
+/// Compatibility name for the current (V1-2) TurnstileExit magic.
+pub const EXIT_CT_MAGIC: [u8; 16] = EXIT_CT_MAGIC_V1;
+/// `ct0[0..16] = magic`, `ct0[16..64] = opening digest`, `ct0[64..1852] = 0`.
+pub const EXIT_CT_OPENING_DIGEST_RANGE: std::ops::Range<usize> = 16..64;
+pub const EXIT_CT_ZERO_TAIL_RANGE: std::ops::Range<usize> = 64..CT_V1_LEN;
+pub const EXIT_OPENING_V1_LEN: usize = 8 + DIGEST_V1_BYTES + 2 * WORDS4_V1_BYTES;
+pub const EXIT_OPENINGS_V1_LEN: usize = 2 * EXIT_OPENING_V1_LEN;
+
+// ---------------------------------------------------------------------------
+// Phase V1-2: pool_v1 public coinbase
+// ---------------------------------------------------------------------------
+
+pub const COINBASE_V1_VERSION: u8 = 1;
+pub const COINBASE_V1_MIN_OUTPUTS: usize = 1;
+pub const COINBASE_V1_MAX_OUTPUTS: usize = 128;
+pub const COINBASE_OUTPUT_V1_LEN: usize = 8 + DIGEST_V1_BYTES + 2 * WORDS4_V1_BYTES;
+pub const COINBASE_V1_HEADER_LEN: usize = 1 + 8 + 8 + 8 + 1;
+pub const COINBASE_V1_MIN_LEN: usize =
+    COINBASE_V1_HEADER_LEN + COINBASE_V1_MIN_OUTPUTS * COINBASE_OUTPUT_V1_LEN;
+pub const COINBASE_V1_MAX_LEN: usize =
+    COINBASE_V1_HEADER_LEN + COINBASE_V1_MAX_OUTPUTS * COINBASE_OUTPUT_V1_LEN;
+pub const COINBASE_ID_DOMAIN_V1: &str = "gram/v1/coinbase-id";
+
 pub const FUTURE_RELAY_SECONDS: u64 = 600;
 pub const FUTURE_MAX_LOCAL_SECONDS: u64 = 7_200;
 pub const GENESIS_TIME: u64 = GENESIS_TIME_PLACEHOLDER;
-pub const COINBASE_OUTPUT_LEN: usize = 8 + 64 + 32 + 32 + 64 + CIPHERTEXT_LEN;
-pub const COINBASE_V1_LEN: usize = 1 + 8 + 8 + 8 + 2 * COINBASE_OUTPUT_LEN;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PowError {
@@ -59,6 +136,10 @@ pub enum PowError {
     InvalidGenesis(&'static str),
     InvalidBlock1Timestamp,
     InvalidCoinbase(&'static str),
+    NonCanonicalWordV1(u32),
+    WrongDigestV1Length(usize),
+    WrongWords4V1Length(usize),
+    InvalidExitOpening(&'static str),
     InvalidExitCiphertext(&'static str),
     InvalidExitOpeningCount,
     Argon2(argon2::Error),
@@ -527,13 +608,11 @@ pub fn cumulative_pretail_atoms() -> u128 {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CoinbaseOutput {
+pub struct CoinbaseOutputV1 {
     pub value: u64,
-    pub address: Hash,
-    pub rho: [u8; 32],
-    pub rcm: [u8; 32],
-    pub commitment: Hash,
-    pub ciphertext: CiphertextBytes,
+    pub pk: DigestV1,
+    pub rho: [u32; 4],
+    pub rcm: [u32; 4],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -542,95 +621,591 @@ pub struct CoinbaseV1 {
     pub height: u64,
     pub subsidy: u64,
     pub fees_total: u64,
-    pub outputs: [CoinbaseOutput; 2],
+    pub outputs: Vec<CoinbaseOutputV1>,
 }
 
+// ---------------------------------------------------------------------------
+// pool_v1 canonical words, digests and frozen-native hashing wrappers
+// ---------------------------------------------------------------------------
+
+pub fn is_canonical_word_v1(word: u32) -> bool {
+    word < KOALA_BEAR_MODULUS
+}
+
+fn validate_digest_v1(digest: &DigestV1) -> Result<(), PowError> {
+    for &word in digest {
+        if !is_canonical_word_v1(word) {
+            return Err(PowError::NonCanonicalWordV1(word));
+        }
+    }
+    Ok(())
+}
+
+fn validate_words4_v1(words: &[u32; 4]) -> Result<(), PowError> {
+    for &word in words {
+        if !is_canonical_word_v1(word) {
+            return Err(PowError::NonCanonicalWordV1(word));
+        }
+    }
+    Ok(())
+}
+
+/// Encode a 12-word digest as its canonical 48-byte little-endian encoding.
+pub fn encode_digest_v1(digest: &DigestV1) -> Result<[u8; DIGEST_V1_BYTES], PowError> {
+    let mut out = [0u8; DIGEST_V1_BYTES];
+    for (index, &word) in digest.iter().enumerate() {
+        if !is_canonical_word_v1(word) {
+            return Err(PowError::NonCanonicalWordV1(word));
+        }
+        out[4 * index..4 * index + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// Decode exactly 48 bytes into a canonical 12-word digest.
+pub fn decode_digest_v1(bytes: &[u8]) -> Result<DigestV1, PowError> {
+    if bytes.len() != DIGEST_V1_BYTES {
+        return Err(PowError::WrongDigestV1Length(bytes.len()));
+    }
+    let mut out = [0u32; DIGEST_V1_WORDS];
+    for (index, word) in out.iter_mut().enumerate() {
+        let value = u32::from_le_bytes(
+            bytes[4 * index..4 * index + 4]
+                .try_into()
+                .expect("digest length checked"),
+        );
+        if !is_canonical_word_v1(value) {
+            return Err(PowError::NonCanonicalWordV1(value));
+        }
+        *word = value;
+    }
+    Ok(out)
+}
+
+/// Encode four canonical words (rho or rcm) as 16 little-endian bytes.
+pub fn encode_words4_v1(words: &[u32; 4]) -> Result<[u8; WORDS4_V1_BYTES], PowError> {
+    let mut out = [0u8; WORDS4_V1_BYTES];
+    for (index, &word) in words.iter().enumerate() {
+        if !is_canonical_word_v1(word) {
+            return Err(PowError::NonCanonicalWordV1(word));
+        }
+        out[4 * index..4 * index + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// Decode exactly 16 bytes into four canonical words.
+pub fn decode_words4_v1(bytes: &[u8]) -> Result<[u32; 4], PowError> {
+    if bytes.len() != WORDS4_V1_BYTES {
+        return Err(PowError::WrongWords4V1Length(bytes.len()));
+    }
+    let mut out = [0u32; 4];
+    for (index, word) in out.iter_mut().enumerate() {
+        let value = u32::from_le_bytes(
+            bytes[4 * index..4 * index + 4]
+                .try_into()
+                .expect("word count checked"),
+        );
+        if !is_canonical_word_v1(value) {
+            return Err(PowError::NonCanonicalWordV1(value));
+        }
+        *word = value;
+    }
+    Ok(out)
+}
+
+fn digest_v1_to_field(digest: &DigestV1) -> [Val; DIGEST_V1_WORDS] {
+    core::array::from_fn(|index| Val::new(digest[index]))
+}
+
+fn field_digest_to_v1(digest: &[Val; DIGEST_V1_WORDS]) -> DigestV1 {
+    core::array::from_fn(|index| digest[index].as_canonical_u32())
+}
+
+fn words4_v1_to_field(words: &[u32; 4]) -> [Val; 4] {
+    core::array::from_fn(|index| Val::new(words[index]))
+}
+
+fn value_limbs_v1(value: u64) -> [Val; 4] {
+    core::array::from_fn(|index| Val::new(((value >> (16 * index)) & 0xffff) as u32))
+}
+
+/// `g_pool1 = H_POOL(g_chain[64] || 1)` as the canonical 12-word digest.
+pub fn hash_pool_v1(g_chain: &[u8; 64]) -> DigestV1 {
+    field_digest_to_v1(&native_hash_pool_v1(g_chain))
+}
+
+/// `H_NOTE(g_pool1, value_limbs, pk, rho, rcm)` in canonical digest form.
+///
+/// `value` is represented as four 16-bit little-endian limbs, exactly as the
+/// frozen gram-circuit-v1 native relation and AIR use it. All field words are
+/// checked to be canonical. This is the sole pool_v1 coinbase commitment
+/// derivation; it is not the archived v0 `note_commitment` function.
+pub fn note_commitment_v1(
+    g_pool1: &DigestV1,
+    value: u64,
+    pk: &DigestV1,
+    rho: &[u32; 4],
+    rcm: &[u32; 4],
+) -> Result<DigestV1, PowError> {
+    validate_digest_v1(g_pool1)?;
+    validate_digest_v1(pk)?;
+    validate_words4_v1(rho)?;
+    validate_words4_v1(rcm)?;
+    let commitment = hash_note_v1(
+        &digest_v1_to_field(g_pool1),
+        &value_limbs_v1(value),
+        &digest_v1_to_field(pk),
+        &words4_v1_to_field(rho),
+        &words4_v1_to_field(rcm),
+    );
+    Ok(field_digest_to_v1(&commitment))
+}
+
+/// `ct_binding_digest = H_CT(g_pool1, ct0, ct1)` via the frozen native API,
+/// returned as the canonical 12-word digest. This is the digest that must be
+/// placed in a pool_v1 `StatementV1.ct_binding_digest`.
+pub fn ct_binding_digest_v1(
+    g_pool1: &DigestV1,
+    ct0: &CiphertextV1,
+    ct1: &CiphertextV1,
+) -> Result<DigestV1, PowError> {
+    validate_digest_v1(g_pool1)?;
+    let digest = native_ct_binding_digest_v1(&digest_v1_to_field(g_pool1), ct0, ct1);
+    Ok(field_digest_to_v1(&digest))
+}
+
+// ---------------------------------------------------------------------------
+// pool_v1 ciphertext layout: view tag, AEAD inputs and kind classification
+// ---------------------------------------------------------------------------
+
+/// First byte of `SHA-512("gram/v1/view-tag" || ss[32] || g_pool1_bytes[48])`.
+pub fn view_tag_v1(ss: &[u8; 32], g_pool1_bytes: &[u8; DIGEST_V1_BYTES]) -> u8 {
+    let mut hasher = Sha512::new();
+    hasher.update(VIEW_TAG_DOMAIN_V1);
+    hasher.update(ss);
+    hasher.update(g_pool1_bytes);
+    hasher.finalize()[0]
+}
+
+/// Constant-time comparison of a supplied view tag with the recomputed tag.
+pub fn verify_view_tag_v1(
+    view_tag: u8,
+    ss: &[u8; 32],
+    g_pool1_bytes: &[u8; DIGEST_V1_BYTES],
+) -> bool {
+    view_tag.ct_eq(&view_tag_v1(ss, g_pool1_bytes)).into()
+}
+
+/// Pack a Normal `pool_v1` ciphertext: `version(1) || view_tag(1) || KEM(1568)
+/// || AEAD(282)`. Byte 0 is `0x01`, byte 1 is the view tag and `kem`/`aead` are
+/// the raw 1568-byte KEM ciphertext and 266+16-byte AEAD ciphertext/tag.
+pub fn normal_ct_v1(
+    view_tag: u8,
+    kem: &[u8; CT_V1_KEM_LEN],
+    aead: &[u8; CT_V1_AEAD_LEN],
+) -> CiphertextV1 {
+    let mut ct = [0u8; CT_V1_LEN];
+    ct[0] = CT_V1_VERSION;
+    ct[CT_V1_VIEW_TAG_OFFSET] = view_tag;
+    ct[CT_V1_KEM_RANGE].copy_from_slice(kem);
+    ct[CT_V1_AEAD_RANGE].copy_from_slice(aead);
+    ct
+}
+
+/// Validate a Normal ciphertext's version byte and return its view tag from
+/// `ct[1]`.
+pub fn normal_view_tag_v1(ct: &CiphertextV1) -> Result<u8, PowError> {
+    if !bool::from(ct[0].ct_eq(&CT_V1_VERSION)) {
+        return Err(PowError::InvalidExitCiphertext(
+            "normal ciphertext version is not 1",
+        ));
+    }
+    Ok(ct[CT_V1_VIEW_TAG_OFFSET])
+}
+
+/// Validate a Normal ciphertext's version byte. KEM/AEAD bytes and the view
+/// tag are otherwise opaque here; the caller verifies the view tag from the
+/// shared secret and authenticates the AEAD ciphertext.
+pub fn validate_normal_ciphertext_v1(ct: &CiphertextV1) -> Result<(), PowError> {
+    normal_view_tag_v1(ct).map(|_| ())
+}
+
+/// Build the 266-byte AEAD plaintext: `value(8 LE) || rho(16 LE) || rcm(16 LE)
+/// || 226 zero bytes`. rho/rcm words must be canonical KoalaBear words.
+pub fn note_plaintext_v1(
+    value: u64,
+    rho: &[u32; 4],
+    rcm: &[u32; 4],
+) -> Result<[u8; NOTE_PLAINTEXT_V1_LEN], PowError> {
+    let rho_bytes = encode_words4_v1(rho)?;
+    let rcm_bytes = encode_words4_v1(rcm)?;
+    let mut plaintext = [0u8; NOTE_PLAINTEXT_V1_LEN];
+    plaintext[NOTE_VALUE_RANGE_V1].copy_from_slice(&value.to_le_bytes());
+    plaintext[NOTE_RHO_RANGE_V1].copy_from_slice(&rho_bytes);
+    plaintext[NOTE_RCM_RANGE_V1].copy_from_slice(&rcm_bytes);
+    Ok(plaintext)
+}
+
+/// AEAD associated data: `"gram/v1/note-aead" || g_pool1_bytes[48] ||
+/// ct[0..1570]` (version, view tag and KEM ciphertext). The returned array is
+/// 1,635 bytes. `g_pool1_bytes` is the canonical 48-byte digest encoding.
+pub fn note_aead_aad_v1(
+    g_pool1_bytes: &[u8; DIGEST_V1_BYTES],
+    ct: &CiphertextV1,
+) -> [u8; NOTE_AEAD_AAD_V1_LEN] {
+    let mut aad = [0u8; NOTE_AEAD_AAD_V1_LEN];
+    let mut at = 0usize;
+    aad[at..at + NOTE_AEAD_DOMAIN_V1.len()].copy_from_slice(NOTE_AEAD_DOMAIN_V1);
+    at += NOTE_AEAD_DOMAIN_V1.len();
+    aad[at..at + DIGEST_V1_BYTES].copy_from_slice(g_pool1_bytes);
+    at += DIGEST_V1_BYTES;
+    aad[at..].copy_from_slice(&ct[..CT_V1_AEAD_RANGE.start]);
+    aad
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxKindV1 {
+    Normal,
+    TurnstileExit,
+    Invalid,
+}
+
+/// Classify the ciphertext pair's public layout, inspecting every byte needed
+/// for the decision without data-dependent early exit.
+///
+/// * `Normal`: byte 0 of both ciphertexts is `0x01`.
+/// * `TurnstileExit`: `ct0 = magic(16) || opening_digest(48) || zeros(1788)` and
+///   `ct1` is all zero.
+/// * `Invalid`: everything else.
+///
+/// This is a layout classifier, not opening validation: callers must recompute
+/// `exit_openings_digest_v1` and the two `note_commitment_v1` values (or call
+/// `validate_turnstile_exit_v1`). The digest bytes in `ct0[16..64]` may be any
+/// value for classification; an all-zero digest fails full validation because
+/// it cannot equal a recomputed opening digest with meaningful probability.
+pub fn classify_tx_kind_v1(ct0: &CiphertextV1, ct1: &CiphertextV1) -> TxKindV1 {
+    let normal = ct0[0].ct_eq(&CT_V1_VERSION) & ct1[0].ct_eq(&CT_V1_VERSION);
+    let mut exit = Choice::from(1u8);
+    for (byte, magic) in ct0[..EXIT_CT_MAGIC_V1.len()]
+        .iter()
+        .zip(EXIT_CT_MAGIC_V1.iter())
+    {
+        exit = exit & byte.ct_eq(magic);
+    }
+    for byte in &ct0[EXIT_CT_ZERO_TAIL_RANGE.start..] {
+        exit = exit & byte.ct_eq(&0u8);
+    }
+    for byte in ct1.iter() {
+        exit = exit & byte.ct_eq(&0u8);
+    }
+    if bool::from(exit) {
+        TxKindV1::TurnstileExit
+    } else if bool::from(normal) {
+        TxKindV1::Normal
+    } else {
+        TxKindV1::Invalid
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TurnstileExit public openings (V1-2, not a frozen V1-1 domain)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExitOpeningV1 {
+    pub value: u64,
+    pub pk: DigestV1,
+    pub rho: [u32; 4],
+    pub rcm: [u32; 4],
+}
+
+impl ExitOpeningV1 {
+    fn validate(&self) -> Result<(), PowError> {
+        validate_digest_v1(&self.pk)?;
+        validate_words4_v1(&self.rho)?;
+        validate_words4_v1(&self.rcm)?;
+        Ok(())
+    }
+
+    /// Canonical 88-byte record: `value(8 LE) || pk(48 LE canonical words) ||
+    /// rho(16 LE) || rcm(16 LE)`.
+    pub fn encode(&self) -> Result<[u8; EXIT_OPENING_V1_LEN], PowError> {
+        self.validate()?;
+        let mut out = [0u8; EXIT_OPENING_V1_LEN];
+        out[..8].copy_from_slice(&self.value.to_le_bytes());
+        out[8..56].copy_from_slice(&encode_digest_v1(&self.pk)?);
+        out[56..72].copy_from_slice(&encode_words4_v1(&self.rho)?);
+        out[72..88].copy_from_slice(&encode_words4_v1(&self.rcm)?);
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, PowError> {
+        if bytes.len() != EXIT_OPENING_V1_LEN {
+            return Err(PowError::InvalidExitOpening("canonical length"));
+        }
+        let value = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let pk = decode_digest_v1(&bytes[8..56])?;
+        let rho = decode_words4_v1(&bytes[56..72])?;
+        let rcm = decode_words4_v1(&bytes[72..88])?;
+        Ok(Self {
+            value,
+            pk,
+            rho,
+            rcm,
+        })
+    }
+}
+
+/// Canonical two-opening encoding, each record exactly 88 bytes (176 total).
+pub fn encode_exit_openings_v1(
+    openings: &[ExitOpeningV1; 2],
+) -> Result<[u8; EXIT_OPENINGS_V1_LEN], PowError> {
+    let mut out = [0u8; EXIT_OPENINGS_V1_LEN];
+    out[..EXIT_OPENING_V1_LEN].copy_from_slice(&openings[0].encode()?);
+    out[EXIT_OPENING_V1_LEN..].copy_from_slice(&openings[1].encode()?);
+    Ok(out)
+}
+
+pub fn decode_exit_openings_v1(bytes: &[u8]) -> Result<[ExitOpeningV1; 2], PowError> {
+    if bytes.len() != EXIT_OPENINGS_V1_LEN {
+        return Err(PowError::InvalidExitOpeningCount);
+    }
+    Ok([
+        ExitOpeningV1::decode(&bytes[..EXIT_OPENING_V1_LEN])?,
+        ExitOpeningV1::decode(&bytes[EXIT_OPENING_V1_LEN..])?,
+    ])
+}
+
+/// V1-2 TurnstileExit opening digest:
+/// `sponge_v1(0x1008, g_pool1[12] || opening0_fields[24] || opening1_fields[24])`
+/// where each opening's fields are `value_limbs[4] || pk[12] || rho[4] ||
+/// rcm[4]` (value as four 16-bit limbs). The domain and layout are a Phase
+/// V1-2 choice; they are not part of the frozen V1-1 hash table.
+pub fn exit_openings_digest_v1(
+    g_pool1: &DigestV1,
+    openings: &[ExitOpeningV1; 2],
+) -> Result<DigestV1, PowError> {
+    validate_digest_v1(g_pool1)?;
+    let mut elements = Vec::with_capacity(12 + 2 * (4 + 12 + 4 + 4));
+    elements.extend_from_slice(&digest_v1_to_field(g_pool1));
+    for opening in openings {
+        opening.validate()?;
+        elements.extend_from_slice(&value_limbs_v1(opening.value));
+        elements.extend_from_slice(&digest_v1_to_field(&opening.pk));
+        elements.extend_from_slice(&words4_v1_to_field(&opening.rho));
+        elements.extend_from_slice(&words4_v1_to_field(&opening.rcm));
+    }
+    debug_assert_eq!(elements.len(), 60);
+    Ok(field_digest_to_v1(&sponge_v1(H_EXIT_V1, &elements)))
+}
+
+/// Build `ct0` for TurnstileExit: `magic(16) || opening_digest(48) ||
+/// zero_tail(1788)`. `ct1` must be the all-zero 1,852-byte array.
+pub fn turnstile_exit_ciphertext_v1(
+    g_pool1: &DigestV1,
+    openings: &[ExitOpeningV1; 2],
+) -> Result<CiphertextV1, PowError> {
+    let digest = exit_openings_digest_v1(g_pool1, openings)?;
+    let digest_bytes = encode_digest_v1(&digest)?;
+    let mut ct = [0u8; CT_V1_LEN];
+    ct[..EXIT_CT_MAGIC_V1.len()].copy_from_slice(&EXIT_CT_MAGIC_V1);
+    ct[EXIT_CT_OPENING_DIGEST_RANGE].copy_from_slice(&digest_bytes);
+    Ok(ct)
+}
+
+/// Full pool_v1 TurnstileExit check. Recomputes both note commitments from the
+/// public openings using frozen `hash_note_v1`, enforces distinct commitments,
+/// validates the exact exit ciphertext layout (output0 magic/digest/zero tail
+/// and zero output1), binds `g_pool1`, and returns the positive checked sum of
+/// the two exit values. Value zero is allowed for one opening only if the
+/// other is positive.
+pub fn validate_turnstile_exit_v1(
+    g_pool1: &DigestV1,
+    expected_commitments: &[DigestV1; 2],
+    openings: &[ExitOpeningV1; 2],
+    output0_ct: &CiphertextV1,
+    output1_ct: &CiphertextV1,
+) -> Result<u64, PowError> {
+    validate_digest_v1(g_pool1)?;
+    if expected_commitments[0] == expected_commitments[1] {
+        return Err(PowError::InvalidExitCiphertext(
+            "duplicate exit commitments",
+        ));
+    }
+    if classify_tx_kind_v1(output0_ct, output1_ct) != TxKindV1::TurnstileExit {
+        return Err(PowError::InvalidExitCiphertext(
+            "not a TurnstileExit ciphertext layout",
+        ));
+    }
+    let digest = exit_openings_digest_v1(g_pool1, openings)?;
+    let digest_bytes = encode_digest_v1(&digest)?;
+    if output0_ct[EXIT_CT_OPENING_DIGEST_RANGE] != digest_bytes {
+        return Err(PowError::InvalidExitCiphertext("openings digest mismatch"));
+    }
+    let mut total = 0u64;
+    for (index, opening) in openings.iter().enumerate() {
+        let commitment = note_commitment_v1(
+            g_pool1,
+            opening.value,
+            &opening.pk,
+            &opening.rho,
+            &opening.rcm,
+        )
+        .map_err(|_| PowError::InvalidExitOpening("non-canonical opening field word"))?;
+        if commitment != expected_commitments[index] {
+            return Err(PowError::InvalidExitCiphertext(
+                "commitment does not match public opening",
+            ));
+        }
+        total = total
+            .checked_add(opening.value)
+            .ok_or(PowError::InvalidExitCiphertext("exit value overflow"))?;
+    }
+    if total == 0 {
+        return Err(PowError::InvalidExitCiphertext(
+            "exit values must have positive sum",
+        ));
+    }
+    Ok(total)
+}
+
+// ---------------------------------------------------------------------------
+// Canonical bounded public coinbase
+// ---------------------------------------------------------------------------
+
 impl CoinbaseV1 {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(COINBASE_V1_LEN);
+    /// Canonical variable-length encoding:
+    /// `version(1) || height(8) || subsidy(8) || fees_total(8) || count(1) ||
+    /// count * [value(8) || pk(48) || rho(16) || rcm(16)]`.
+    /// The count byte is bounded to `1..=128`, every value is at least one,
+    /// and every field word must be canonical.
+    pub fn encode(&self) -> Result<Vec<u8>, PowError> {
+        if self.version != COINBASE_V1_VERSION {
+            return Err(PowError::InvalidCoinbase("version"));
+        }
+        let count = self.outputs.len();
+        if count < COINBASE_V1_MIN_OUTPUTS || count > COINBASE_V1_MAX_OUTPUTS {
+            return Err(PowError::InvalidCoinbase("output count"));
+        }
+        let mut out =
+            Vec::with_capacity(COINBASE_V1_HEADER_LEN + count * COINBASE_OUTPUT_V1_LEN);
         out.push(self.version);
         out.extend_from_slice(&self.height.to_le_bytes());
         out.extend_from_slice(&self.subsidy.to_le_bytes());
         out.extend_from_slice(&self.fees_total.to_le_bytes());
+        out.push(count as u8);
         for output in &self.outputs {
+            if output.value == 0 {
+                return Err(PowError::InvalidCoinbase("zero output value"));
+            }
             out.extend_from_slice(&output.value.to_le_bytes());
-            out.extend_from_slice(&output.address);
-            out.extend_from_slice(&output.rho);
-            out.extend_from_slice(&output.rcm);
-            out.extend_from_slice(&output.commitment);
-            out.extend_from_slice(&output.ciphertext);
+            out.extend_from_slice(
+                &encode_digest_v1(&output.pk)
+                    .map_err(|_| PowError::InvalidCoinbase("non-canonical output field word"))?,
+            );
+            out.extend_from_slice(
+                &encode_words4_v1(&output.rho)
+                    .map_err(|_| PowError::InvalidCoinbase("non-canonical output field word"))?,
+            );
+            out.extend_from_slice(
+                &encode_words4_v1(&output.rcm)
+                    .map_err(|_| PowError::InvalidCoinbase("non-canonical output field word"))?,
+            );
         }
-        debug_assert_eq!(out.len(), COINBASE_V1_LEN);
-        out
+        debug_assert_eq!(
+            out.len(),
+            COINBASE_V1_HEADER_LEN + count * COINBASE_OUTPUT_V1_LEN
+        );
+        Ok(out)
     }
 
+    /// Decode exactly one canonical, structurally valid coinbase. The output
+    /// count is bounded before allocation; trailing or truncated bytes, a
+    /// non-canonical field word, count 0/129 and a zero value are rejected.
     pub fn decode(bytes: &[u8]) -> Result<Self, PowError> {
-        if bytes.len() != COINBASE_V1_LEN {
+        if bytes.len() < COINBASE_V1_HEADER_LEN {
             return Err(PowError::InvalidCoinbase("canonical length"));
         }
         let version = bytes[0];
-        if version != 1 {
+        if version != COINBASE_V1_VERSION {
             return Err(PowError::InvalidCoinbase("version"));
         }
         let height = u64::from_le_bytes(bytes[1..9].try_into().unwrap());
         let subsidy = u64::from_le_bytes(bytes[9..17].try_into().unwrap());
         let fees_total = u64::from_le_bytes(bytes[17..25].try_into().unwrap());
-        let mut at = 25usize;
-        let mut outputs = Vec::with_capacity(2);
-        for _ in 0..2 {
+        let count = bytes[25] as usize;
+        if count < COINBASE_V1_MIN_OUTPUTS || count > COINBASE_V1_MAX_OUTPUTS {
+            return Err(PowError::InvalidCoinbase("output count"));
+        }
+        let expected_len = COINBASE_V1_HEADER_LEN + count * COINBASE_OUTPUT_V1_LEN;
+        if bytes.len() != expected_len {
+            return Err(PowError::InvalidCoinbase("canonical length"));
+        }
+        let mut outputs = Vec::with_capacity(count);
+        let mut at = COINBASE_V1_HEADER_LEN;
+        for _ in 0..count {
             let value = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
             at += 8;
-            let mut address = [0u8; 64];
-            address.copy_from_slice(&bytes[at..at + 64]);
-            at += 64;
-            let mut rho = [0u8; 32];
-            rho.copy_from_slice(&bytes[at..at + 32]);
-            at += 32;
-            let mut rcm = [0u8; 32];
-            rcm.copy_from_slice(&bytes[at..at + 32]);
-            at += 32;
-            let mut commitment = [0u8; 64];
-            commitment.copy_from_slice(&bytes[at..at + 64]);
-            at += 64;
-            let mut ciphertext = [0u8; CIPHERTEXT_LEN];
-            ciphertext.copy_from_slice(&bytes[at..at + CIPHERTEXT_LEN]);
-            at += CIPHERTEXT_LEN;
-            outputs.push(CoinbaseOutput {
+            if value == 0 {
+                return Err(PowError::InvalidCoinbase("zero output value"));
+            }
+            let pk = decode_digest_v1(&bytes[at..at + DIGEST_V1_BYTES])
+                .map_err(|_| PowError::InvalidCoinbase("non-canonical output field word"))?;
+            at += DIGEST_V1_BYTES;
+            let rho = decode_words4_v1(&bytes[at..at + WORDS4_V1_BYTES])
+                .map_err(|_| PowError::InvalidCoinbase("non-canonical output field word"))?;
+            at += WORDS4_V1_BYTES;
+            let rcm = decode_words4_v1(&bytes[at..at + WORDS4_V1_BYTES])
+                .map_err(|_| PowError::InvalidCoinbase("non-canonical output field word"))?;
+            at += WORDS4_V1_BYTES;
+            outputs.push(CoinbaseOutputV1 {
                 value,
-                address,
+                pk,
                 rho,
                 rcm,
-                commitment,
-                ciphertext,
             });
         }
-        debug_assert_eq!(at, COINBASE_V1_LEN);
+        debug_assert_eq!(at, expected_len);
         Ok(Self {
             version,
             height,
             subsidy,
             fees_total,
-            outputs: [outputs.remove(0), outputs.remove(0)],
+            outputs,
         })
     }
 
-    pub fn coinbase_id(&self) -> Hash {
-        h_tag_bytes("gram/v0/coinbase-id", &[&self.encode()])
+    /// `H_tag("gram/v1/coinbase-id", encode(self))`. The ID is defined only for
+    /// a structurally valid canonical coinbase (see [`Self::encode`]).
+    pub fn coinbase_id(&self) -> Result<Hash, PowError> {
+        let encoded = self.encode()?;
+        Ok(h_tag_bytes(COINBASE_ID_DOMAIN_V1, &[&encoded]))
     }
 }
 
-/// Validate public openings and mint arithmetic. No signature or proof is
-/// accepted here: value is auditable because both openings are public.
+/// Validate a `pool_v1` public coinbase and return its actual minted value.
+///
+/// The returned sum is the only value that may be credited for this coinbase.
+/// It is checked to satisfy `1 <= sum <= subsidy_atoms(height) + block_fees`,
+/// so the protocol explicitly permits under-minting (unallocated reward and
+/// fees are not created). The caller remains responsible for supply accounting
+/// using this returned actual sum. There is no exact-equality requirement.
+///
+/// Every output is public-only (`pk`, `rho`, `rcm`, `value`); its commitment is
+/// derived with frozen `hash_note_v1(g_pool1, value_limbs, pk, rho, rcm)`.
+/// All field words must be canonical and all derived commitments must be
+/// pairwise distinct (O(n^2) for the bounded 1..=128 outputs).
 pub fn validate_coinbase(
     coinbase: &CoinbaseV1,
-    g_pool0: &Hash,
+    g_pool1: &DigestV1,
     header_height: u64,
     block_fees: u64,
 ) -> Result<u64, PowError> {
     if header_height == 0 {
         return Err(PowError::HeightZero);
     }
-    if coinbase.version != 1 {
+    if coinbase.version != COINBASE_V1_VERSION {
         return Err(PowError::InvalidCoinbase("version"));
     }
     if coinbase.height != header_height {
@@ -643,176 +1218,41 @@ pub fn validate_coinbase(
     if coinbase.fees_total != block_fees {
         return Err(PowError::InvalidCoinbase("fees_total"));
     }
-    let total = expected_subsidy
+    let reward_cap = expected_subsidy
         .checked_add(block_fees)
         .ok_or(PowError::InvalidCoinbase("reward overflow"))?;
-    if total == 0 {
+    if reward_cap == 0 {
         return Err(PowError::InvalidCoinbase("non-positive total reward"));
     }
-    let values = coinbase.outputs[0]
-        .value
-        .checked_add(coinbase.outputs[1].value)
-        .ok_or(PowError::InvalidCoinbase("value overflow"))?;
-    if values != total {
-        return Err(PowError::InvalidCoinbase("values do not sum to reward"));
+    validate_digest_v1(g_pool1).map_err(|_| PowError::InvalidCoinbase("non-canonical g_pool1"))?;
+    let count = coinbase.outputs.len();
+    if count < COINBASE_V1_MIN_OUTPUTS || count > COINBASE_V1_MAX_OUTPUTS {
+        return Err(PowError::InvalidCoinbase("output count"));
     }
-    if coinbase.outputs[0].commitment == coinbase.outputs[1].commitment {
-        return Err(PowError::InvalidCoinbase("duplicate output commitment"));
-    }
+    let mut total = 0u64;
+    let mut commitments: Vec<DigestV1> = Vec::with_capacity(count);
     for output in &coinbase.outputs {
-        let expected = note_commitment(
-            g_pool0,
-            0,
-            0,
+        if output.value == 0 {
+            return Err(PowError::InvalidCoinbase("zero output value"));
+        }
+        let commitment = note_commitment_v1(
+            g_pool1,
             output.value,
-            &output.address,
+            &output.pk,
             &output.rho,
             &output.rcm,
-        );
-        if output.commitment != expected {
-            return Err(PowError::InvalidCoinbase("commitment mismatch"));
+        )
+        .map_err(|_| PowError::InvalidCoinbase("non-canonical output field word"))?;
+        if commitments.contains(&commitment) {
+            return Err(PowError::InvalidCoinbase("duplicate output commitment"));
         }
+        commitments.push(commitment);
+        total = total
+            .checked_add(output.value)
+            .ok_or(PowError::InvalidCoinbase("value overflow"))?;
     }
-    Ok(total)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExitOpening {
-    pub value: u64,
-    pub address: Hash,
-    pub rho: [u8; 32],
-    pub rcm: [u8; 32],
-}
-
-impl ExitOpening {
-    pub fn encode(&self) -> [u8; 136] {
-        let mut out = [0u8; 136];
-        out[..8].copy_from_slice(&self.value.to_le_bytes());
-        out[8..72].copy_from_slice(&self.address);
-        out[72..104].copy_from_slice(&self.rho);
-        out[104..136].copy_from_slice(&self.rcm);
-        out
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self, PowError> {
-        if bytes.len() != 136 {
-            return Err(PowError::InvalidExitOpeningCount);
-        }
-        let value = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-        let mut address = [0u8; 64];
-        address.copy_from_slice(&bytes[8..72]);
-        let mut rho = [0u8; 32];
-        rho.copy_from_slice(&bytes[72..104]);
-        let mut rcm = [0u8; 32];
-        rcm.copy_from_slice(&bytes[104..136]);
-        Ok(Self {
-            value,
-            address,
-            rho,
-            rcm,
-        })
-    }
-}
-
-pub fn encode_exit_openings(openings: &[ExitOpening; 2]) -> [u8; EXIT_OPENINGS_V1_LEN] {
-    let mut out = [0u8; EXIT_OPENINGS_V1_LEN];
-    out[..136].copy_from_slice(&openings[0].encode());
-    out[136..].copy_from_slice(&openings[1].encode());
-    out
-}
-
-pub fn decode_exit_openings(bytes: &[u8]) -> Result<[ExitOpening; 2], PowError> {
-    if bytes.len() != EXIT_OPENINGS_V1_LEN {
-        return Err(PowError::InvalidExitOpeningCount);
-    }
-    Ok([
-        ExitOpening::decode(&bytes[..136])?,
-        ExitOpening::decode(&bytes[136..])?,
-    ])
-}
-
-pub fn exit_openings_digest(openings: &[ExitOpening; 2]) -> Hash {
-    let bytes = encode_exit_openings(openings);
-    h_tag_bytes("gram/v0/exit-openings", &[&bytes])
-}
-
-/// Build the mandated fixed-slot TurnstileExit ciphertext. This is an
-/// explicit public unrecoverable marker, not an encrypted spendable note.
-pub fn turnstile_exit_ciphertext(openings: &[ExitOpening; 2]) -> CiphertextBytes {
-    let mut ct = [0u8; CIPHERTEXT_LEN];
-    ct[..16].copy_from_slice(&EXIT_CT_MAGIC);
-    ct[EXIT_CT_HASH_RANGE].copy_from_slice(&exit_openings_digest(openings));
-    ct
-}
-
-/// Normal must reject the reserved exit prefix.
-pub fn validate_normal_ciphertext(ct: &CiphertextBytes) -> Result<(), PowError> {
-    if ct[..16] == EXIT_CT_MAGIC {
-        return Err(PowError::InvalidExitCiphertext(
-            "reserved exit prefix on Normal output",
-        ));
-    }
-    Ok(())
-}
-
-/// Exit must carry exactly the complete pattern, including zero tail.
-pub fn validate_turnstile_exit_ciphertext(
-    ct: &CiphertextBytes,
-    openings: &[ExitOpening; 2],
-) -> Result<(), PowError> {
-    let expected = turnstile_exit_ciphertext(openings);
-    if ct[..16] != EXIT_CT_MAGIC {
-        return Err(PowError::InvalidExitCiphertext("missing exit magic"));
-    }
-    if ct[EXIT_CT_HASH_RANGE] != expected[EXIT_CT_HASH_RANGE] {
-        return Err(PowError::InvalidExitCiphertext("openings digest mismatch"));
-    }
-    if ct[80..].iter().any(|byte| *byte != 0) {
-        return Err(PowError::InvalidExitCiphertext("non-zero exit tail"));
-    }
-    Ok(())
-}
-
-pub fn validate_turnstile_exit(
-    g_pool0: &Hash,
-    expected_commitments: &[Hash; 2],
-    openings: &[ExitOpening; 2],
-    output0_ct: &CiphertextBytes,
-    output1_ct: &CiphertextBytes,
-) -> Result<u64, PowError> {
-    if expected_commitments[0] == expected_commitments[1] {
-        return Err(PowError::InvalidExitCiphertext(
-            "duplicate exit commitments",
-        ));
-    }
-    validate_turnstile_exit_ciphertext(output0_ct, openings)?;
-    if output1_ct.iter().any(|byte| *byte != 0) {
-        return Err(PowError::InvalidExitCiphertext(
-            "non-zero output[1] ciphertext",
-        ));
-    }
-    for (index, opening) in openings.iter().enumerate() {
-        let commitment = note_commitment(
-            g_pool0,
-            0,
-            0,
-            opening.value,
-            &opening.address,
-            &opening.rho,
-            &opening.rcm,
-        );
-        if commitment != expected_commitments[index] {
-            return Err(PowError::InvalidExitCiphertext(
-                "commitment does not match public opening",
-            ));
-        }
-    }
-    let total = openings[0]
-        .value
-        .checked_add(openings[1].value)
-        .ok_or(PowError::InvalidExitCiphertext("exit value overflow"))?;
-    if total == 0 {
-        return Err(PowError::InvalidExitCiphertext("v0+v1 must be positive"));
+    if total > reward_cap {
+        return Err(PowError::InvalidCoinbase("values exceed reward"));
     }
     Ok(total)
 }
@@ -977,84 +1417,753 @@ mod tests {
         assert_eq!(cumulative_pretail_atoms(), 103_477_500u128 * ATOMS_PER_GRAM as u128);
     }
 
-    #[test]
-    fn coinbase_public_openings_must_sum_and_match_commitments() {
-        let gp = pool_context(&g(), 0);
-        let out = |value: u64, seed: u8| CoinbaseOutput {
-            value,
-            address: [seed; 64],
-            rho: [seed + 1; 32],
-            rcm: [seed + 2; 32],
-            commitment: [0; 64],
-            ciphertext: [seed; CIPHERTEXT_LEN],
-        };
-        let mut a = out(3_000_000_000, 10);
-        let mut b = out(2_000_000_000, 20);
-        a.commitment = note_commitment(&gp, 0, 0, a.value, &a.address, &a.rho, &a.rcm);
-        b.commitment = note_commitment(&gp, 0, 0, b.value, &b.address, &b.rho, &b.rcm);
-        let mut cb = CoinbaseV1 { version: 1, height: 1, subsidy: 5_000_000_000, fees_total: 0, outputs: [a.clone(), b.clone()] };
-        assert_eq!(validate_coinbase(&cb, &gp, 1, 0).unwrap(), 5_000_000_000);
-        cb.outputs[0].value += 1;
-        assert!(matches!(validate_coinbase(&cb, &gp, 1, 0), Err(PowError::InvalidCoinbase(_))));
+    fn pool1_digest() -> DigestV1 {
+        hash_pool_v1(&[0x5a; 64])
     }
 
-    fn valid_coinbase() -> (Hash, CoinbaseV1) {
-        let gp = pool_context(&g(), 0);
-        let out = |value: u64, seed: u8| CoinbaseOutput {
+    fn digest_seed(seed: u32) -> DigestV1 {
+        core::array::from_fn(|i| {
+            (seed
+                .wrapping_mul(131)
+                .wrapping_add(i as u32 * 29 + 7))
+                % KOALA_BEAR_MODULUS
+        })
+    }
+
+    fn word4_seed(seed: u32) -> [u32; 4] {
+        core::array::from_fn(|i| {
+            (seed
+                .wrapping_mul(97)
+                .wrapping_add(i as u32 * 13 + 1))
+                % KOALA_BEAR_MODULUS
+        })
+    }
+
+    fn coinbase_output(value: u64, seed: u32) -> CoinbaseOutputV1 {
+        CoinbaseOutputV1 {
             value,
-            address: [seed; 64],
-            rho: [seed + 1; 32],
-            rcm: [seed + 2; 32],
-            commitment: [0; 64],
-            ciphertext: [seed; CIPHERTEXT_LEN],
-        };
-        let mut a = out(3_000_000_000, 10);
-        let mut b = out(2_000_000_000, 20);
-        a.commitment = note_commitment(&gp, 0, 0, a.value, &a.address, &a.rho, &a.rcm);
-        b.commitment = note_commitment(&gp, 0, 0, b.value, &b.address, &b.rho, &b.rcm);
-        let cb = CoinbaseV1 { version: 1, height: 1, subsidy: 5_000_000_000, fees_total: 0, outputs: [a, b] };
-        (gp, cb)
+            pk: digest_seed(seed + 1_000),
+            rho: word4_seed(seed + 2_000),
+            rcm: word4_seed(seed + 3_000),
+        }
+    }
+
+    fn coinbase_with_count(count: usize, total: u64) -> CoinbaseV1 {
+        assert!((1..=128).contains(&count));
+        let base = total / count as u64;
+        let mut remaining = total;
+        let mut outputs = Vec::with_capacity(count);
+        for index in 0..count {
+            let value = if index + 1 == count { remaining } else { base };
+            remaining -= value;
+            outputs.push(coinbase_output(value, index as u32 + 1));
+        }
+        assert_eq!(remaining, 0);
+        CoinbaseV1 {
+            version: 1,
+            height: 1,
+            subsidy: subsidy_atoms(1),
+            fees_total: 0,
+            outputs,
+        }
+    }
+
+    fn output_offsets(count: usize) -> Vec<usize> {
+        (0..count)
+            .map(|index| COINBASE_V1_HEADER_LEN + index * COINBASE_OUTPUT_V1_LEN)
+            .collect()
     }
 
     #[test]
-    fn coinbase_rejects_duplicate_commitments_and_height_zero() {
-        let (gp, cb) = valid_coinbase();
-        let mut duplicate = cb.clone();
-        duplicate.outputs[1].commitment = duplicate.outputs[0].commitment;
+    fn v1_2_regression_constants_are_pinned() {
+        assert_eq!(MAX_REGULAR_TXS, 16);
+        assert_eq!(MAX_BLOCK_BYTES, 8 * 1024 * 1024);
+        assert_eq!(CT_V1_LEN, 1852);
+        assert_eq!(CT_V1_KEM_RANGE, 2..1570);
+        assert_eq!(CT_V1_AEAD_RANGE, 1570..1852);
+        assert_eq!(CT_V1_KEM_LEN, 1568);
+        assert_eq!(CT_V1_AEAD_LEN, 282);
+        assert_eq!(NOTE_PLAINTEXT_V1_LEN, 266);
+        assert_eq!(NOTE_AEAD_TAG_LEN, 16);
+        assert_eq!(NOTE_AEAD_AAD_V1_LEN, 1635);
+        assert_eq!(COINBASE_OUTPUT_V1_LEN, 88);
+        assert_eq!(COINBASE_V1_HEADER_LEN, 26);
+        assert_eq!(COINBASE_V1_MIN_LEN, 114);
+        assert_eq!(COINBASE_V1_MAX_LEN, 11_290);
+        assert_eq!(EXIT_OPENING_V1_LEN, 88);
+        assert_eq!(EXIT_OPENINGS_V1_LEN, 176);
+        assert_eq!(EXIT_CT_MAGIC_V1, *b"GRAMEXIT/V1\x00\x00\x00\x00\x00");
+        assert_eq!(EXIT_CT_MAGIC, EXIT_CT_MAGIC_V1);
+        assert_eq!(H_EXIT_V1, 0x1008);
+    }
+
+    #[test]
+    fn pool_v1_digest_and_word_codecs_are_canonical_little_endian() {
+        let digest: DigestV1 = core::array::from_fn(|i| {
+            (i as u32 * 0x0102_0304 + 17) % KOALA_BEAR_MODULUS
+        });
+        let encoded = encode_digest_v1(&digest).unwrap();
+        for (index, word) in digest.iter().enumerate() {
+            assert_eq!(&encoded[4 * index..4 * index + 4], &word.to_le_bytes());
+        }
+        assert_eq!(decode_digest_v1(&encoded).unwrap(), digest);
+        assert_eq!(
+            decode_digest_v1(&encoded[..DIGEST_V1_BYTES - 1]),
+            Err(PowError::WrongDigestV1Length(DIGEST_V1_BYTES - 1))
+        );
+        let mut too_long = encoded.to_vec();
+        too_long.push(0);
+        assert_eq!(
+            decode_digest_v1(&too_long),
+            Err(PowError::WrongDigestV1Length(DIGEST_V1_BYTES + 1))
+        );
+        for bad in [KOALA_BEAR_MODULUS, u32::MAX] {
+            let mut invalid = digest;
+            invalid[5] = bad;
+            assert_eq!(
+                encode_digest_v1(&invalid),
+                Err(PowError::NonCanonicalWordV1(bad))
+            );
+            let mut invalid_bytes = encoded;
+            invalid_bytes[20..24].copy_from_slice(&bad.to_le_bytes());
+            assert_eq!(
+                decode_digest_v1(&invalid_bytes),
+                Err(PowError::NonCanonicalWordV1(bad))
+            );
+        }
+        assert_eq!(encode_digest_v1(&[0u32; 12]).unwrap(), [0u8; 48]);
+
+        let words = [1u32, 0x0102_0304, KOALA_BEAR_MODULUS - 1, 0x7f00_0000];
+        let encoded_words = encode_words4_v1(&words).unwrap();
+        for (index, word) in words.iter().enumerate() {
+            assert_eq!(
+                &encoded_words[4 * index..4 * index + 4],
+                &word.to_le_bytes()
+            );
+        }
+        assert_eq!(decode_words4_v1(&encoded_words).unwrap(), words);
+        assert_eq!(
+            decode_words4_v1(&encoded_words[..15]),
+            Err(PowError::WrongWords4V1Length(15))
+        );
+        let mut bad_words = words;
+        bad_words[2] = KOALA_BEAR_MODULUS;
+        assert_eq!(
+            encode_words4_v1(&bad_words),
+            Err(PowError::NonCanonicalWordV1(KOALA_BEAR_MODULUS))
+        );
+        let mut bad_word_bytes = encoded_words;
+        bad_word_bytes[8..12].copy_from_slice(&KOALA_BEAR_MODULUS.to_le_bytes());
+        assert_eq!(
+            decode_words4_v1(&bad_word_bytes),
+            Err(PowError::NonCanonicalWordV1(KOALA_BEAR_MODULUS))
+        );
+        assert!(!is_canonical_word_v1(KOALA_BEAR_MODULUS));
+        assert!(is_canonical_word_v1(KOALA_BEAR_MODULUS - 1));
+    }
+
+    #[test]
+    fn pool_v1_native_hash_wrappers_match_frozen_hash_note_v1() {
+        let chain = [0x5a; 64];
+        let native_pool = gram_circuit_v1::native::hash_pool_v1(&chain);
+        let g = hash_pool_v1(&chain);
+        assert_eq!(
+            g,
+            core::array::from_fn(|i| native_pool[i].as_canonical_u32())
+        );
+        assert_ne!(g, hash_pool_v1(&[0x5b; 64]));
+
+        let pk = digest_seed(7);
+        let rho = word4_seed(8);
+        let rcm = word4_seed(9);
+        let value = 0x1122_3344_5566_7788u64;
+        let got = note_commitment_v1(&g, value, &pk, &rho, &rcm).unwrap();
+        let expected = hash_note_v1(
+            &digest_v1_to_field(&g),
+            &value_limbs_v1(value),
+            &digest_v1_to_field(&pk),
+            &words4_v1_to_field(&rho),
+            &words4_v1_to_field(&rcm),
+        );
+        assert_eq!(got, field_digest_to_v1(&expected));
+        assert_ne!(
+            got,
+            note_commitment_v1(&g, value + 1, &pk, &rho, &rcm).unwrap()
+        );
+        assert_ne!(
+            got,
+            note_commitment_v1(&g, value, &digest_seed(77), &rho, &rcm).unwrap()
+        );
+        assert_ne!(
+            got,
+            note_commitment_v1(&g, value, &pk, &word4_seed(88), &rcm).unwrap()
+        );
+        assert_ne!(
+            got,
+            note_commitment_v1(&g, value, &pk, &rho, &word4_seed(99)).unwrap()
+        );
+        assert_ne!(
+            got,
+            note_commitment_v1(&digest_seed(111), value, &pk, &rho, &rcm).unwrap()
+        );
+
+        let mut bad_g = g;
+        bad_g[3] = KOALA_BEAR_MODULUS;
+        assert_eq!(
+            note_commitment_v1(&bad_g, value, &pk, &rho, &rcm),
+            Err(PowError::NonCanonicalWordV1(KOALA_BEAR_MODULUS))
+        );
+        let mut bad_words = rho;
+        bad_words[0] = KOALA_BEAR_MODULUS;
+        assert_eq!(
+            note_commitment_v1(&g, value, &pk, &bad_words, &rcm),
+            Err(PowError::NonCanonicalWordV1(KOALA_BEAR_MODULUS))
+        );
+
+        let ct0 = normal_ct_v1(3, &[1u8; CT_V1_KEM_LEN], &[2u8; CT_V1_AEAD_LEN]);
+        let ct1 = normal_ct_v1(4, &[5u8; CT_V1_KEM_LEN], &[6u8; CT_V1_AEAD_LEN]);
+        let native_ct = gram_circuit_v1::native::ct_binding_digest_v1(
+            &digest_v1_to_field(&g),
+            &ct0,
+            &ct1,
+        );
+        let ct_digest = ct_binding_digest_v1(&g, &ct0, &ct1).unwrap();
+        assert_eq!(ct_digest, field_digest_to_v1(&native_ct));
+        assert_ne!(ct_digest, ct_binding_digest_v1(&g, &ct1, &ct0).unwrap());
+        assert_ne!(
+            ct_digest,
+            ct_binding_digest_v1(&digest_seed(111), &ct0, &ct1).unwrap()
+        );
+        assert_eq!(
+            ct_binding_digest_v1(&bad_g, &ct0, &ct1),
+            Err(PowError::NonCanonicalWordV1(KOALA_BEAR_MODULUS))
+        );
+    }
+
+    #[test]
+    fn coinbase_v1_accepts_counts_1_2_64_128_and_roundtrips_canonical_codec() {
+        let g = pool1_digest();
+        for count in [1usize, 2, 64, 128] {
+            let cb = coinbase_with_count(count, subsidy_atoms(1));
+            let actual = validate_coinbase(&cb, &g, 1, 0).unwrap();
+            assert_eq!(actual, subsidy_atoms(1), "count {count}");
+            let encoded = cb.encode().unwrap();
+            assert_eq!(
+                encoded.len(),
+                COINBASE_V1_HEADER_LEN + count * COINBASE_OUTPUT_V1_LEN
+            );
+            assert_eq!(encoded[25], count as u8);
+            assert_eq!(CoinbaseV1::decode(&encoded).unwrap(), cb);
+            let id = cb.coinbase_id().unwrap();
+            assert_eq!(
+                id,
+                h_tag_bytes(COINBASE_ID_DOMAIN_V1, &[&encoded]),
+                "coinbase id domain/encoding"
+            );
+            assert_eq!(id, cb.coinbase_id().unwrap());
+            assert_ne!(id, h_tag_bytes("gram/v0/coinbase-id", &[&encoded]));
+            assert!(encoded[..25].iter().any(|byte| *byte != 0));
+        }
+    }
+
+    #[test]
+    fn coinbase_v1_rejects_bad_counts_values_duplicates_overflow_and_overmint() {
+        let g = pool1_digest();
+        let one = coinbase_with_count(1, subsidy_atoms(1));
+
+        let zero_count = CoinbaseV1 {
+            outputs: Vec::new(),
+            ..one.clone()
+        };
         assert!(matches!(
-            validate_coinbase(&duplicate, &gp, 1, 0),
+            zero_count.encode(),
+            Err(PowError::InvalidCoinbase("output count"))
+        ));
+        assert!(matches!(
+            validate_coinbase(&zero_count, &g, 1, 0),
+            Err(PowError::InvalidCoinbase("output count"))
+        ));
+        let mut zero_count_bytes = one.encode().unwrap();
+        zero_count_bytes[25] = 0;
+        assert!(matches!(
+            CoinbaseV1::decode(&zero_count_bytes),
+            Err(PowError::InvalidCoinbase("output count"))
+        ));
+
+        let many = coinbase_with_count(128, subsidy_atoms(1));
+        let mut too_many = many.clone();
+        too_many.outputs.push(too_many.outputs[0].clone());
+        assert!(matches!(
+            validate_coinbase(&too_many, &g, 1, 0),
+            Err(PowError::InvalidCoinbase("output count"))
+        ));
+        assert!(matches!(
+            too_many.encode(),
+            Err(PowError::InvalidCoinbase("output count"))
+        ));
+        let mut too_many_bytes = many.encode().unwrap();
+        too_many_bytes[25] = 129;
+        assert!(matches!(
+            CoinbaseV1::decode(&too_many_bytes),
+            Err(PowError::InvalidCoinbase("output count"))
+        ));
+
+        let mut zero_value = one.clone();
+        zero_value.outputs[0].value = 0;
+        assert!(matches!(
+            zero_value.encode(),
+            Err(PowError::InvalidCoinbase("zero output value"))
+        ));
+        assert!(matches!(
+            validate_coinbase(&zero_value, &g, 1, 0),
+            Err(PowError::InvalidCoinbase("zero output value"))
+        ));
+        let mut zero_value_bytes = one.encode().unwrap();
+        zero_value_bytes[26..34].fill(0);
+        assert!(matches!(
+            CoinbaseV1::decode(&zero_value_bytes),
+            Err(PowError::InvalidCoinbase("zero output value"))
+        ));
+
+        let mut duplicate = coinbase_with_count(2, subsidy_atoms(1));
+        duplicate.outputs[1] = duplicate.outputs[0].clone();
+        assert!(matches!(
+            validate_coinbase(&duplicate, &g, 1, 0),
             Err(PowError::InvalidCoinbase("duplicate output commitment"))
         ));
-        assert_eq!(validate_coinbase(&cb, &gp, 0, 0), Err(PowError::HeightZero));
+
+        let mut overflow = coinbase_with_count(2, subsidy_atoms(1));
+        overflow.outputs[0].value = u64::MAX;
+        overflow.outputs[1].value = 1;
+        assert!(matches!(
+            validate_coinbase(&overflow, &g, 1, 0),
+            Err(PowError::InvalidCoinbase("value overflow"))
+        ));
+
+        let mut over = coinbase_with_count(1, subsidy_atoms(1) + 1);
+        over.outputs[0].value = subsidy_atoms(1) + 1;
+        assert!(matches!(
+            validate_coinbase(&over, &g, 1, 0),
+            Err(PowError::InvalidCoinbase("values exceed reward"))
+        ));
     }
 
     #[test]
-    fn coinbase_canonical_codec_and_coinbase_id() {
-        let (_, cb) = valid_coinbase();
-        let encoded = cb.encode();
-        assert_eq!(encoded.len(), COINBASE_V1_LEN);
-        assert_eq!(encoded.len(), 4129);
-        assert_eq!(CoinbaseV1::decode(&encoded).unwrap(), cb);
-        let id = cb.coinbase_id();
-        assert_eq!(id, h_tag_bytes("gram/v0/coinbase-id", &[&encoded]));
-        // Version, ciphertext slot and exact/trailing length are enforced.
-        let mut wrong_version = encoded.clone();
-        wrong_version[0] = 2;
-        assert!(matches!(CoinbaseV1::decode(&wrong_version), Err(PowError::InvalidCoinbase("version"))));
-        let mut short = encoded.clone();
-        short.pop();
-        assert!(matches!(CoinbaseV1::decode(&short), Err(PowError::InvalidCoinbase("canonical length"))));
-        let mut trailing = encoded.clone();
-        trailing.push(0);
-        assert!(matches!(CoinbaseV1::decode(&trailing), Err(PowError::InvalidCoinbase("canonical length"))));
-        // A 1,851-byte ciphertext cannot fit any output slot: shifting the
-        // second output by one and keeping total length corrupts its commitment
-        // and the canonical decode is only possible at the fixed width. The
-        // checked payload length itself is fixed by the 1,852-byte array.
-        assert_eq!(cb.outputs[0].ciphertext.len(), CIPHERTEXT_LEN);
-        assert_eq!(cb.outputs[1].ciphertext.len(), CIPHERTEXT_LEN);
+    fn coinbase_v1_allows_under_mint_and_checks_header_and_reward_bounds() {
+        let g = pool1_digest();
+        let mut under = coinbase_with_count(1, subsidy_atoms(1));
+        under.outputs[0].value = 1;
+        assert_eq!(validate_coinbase(&under, &g, 1, 0).unwrap(), 1);
+        let mut two_under = coinbase_with_count(2, subsidy_atoms(1));
+        two_under.outputs[0].value = 1;
+        two_under.outputs[1].value = 2;
+        assert_eq!(validate_coinbase(&two_under, &g, 1, 0).unwrap(), 3);
+
+        let mut fees = coinbase_with_count(1, subsidy_atoms(1) + 17);
+        fees.fees_total = 17;
+        fees.outputs[0].value = subsidy_atoms(1) + 17;
+        assert_eq!(
+            validate_coinbase(&fees, &g, 1, 17).unwrap(),
+            subsidy_atoms(1) + 17
+        );
+        fees.outputs[0].value = subsidy_atoms(1) + 18;
+        assert!(matches!(
+            validate_coinbase(&fees, &g, 1, 17),
+            Err(PowError::InvalidCoinbase("values exceed reward"))
+        ));
+
+        assert_eq!(validate_coinbase(&under, &g, 0, 0), Err(PowError::HeightZero));
+        let mut bad = under.clone();
+        bad.version = 2;
+        assert!(matches!(
+            validate_coinbase(&bad, &g, 1, 0),
+            Err(PowError::InvalidCoinbase("version"))
+        ));
+        bad = under.clone();
+        bad.height = 2;
+        assert!(matches!(
+            validate_coinbase(&bad, &g, 1, 0),
+            Err(PowError::InvalidCoinbase("height"))
+        ));
+        bad = under.clone();
+        bad.subsidy += 1;
+        assert!(matches!(
+            validate_coinbase(&bad, &g, 1, 0),
+            Err(PowError::InvalidCoinbase("subsidy"))
+        ));
+        bad = under.clone();
+        bad.fees_total = 1;
+        assert!(matches!(
+            validate_coinbase(&bad, &g, 1, 0),
+            Err(PowError::InvalidCoinbase("fees_total"))
+        ));
     }
 
+    #[test]
+    fn coinbase_v1_rejects_noncanonical_words_and_noncanonical_encodings() {
+        let g = pool1_digest();
+        let cb = coinbase_with_count(2, subsidy_atoms(1));
+        let encoded = cb.encode().unwrap();
+        let offsets = output_offsets(2);
+
+        for word_offset in [offsets[0] + 8, offsets[0] + 56, offsets[0] + 72] {
+            let mut bad = encoded.clone();
+            bad[word_offset..word_offset + 4].copy_from_slice(&KOALA_BEAR_MODULUS.to_le_bytes());
+            assert!(matches!(
+                CoinbaseV1::decode(&bad),
+                Err(PowError::InvalidCoinbase("non-canonical output field word"))
+            ));
+        }
+        let mut bad_version = encoded.clone();
+        bad_version[0] = 2;
+        assert!(matches!(
+            CoinbaseV1::decode(&bad_version),
+            Err(PowError::InvalidCoinbase("version"))
+        ));
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(matches!(
+            CoinbaseV1::decode(&trailing),
+            Err(PowError::InvalidCoinbase("canonical length"))
+        ));
+        assert!(matches!(
+            CoinbaseV1::decode(&encoded[..encoded.len() - 1]),
+            Err(PowError::InvalidCoinbase("canonical length"))
+        ));
+        assert!(matches!(
+            CoinbaseV1::decode(&encoded[..COINBASE_V1_HEADER_LEN - 1]),
+            Err(PowError::InvalidCoinbase("canonical length"))
+        ));
+        let mut count_mismatch = encoded.clone();
+        count_mismatch[25] = 1;
+        assert!(matches!(
+            CoinbaseV1::decode(&count_mismatch),
+            Err(PowError::InvalidCoinbase("canonical length"))
+        ));
+
+        let mut bad_g = g;
+        bad_g[4] = KOALA_BEAR_MODULUS;
+        assert!(matches!(
+            validate_coinbase(&cb, &bad_g, 1, 0),
+            Err(PowError::InvalidCoinbase("non-canonical g_pool1"))
+        ));
+        let mut bad_output = cb.clone();
+        bad_output.outputs[1].pk[6] = KOALA_BEAR_MODULUS;
+        assert!(matches!(
+            validate_coinbase(&bad_output, &g, 1, 0),
+            Err(PowError::InvalidCoinbase("non-canonical output field word"))
+        ));
+        assert!(matches!(
+            bad_output.encode(),
+            Err(PowError::InvalidCoinbase("non-canonical output field word"))
+        ));
+        bad_output = cb.clone();
+        bad_output.outputs[0].rho[2] = KOALA_BEAR_MODULUS;
+        assert!(matches!(
+            validate_coinbase(&bad_output, &g, 1, 0),
+            Err(PowError::InvalidCoinbase("non-canonical output field word"))
+        ));
+        bad_output = cb.clone();
+        bad_output.outputs[1].rcm[0] = u32::MAX;
+        assert!(matches!(
+            validate_coinbase(&bad_output, &g, 1, 0),
+            Err(PowError::InvalidCoinbase("non-canonical output field word"))
+        ));
+    }
+
+    #[test]
+    fn ciphertext_v1_view_tag_aead_helpers_and_classification_are_exact() {
+        let g = pool1_digest();
+        let g_bytes = encode_digest_v1(&g).unwrap();
+        let ss = [0x24u8; 32];
+        let tag = view_tag_v1(&ss, &g_bytes);
+        let expected_tag = <Sha512 as sha2::Digest>::digest(
+            [&b"gram/v1/view-tag"[..], &ss[..], &g_bytes[..]].concat(),
+        )[0];
+        assert_eq!(tag, expected_tag);
+        assert_ne!(tag, view_tag_v1(&[0x25u8; 32], &g_bytes));
+        assert_ne!(tag, view_tag_v1(&ss, &encode_digest_v1(&digest_seed(5)).unwrap()));
+        assert!(verify_view_tag_v1(tag, &ss, &g_bytes));
+        assert!(!verify_view_tag_v1(tag ^ 1, &ss, &g_bytes));
+
+        let kem: [u8; CT_V1_KEM_LEN] = core::array::from_fn(|i| (i as u8).wrapping_mul(29).wrapping_add(7));
+        let aead: [u8; CT_V1_AEAD_LEN] = core::array::from_fn(|i| (i as u8).wrapping_mul(41).wrapping_add(3));
+        let ct = normal_ct_v1(tag, &kem, &aead);
+        assert_eq!(ct.len(), CT_V1_LEN);
+        assert_eq!(ct[0], CT_V1_VERSION);
+        assert_eq!(ct[CT_V1_VIEW_TAG_OFFSET], tag);
+        assert_eq!(&ct[CT_V1_KEM_RANGE], &kem);
+        assert_eq!(&ct[CT_V1_AEAD_RANGE], &aead);
+        assert_eq!(normal_view_tag_v1(&ct).unwrap(), tag);
+        assert_eq!(validate_normal_ciphertext_v1(&ct), Ok(()));
+
+        let aad = note_aead_aad_v1(&g_bytes, &ct);
+        assert_eq!(aad.len(), NOTE_AEAD_AAD_V1_LEN);
+        assert_eq!(&aad[..17], b"gram/v1/note-aead");
+        assert_eq!(&aad[17..65], &g_bytes);
+        assert_eq!(&aad[65..], &ct[..1570]);
+        let mut reordered = Vec::new();
+        reordered.extend_from_slice(&ct[..1570]);
+        reordered.extend_from_slice(&g_bytes);
+        reordered.extend_from_slice(b"gram/v1/note-aead");
+        assert_ne!(aad.as_slice(), reordered.as_slice());
+
+        let rho = word4_seed(111);
+        let rcm = word4_seed(222);
+        let value = 0x0102_0304_0506_0708u64;
+        let plaintext = note_plaintext_v1(value, &rho, &rcm).unwrap();
+        assert_eq!(plaintext.len(), NOTE_PLAINTEXT_V1_LEN);
+        assert_eq!(&plaintext[NOTE_VALUE_RANGE_V1], &value.to_le_bytes());
+        let rho_bytes = encode_words4_v1(&rho).unwrap();
+        let rcm_bytes = encode_words4_v1(&rcm).unwrap();
+        assert_eq!(&plaintext[NOTE_RHO_RANGE_V1], &rho_bytes);
+        assert_eq!(&plaintext[NOTE_RCM_RANGE_V1], &rcm_bytes);
+        assert!(plaintext[40..].iter().all(|byte| *byte == 0));
+        let zero_value = note_plaintext_v1(0, &rho, &rcm).unwrap();
+        assert!(zero_value[..8].iter().all(|byte| *byte == 0));
+        let mut bad_rho = rho;
+        bad_rho[1] = KOALA_BEAR_MODULUS;
+        assert_eq!(
+            note_plaintext_v1(value, &bad_rho, &rcm),
+            Err(PowError::NonCanonicalWordV1(KOALA_BEAR_MODULUS))
+        );
+
+        let ct1 = normal_ct_v1(tag ^ 1, &kem, &aead);
+        assert_eq!(classify_tx_kind_v1(&ct, &ct1), TxKindV1::Normal);
+        let mut bad_first = ct;
+        bad_first[0] = 0;
+        assert_eq!(classify_tx_kind_v1(&bad_first, &ct1), TxKindV1::Invalid);
+        let mut bad_second = ct1;
+        bad_second[0] = 2;
+        assert_eq!(classify_tx_kind_v1(&ct, &bad_second), TxKindV1::Invalid);
+        assert_eq!(
+            validate_normal_ciphertext_v1(&bad_first),
+            Err(PowError::InvalidExitCiphertext(
+                "normal ciphertext version is not 1"
+            ))
+        );
+
+        let zero = [0u8; CT_V1_LEN];
+        let mut exit = zero;
+        exit[..16].copy_from_slice(&EXIT_CT_MAGIC_V1);
+        exit[16..64].copy_from_slice(&[0xab; 48]);
+        assert_eq!(classify_tx_kind_v1(&exit, &zero), TxKindV1::TurnstileExit);
+        assert_eq!(classify_tx_kind_v1(&exit, &ct1), TxKindV1::Invalid);
+        assert_eq!(classify_tx_kind_v1(&zero, &zero), TxKindV1::Invalid);
+        let mut nonzero_ct1 = zero;
+        nonzero_ct1[CT_V1_LEN - 1] = 1;
+        assert_eq!(classify_tx_kind_v1(&exit, &nonzero_ct1), TxKindV1::Invalid);
+        for position in [64, 65, 1_000, CT_V1_LEN - 1] {
+            let mut bad = exit;
+            bad[position] = 1;
+            assert_eq!(
+                classify_tx_kind_v1(&bad, &zero),
+                TxKindV1::Invalid,
+                "mutating ct0[{position}]"
+            );
+        }
+        for position in [0, 15, 64, 1_000, CT_V1_LEN - 1] {
+            let mut bad = exit;
+            bad[position] ^= 1;
+            assert_eq!(
+                classify_tx_kind_v1(&bad, &zero),
+                TxKindV1::Invalid,
+                "flipping magic/tail byte {position}"
+            );
+        }
+        let mut different_digest = exit;
+        different_digest[16] ^= 1;
+        assert_eq!(
+            classify_tx_kind_v1(&different_digest, &zero),
+            TxKindV1::TurnstileExit
+        );
+        let mut old_exit = exit;
+        old_exit[..16].copy_from_slice(b"GRAM/V0/EXIT\x00\x00\x00\x00");
+        assert_eq!(classify_tx_kind_v1(&old_exit, &zero), TxKindV1::Invalid);
+    }
+
+    fn exit_openings_for_tests() -> [ExitOpeningV1; 2] {
+        [
+            ExitOpeningV1 {
+                value: 7,
+                pk: digest_seed(11),
+                rho: word4_seed(12),
+                rcm: word4_seed(13),
+            },
+            ExitOpeningV1 {
+                value: 9,
+                pk: digest_seed(21),
+                rho: word4_seed(22),
+                rcm: word4_seed(23),
+            },
+        ]
+    }
+
+    #[test]
+    fn exit_openings_v1_digest_codec_and_turnstile_validation() {
+        let g = pool1_digest();
+        let openings = exit_openings_for_tests();
+        let commitments: [DigestV1; 2] = core::array::from_fn(|index| {
+            note_commitment_v1(
+                &g,
+                openings[index].value,
+                &openings[index].pk,
+                &openings[index].rho,
+                &openings[index].rcm,
+            )
+            .unwrap()
+        });
+        assert_ne!(commitments[0], commitments[1]);
+
+        let digest = exit_openings_digest_v1(&g, &openings).unwrap();
+        let mut elements = Vec::new();
+        elements.extend_from_slice(&digest_v1_to_field(&g));
+        for opening in &openings {
+            elements.extend_from_slice(&value_limbs_v1(opening.value));
+            elements.extend_from_slice(&digest_v1_to_field(&opening.pk));
+            elements.extend_from_slice(&words4_v1_to_field(&opening.rho));
+            elements.extend_from_slice(&words4_v1_to_field(&opening.rcm));
+        }
+        assert_eq!(elements.len(), 60);
+        assert_eq!(
+            digest,
+            field_digest_to_v1(&sponge_v1(H_EXIT_V1, &elements))
+        );
+        assert_ne!(
+            digest,
+            exit_openings_digest_v1(&digest_seed(999), &openings).unwrap()
+        );
+
+        let ct0 = turnstile_exit_ciphertext_v1(&g, &openings).unwrap();
+        let zero = [0u8; CT_V1_LEN];
+        assert_eq!(&ct0[..16], &EXIT_CT_MAGIC_V1);
+        assert_eq!(&ct0[16..64], &encode_digest_v1(&digest).unwrap());
+        assert!(ct0[64..].iter().all(|byte| *byte == 0));
+        assert_eq!(classify_tx_kind_v1(&ct0, &zero), TxKindV1::TurnstileExit);
+        assert_eq!(
+            validate_turnstile_exit_v1(&g, &commitments, &openings, &ct0, &zero).unwrap(),
+            16
+        );
+
+        let mut changed_commitments = commitments;
+        changed_commitments[1][0] ^= 1;
+        assert!(matches!(
+            validate_turnstile_exit_v1(&g, &changed_commitments, &openings, &ct0, &zero),
+            Err(PowError::InvalidExitCiphertext(_))
+        ));
+        let mut duplicate_commitments = commitments;
+        duplicate_commitments[1] = duplicate_commitments[0];
+        assert!(matches!(
+            validate_turnstile_exit_v1(&g, &duplicate_commitments, &openings, &ct0, &zero),
+            Err(PowError::InvalidExitCiphertext("duplicate exit commitments"))
+        ));
+        let mut bad_ct1 = zero;
+        bad_ct1[CT_V1_LEN - 1] = 1;
+        assert!(matches!(
+            validate_turnstile_exit_v1(&g, &commitments, &openings, &ct0, &bad_ct1),
+            Err(PowError::InvalidExitCiphertext(_))
+        ));
+        let mut bad_ct0 = ct0;
+        bad_ct0[CT_V1_LEN - 1] = 1;
+        assert!(matches!(
+            validate_turnstile_exit_v1(&g, &commitments, &openings, &bad_ct0, &zero),
+            Err(PowError::InvalidExitCiphertext(_))
+        ));
+        let old_magic = b"GRAM/V0/EXIT\x00\x00\x00\x00";
+        let mut old_ct0 = ct0;
+        old_ct0[..16].copy_from_slice(old_magic);
+        assert!(matches!(
+            validate_turnstile_exit_v1(&g, &commitments, &openings, &old_ct0, &zero),
+            Err(PowError::InvalidExitCiphertext(_))
+        ));
+
+        let mut changed_opening = openings.clone();
+        changed_opening[0].value += 1;
+        let changed_ct0 = turnstile_exit_ciphertext_v1(&g, &changed_opening).unwrap();
+        assert_ne!(changed_ct0, ct0);
+        assert!(matches!(
+            validate_turnstile_exit_v1(&g, &commitments, &changed_opening, &changed_ct0, &zero),
+            Err(PowError::InvalidExitCiphertext(_))
+        ));
+        assert!(matches!(
+            validate_turnstile_exit_v1(&g, &commitments, &changed_opening, &ct0, &zero),
+            Err(PowError::InvalidExitCiphertext(_))
+        ));
+
+        let mut zero_openings = openings.clone();
+        zero_openings[0].value = 0;
+        zero_openings[1].value = 0;
+        let zero_commitments: [DigestV1; 2] = core::array::from_fn(|index| {
+            note_commitment_v1(
+                &g,
+                zero_openings[index].value,
+                &zero_openings[index].pk,
+                &zero_openings[index].rho,
+                &zero_openings[index].rcm,
+            )
+            .unwrap()
+        });
+        let zero_ct0 = turnstile_exit_ciphertext_v1(&g, &zero_openings).unwrap();
+        assert!(matches!(
+            validate_turnstile_exit_v1(&g, &zero_commitments, &zero_openings, &zero_ct0, &zero),
+            Err(PowError::InvalidExitCiphertext(_))
+        ));
+
+        let mut duplicate_openings = openings.clone();
+        duplicate_openings[1] = duplicate_openings[0].clone();
+        let duplicate_ct0 = turnstile_exit_ciphertext_v1(&g, &duplicate_openings).unwrap();
+        let duplicate_commitments: [DigestV1; 2] = core::array::from_fn(|index| {
+            note_commitment_v1(
+                &g,
+                duplicate_openings[index].value,
+                &duplicate_openings[index].pk,
+                &duplicate_openings[index].rho,
+                &duplicate_openings[index].rcm,
+            )
+            .unwrap()
+        });
+        assert!(matches!(
+            validate_turnstile_exit_v1(
+                &g,
+                &duplicate_commitments,
+                &duplicate_openings,
+                &duplicate_ct0,
+                &zero
+            ),
+            Err(PowError::InvalidExitCiphertext("duplicate exit commitments"))
+        ));
+
+        let encoded = encode_exit_openings_v1(&openings).unwrap();
+        assert_eq!(encoded.len(), EXIT_OPENINGS_V1_LEN);
+        assert_eq!(encoded.len(), 176);
+        assert_eq!(decode_exit_openings_v1(&encoded).unwrap(), openings);
+        assert_eq!(
+            ExitOpeningV1::decode(&encoded[..EXIT_OPENING_V1_LEN]).unwrap(),
+            openings[0]
+        );
+        assert_eq!(
+            decode_exit_openings_v1(&encoded[..encoded.len() - 1]),
+            Err(PowError::InvalidExitOpeningCount)
+        );
+        let mut trailing = encoded.to_vec();
+        trailing.push(0);
+        assert_eq!(
+            decode_exit_openings_v1(&trailing),
+            Err(PowError::InvalidExitOpeningCount)
+        );
+        let mut bad_opening = ExitOpeningV1::encode(&openings[0]).unwrap();
+        bad_opening[8..12].copy_from_slice(&KOALA_BEAR_MODULUS.to_le_bytes());
+        assert_eq!(
+            ExitOpeningV1::decode(&bad_opening),
+            Err(PowError::NonCanonicalWordV1(KOALA_BEAR_MODULUS))
+        );
+        let mut bad_opening_struct = openings[0].clone();
+        bad_opening_struct.rho[3] = KOALA_BEAR_MODULUS;
+        assert_eq!(
+            bad_opening_struct.encode(),
+            Err(PowError::NonCanonicalWordV1(KOALA_BEAR_MODULUS))
+        );
+    }
     #[test]
     fn genesis_validator_and_builder_have_pinned_fields() {
         let empty: Hash = [9u8; 64];
@@ -1098,69 +2207,6 @@ mod tests {
         let built = Header::new(g(), 0, [0u8; 64], GENESIS_TIME, MAX_TARGET, empty, tx_merkle_root(&[]));
         assert_eq!(built.nonce, 0);
         assert_eq!(built.timestamp, GENESIS_TIME);
-    }
-
-    #[test]
-    fn exit_ciphertext_crypto_binds_openings_and_kind_without_guest_change() {
-        let gp = pool_context(&g(), 0);
-        let openings = [
-            ExitOpening { value: 7, address: [1; 64], rho: [2; 32], rcm: [3; 32] },
-            ExitOpening { value: 9, address: [4; 64], rho: [5; 32], rcm: [6; 32] },
-        ];
-        let commitments = [
-            note_commitment(&gp, 0, 0, openings[0].value, &openings[0].address, &openings[0].rho, &openings[0].rcm),
-            note_commitment(&gp, 0, 0, openings[1].value, &openings[1].address, &openings[1].rho, &openings[1].rcm),
-        ];
-        let ct = turnstile_exit_ciphertext(&openings);
-        let zero_ct = [0u8; CIPHERTEXT_LEN];
-        assert_eq!(&ct[..16], b"GRAM/V0/EXIT\x00\x00\x00\x00");
-        assert_eq!(&ct[16..80], &exit_openings_digest(&openings));
-        assert!(ct[80..].iter().all(|x| *x == 0));
-        assert_eq!(validate_turnstile_exit(&gp, &commitments, &openings, &ct, &zero_ct).unwrap(), 16);
-        assert!(matches!(validate_normal_ciphertext(&ct), Err(PowError::InvalidExitCiphertext(_))));
-        // Opening/commitment mismatch is rejected even though outputs[0].ct
-        // cryptographically matches the supplied openings.
-        let mut changed = commitments;
-        changed[1][0] ^= 1;
-        assert!(matches!(
-            validate_turnstile_exit(&gp, &changed, &openings, &ct, &zero_ct),
-            Err(PowError::InvalidExitCiphertext(_))
-        ));
-        // Duplicate commitments are rejected.
-        let duplicate = [commitments[0], commitments[0]];
-        assert!(matches!(
-            validate_turnstile_exit(&gp, &duplicate, &openings, &ct, &zero_ct),
-            Err(PowError::InvalidExitCiphertext(_))
-        ));
-        // A non-zero output[1] ciphertext is rejected.
-        let mut bad_second = zero_ct;
-        bad_second[CIPHERTEXT_LEN - 1] = 1;
-        assert!(matches!(
-            validate_turnstile_exit(&gp, &commitments, &openings, &ct, &bad_second),
-            Err(PowError::InvalidExitCiphertext(_))
-        ));
-        let mut zero = openings.clone();
-        zero[0].value = 0;
-        zero[1].value = 0;
-        let zero_commitments = [
-            note_commitment(&gp, 0, 0, 0, &zero[0].address, &zero[0].rho, &zero[0].rcm),
-            note_commitment(&gp, 0, 0, 0, &zero[1].address, &zero[1].rho, &zero[1].rcm),
-        ];
-        assert!(matches!(
-            validate_turnstile_exit(&gp, &zero_commitments, &zero, &turnstile_exit_ciphertext(&zero), &zero_ct),
-            Err(PowError::InvalidExitCiphertext(_))
-        ));
-        let normal = [7u8; CIPHERTEXT_LEN];
-        assert!(validate_normal_ciphertext(&normal).is_ok());
-        // Canonical opening codec: two exact records, roundtrip and no trailing data.
-        let encoded = encode_exit_openings(&openings);
-        assert_eq!(encoded.len(), EXIT_OPENINGS_V1_LEN);
-        assert_eq!(decode_exit_openings(&encoded).unwrap(), openings);
-        assert_eq!(ExitOpening::decode(&encoded[..136]).unwrap(), openings[0]);
-        assert_eq!(decode_exit_openings(&encoded[..271]), Err(PowError::InvalidExitOpeningCount));
-        let mut trailing = encoded.to_vec();
-        trailing.push(0);
-        assert_eq!(decode_exit_openings(&trailing), Err(PowError::InvalidExitOpeningCount));
     }
 
     #[test]

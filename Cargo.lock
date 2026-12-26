@@ -1338,11 +1338,13 @@ name = "gram-pow"
 version = "0.1.0"
 dependencies = [
  "argon2",
- "gram-note",
+ "gram-circuit-v1",
  "gram-types",
  "hex",
  "num-bigint 0.4.8",
+ "p3-field",
  "sha2",
+ "subtle",
 ]
 
 [[package]]

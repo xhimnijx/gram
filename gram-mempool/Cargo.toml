@@ -5,6 +5,11 @@ edition = "2021"
 publish = false
 
 [dependencies]
+gram-pow = { path = "../gram-pow" }
 gram-state = { path = "../core/gram-state" }
 gram-tx = { path = "../core/gram-tx" }
 gram-types = { path = "../core/gram-types" }
+sha2 = "0.10"
+
+[dev-dependencies]
+gram-note = { path = "../core/gram-note" }

@@ -1205,9 +1205,12 @@ dependencies = [
 name = "gram-mempool"
 version = "0.1.0"
 dependencies = [
+ "gram-note",
+ "gram-pow",
  "gram-state",
  "gram-tx",
  "gram-types",
+ "sha2",
 ]
 
 [[package]]
@@ -1353,8 +1356,11 @@ dependencies = [
  "gram-codec",
  "gram-crypto",
  "gram-note",
+ "gram-pow",
+ "gram-storage",
  "gram-tx",
  "gram-types",
+ "redb",
  "subtle",
  "zeroize",
 ]

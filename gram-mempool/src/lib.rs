@@ -23,6 +23,19 @@ mod rate;
 
 pub use rate::{RateKey, RateLimitConfig, RateLimiter};
 
+/// Deterministic Phase A3 mempool: exact proof-receipt cache, orphan
+/// resurrection, deterministic clocks, per-peer/global proof token buckets,
+/// re-proof cooldowns, and conflict-free templates.
+///
+/// The pre-A3 `Mempool` surface above remains in place for the archived
+/// Phase 4 callers still present in the workspace. New PoW code should use
+/// `gram_mempool::a3::Mempool` (also re-exported as [`PowMempool`]).
+pub mod a3;
+
+pub use a3::Mempool as PowMempool;
+pub use a3::MempoolConfig as PowMempoolConfig;
+pub use a3::MempoolError as PowMempoolError;
+
 /// Exact canonical v1 proof wire size. This is intentionally defined locally
 /// until the shared core constant is finalized; the production node verifier
 /// enforces the same value.

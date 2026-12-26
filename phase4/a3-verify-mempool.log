@@ -1,0 +1,45 @@
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+   Compiling gram-mempool v0.1.0 (/home/gram/gram/gram-mempool)
+    Finished `test` profile [optimized + debuginfo] target(s) in 58.21s
+     Running unittests src/lib.rs (target/debug/deps/gram_mempool-48fbb46db4449350)
+
+running 28 tests
+test a3::tests::defaults_match_the_phase_a3_caps ... ok
+test a3::tests::invalid_shapes_canonical_checks_and_conflicts_do_not_charge_tokens ... ok
+test a3::tests::normal_and_turnstile_exit_are_statically_checked_via_gram_pow_and_fee_range ... ok
+test a3::tests::receipt_key_is_the_exact_hash_tuple_and_changed_proof_bytes_miss_cache ... ok
+test a3::tests::per_peer_budget_limits_eight_outstanding_and_refills_one_per_ten_seconds ... ok
+test a3::tests::reproof_has_one_outstanding_job_six_block_cooldown_global_charge_and_atomic_eviction ... ok
+test a3::tests::global_budget_limits_32_proof_starts_per_ten_seconds_across_peers ... ok
+test a3::tests::resurrection_drops_spent_known_conflicting_confirmed_and_anchor_orphaned_txs ... ok
+test rate::tests::bucket_count_is_bounded_and_deterministic ... ok
+test rate::tests::bucket_exhaustion_refill_and_source_isolation ... ok
+test tests::accepted_effect_conflicts_are_rejected_before_queueing ... ok
+test tests::cheap_checks_reject_wrong_chain_fee_proof_expiry_anchor_and_spent ... ok
+test tests::prune_after_block_removes_committed_and_expired_entries_and_scrubs_queue ... ok
+test tests::queue_bound_is_enforced_before_verification ... ok
+test tests::rate_limit_is_charged_before_new_work_and_refills_by_logical_tick ... ok
+test a3::tests::template_selects_top_eight_by_fee_rate_then_txid_and_guards_effects_and_bytes ... ok
+test tests::raw_path_enforces_bound_and_canonical_decode_before_queueing ... ok
+test tests::rejected_proof_is_removed_without_reservations_or_queue_orphans ... ok
+test tests::remove_entry_and_finish_job_scrub_every_queue_occurrence ... ok
+test tests::structural_admission_dedup_and_worker_acceptance ... ok
+test tests::synchronous_and_raw_verify_paths_leave_no_queue_orphans ... ok
+test tests::unverified_conflicts_are_not_reserved_until_atomic_verified_promotion ... ok
+test tests::unverified_queue_never_evicts_or_reserves_the_accepted_pool ... ok
+test tests::verified_eviction_requires_a_strictly_higher_fee ... ok
+test a3::tests::orphan_resurrection_caps_32_per_block_and_orders_fee_rate_then_txid ... ok
+test a3::tests::repeated_shallow_reorgs_resurrect_from_cache_with_zero_extra_verifier_calls ... ok
+test a3::tests::receipt_cache_is_capped_at_8192_with_deterministic_lru ... ok
+test a3::tests::orphan_pool_is_capped_at_512_with_deterministic_lru_eviction ... ok
+
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.85s
+
+   Doc-tests gram_mempool
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

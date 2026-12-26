@@ -4,6 +4,14 @@
 //! non-circular note encryption, constant-time trial scanning, explicit view
 //! keys and fresh dummy construction. No proving backend or network code.
 
+pub mod pow;
+
+pub use pow::{
+    Checkpoint, DropReason, ExitRecord, NormalOutput, NoteOrigin, NoteStatus, PendingOutgoing,
+    PendingStatus, PowWallet, PowWalletError, ReorgInfo, ScanOutcome, ScannedHeight, SpendWitness,
+    TxProveRequest, TxProver, TxWitnessInput, WalletBalances, WalletEvent, WalletNote,
+};
+
 use std::fmt;
 
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};

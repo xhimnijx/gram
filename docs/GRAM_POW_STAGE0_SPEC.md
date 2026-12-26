@@ -85,7 +85,7 @@ Normative invocation:
 ```text
 password = header[0..316]                 (exact bytes, not hex)
 salt     = first 32 bytes of H_tag("gram/v0/pow/salt", [g])
-ad       = H_tag("gram/v0/pow/ad", [g])   (64 bytes)
+ad       = first 32 bytes of H_tag("gram/v0/pow/ad", [g])
 secret   = empty
 Argon2d(version=0x13, m_cost=8192 KiB, t_cost=1, p_cost=1, tag_length=32)
 ```

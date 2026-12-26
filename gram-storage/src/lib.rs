@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Phase A2 durable state for the PoW chain.
+//! Phase V1-2 durable `pool_v1` state.
 //!
 //! `gram-storage` is the sole authority for durable chain state.  It stores
 //! versioned canonical binary rows in pure-Rust `redb` and makes every block
@@ -10,9 +10,11 @@
 //! sections 4-5: exact coinbase accounting, 100-block coinbase maturity, the
 //! Normal/TurnstileExit effect split, compressed-radix nullifier SMT,
 //! incremental commitments, anchor ring, immutable exit ledger, supply
-//! conservation and resumable journaled reorgs.  Proof verification is a
-//! pluggable boundary (`gram_tx::ProofVerifier`) exactly as in the core state
-//! machine; this crate never claims to verify a STARK by itself.
+//! conservation and resumable journaled reorgs.  Production block connection
+//! verifies every regular proof directly with the frozen
+//! `gram_circuit_v1::verify_spend_v1` through `RealProofV1Verifier`; the
+//! test-only relaxed-PoW mode is compiled only under the default-off
+//! `test-utils` feature.
 //!
 //! See `README.md` for the precise A2 root encodings and honest limitations.
 
@@ -24,29 +26,30 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
+use gram_circuit_v1::types::StatementV1;
+use gram_circuit_v1::{verify_spend_v1, ProofV1, MAX_PROOF_V1_BYTES};
 use gram_pow::{
-    add_work, asert_target, block_work, pool_context, subsidy_atoms, target_is_valid,
-    validate_mtp, CoinbaseV1, Header, HEADER_VERSION, MAX_BLOCK_BYTES, MAX_REGULAR_TXS,
-    MAX_TARGET,
+    add_work, asert_target, block_work, hash_pool_v1, subsidy_atoms, target_is_valid,
+    validate_mtp, CoinbaseV1, DigestV1, Header, HEADER_VERSION, MAX_BLOCK_BYTES,
+    MAX_REGULAR_TXS, MAX_TARGET,
 };
-use gram_tx::{ProofVerifier, Transaction};
 use gram_types::Hash;
 use redb::{Database, Durability, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata, WriteTransaction};
 use sha2::{Digest, Sha512};
 
 use crate::schema::*;
 use crate::trees::{
-    commitment_node_key, compute_state_root, exit_zero_roots, index_key, parse_u32,
-    CommitmentTree, ExitTree, NfTrie, RootRef, ANCHOR_RING_SLOTS, IMMATURE_BUCKETS,
+    commitment_node_key, compute_state_root, exit_zero_roots, field_to_digest, index_key,
+    parse_u32, CommitmentTree, ExitTree, NfTrie, RootRef, ANCHOR_RING_SLOTS, IMMATURE_BUCKETS,
 };
 pub use crate::trees::{
-    anchor_ring_root, empty_state_root, immature_leaf_hash, immature_queue_root, nf_empty_root,
-    nf_leaf_hash, nf_node_hash,
+    anchor_leaf_hash, anchor_ring_root, commitment_empty_roots, empty_state_root,
+    immature_bucket_root, immature_queue_root, nf_empty_root, nf_leaf_hash, nf_node_hash,
 };
 pub use crate::types::{
-    coinbase_output_for, AnchorSlotBefore, BeforeImage, BlockBody, BlockTransaction, ExitClaim,
-    ImmatureBucketBefore, RawBefore, ReorgJournal, ReorgPhase, StateInfo, SupplyCounters, Tip,
-    TxKind, UndoBlock, U256Bytes,
+    coinbase_output_commitment_v1, AnchorSlotBefore, BeforeImage, BlockBody, BlockTransaction,
+    ExitClaim, ImmatureBucketBefore, RawBefore, ReorgJournal, ReorgPhase, StateInfo,
+    SupplyCounters, Tip, TxKind, UndoBlock, U256Bytes,
 };
 use crate::types::STORAGE_FORMAT_VERSION;
 
@@ -220,7 +223,7 @@ pub struct StorageCounts {
 pub struct Storage {
     db: Database,
     g: Hash,
-    g_pool0: Hash,
+    g_pool1: DigestV1,
     empty_root: Hash,
     mode: ValidationMode,
 }
@@ -271,7 +274,7 @@ impl Storage {
         mode: ValidationMode,
         expected_genesis_id: Option<Hash>,
     ) -> Result<Self, StorageError> {
-        let g_pool0 = pool_context(&g, 0);
+        let g_pool1 = hash_pool_v1(&g);
         let empty_root = empty_state_root(&g);
         if let Some(expected) = expected_empty_state_root {
             if expected != empty_root {
@@ -285,7 +288,7 @@ impl Storage {
         let storage = Self {
             db,
             g,
-            g_pool0,
+            g_pool1,
             empty_root,
             mode,
         };
@@ -295,7 +298,7 @@ impl Storage {
         // tip()/state() call.
         {
             let rt = storage.db.begin_read().map_err(db_error)?;
-            if let Some(state) = load_state(&rt, &g_pool0)? {
+            if let Some(state) = load_state(&rt, &g_pool1)? {
                 let header = read_header(&rt, &state.tip_id)?
                     .ok_or_else(|| StorageError::CorruptState("tip header missing".into()))?;
                 if header.height != state.height {
@@ -314,8 +317,8 @@ impl Storage {
         self.g
     }
 
-    pub fn g_pool0(&self) -> Hash {
-        self.g_pool0
+    pub fn g_pool1(&self) -> DigestV1 {
+        self.g_pool1
     }
 
     pub fn empty_state_root(&self) -> Hash {
@@ -561,18 +564,19 @@ impl Storage {
                 ));
             }
         }
-        let zeros = gram_note::empty_roots(&self.g_pool0);
+        let zeros = commitment_empty_roots(&self.g_pool1);
         let empty_commitment = zeros[32];
         let mut anchor_slots = [None; ANCHOR_RING_SLOTS];
         anchor_slots[0] = Some(empty_commitment);
         let anchor_root = anchor_ring_root(&anchor_slots);
-        let empty_buckets = [None; IMMATURE_BUCKETS];
+        let empty_buckets: [Option<Vec<DigestV1>>; IMMATURE_BUCKETS] =
+            std::array::from_fn(|_| None);
         let immature_root = immature_queue_root(&empty_buckets);
         let exit_zeros = exit_zero_roots();
         let exit_root = exit_zeros[32];
         let supply = SupplyCounters::default();
         let root = compute_state_root(
-            &self.g_pool0,
+            &self.g_pool1,
             0,
             &empty_commitment,
             &nf_empty_root(),
@@ -580,7 +584,7 @@ impl Storage {
             &immature_root,
             &exit_root,
             &supply,
-            0,
+            1,
         );
         if root != self.empty_root || header.state_root != root {
             return Err(StorageError::InvalidGenesis("state root".into()));
@@ -600,18 +604,23 @@ impl Storage {
         tx_put(&txn, TABLE_META, M_TIP_STATE_ROOT, &root)?;
         tx_put(&txn, TABLE_META, M_TIP_WORK, &[0u8; 32])?;
         tx_put(&txn, TABLE_META, M_COMMITMENT_COUNT, &0u64.to_le_bytes())?;
-        tx_put(&txn, TABLE_META, M_COMMITMENT_ROOT, &empty_commitment)?;
+        tx_put(&txn, TABLE_META, M_COMMITMENT_ROOT, &crate::trees::digest_raw(&empty_commitment))?;
         tx_put(
             &txn,
             TABLE_COMMITMENT_FRONTIER,
             FRONTIER_KEY,
-            &encode_hashes(&zeros[..32]),
+            &encode_digests(&zeros[..32]),
         )?;
         tx_put(&txn, TABLE_META, M_NULLIFIER_ROOT, &nf_empty_root())?;
         tx_put(&txn, TABLE_META, M_NULLIFIER_ROOT_REF, &RootRef::empty().encode())?;
         tx_put(&txn, TABLE_META, M_NULLIFIER_COUNT, &0u64.to_le_bytes())?;
         tx_put(&txn, TABLE_META, M_ANCHOR_RING_ROOT, &anchor_root)?;
-        tx_put(&txn, TABLE_ANCHORS, &0u16.to_le_bytes(), &empty_commitment)?;
+        tx_put(
+            &txn,
+            TABLE_ANCHORS,
+            &0u16.to_le_bytes(),
+            &crate::trees::digest_raw(&empty_commitment),
+        )?;
         tx_put(&txn, TABLE_META, M_IMMATURE_ROOT, &immature_root)?;
         tx_put(&txn, TABLE_META, M_EXIT_LEDGER_ROOT, &exit_root)?;
         tx_put(&txn, TABLE_META, M_EXIT_CLAIM_COUNT, &0u64.to_le_bytes())?;
@@ -622,7 +631,7 @@ impl Storage {
             &encode_hashes(&exit_zeros[..32]),
         )?;
         put_supply(&txn, &supply)?;
-        tx_put(&txn, TABLE_META, M_POOL_VERSION, &[0u8])?;
+        tx_put(&txn, TABLE_META, M_POOL_VERSION, &[1u8])?;
         txn.commit().map_err(db_error)?;
         Ok(block_id)
     }
@@ -677,7 +686,7 @@ impl Storage {
     pub fn seal_next_block(&self, template: BlockTemplate) -> Result<BlockBody, StorageError> {
         self.ensure_no_journal()?;
         let rt = self.db.begin_read().map_err(db_error)?;
-        let prior = load_state(&rt, &self.g_pool0)?.ok_or(StorageError::NotInitialized)?;
+        let prior = load_state(&rt, &self.g_pool1)?.ok_or(StorageError::NotInitialized)?;
         let parent = read_header(&rt, &prior.tip_id)?
             .ok_or_else(|| StorageError::CorruptState("tip header missing".into()))?;
         let height = prior.height + 1;
@@ -693,16 +702,23 @@ impl Storage {
         );
         header.nonce = template.nonce;
         let mut ids = Vec::with_capacity(template.transactions.len() + 1);
-        ids.push(template.coinbase.coinbase_id());
-        ids.extend(template.transactions.iter().map(|tx| tx.tx.txid()));
+        ids.push(
+            template
+                .coinbase
+                .coinbase_id()
+                .map_err(|error| StorageError::Codec(format!("coinbase id: {error}")))?,
+        );
+        for tx in &template.transactions {
+            ids.push(tx.txid()?);
+        }
         header.tx_root = gram_pow::tx_merkle_root(&ids);
         let mut body = BlockBody {
             header,
             coinbase: Some(template.coinbase),
             transactions: template.transactions,
         };
-        let static_info = validate_block_static(&body, &self.g, &self.g_pool0, false)?;
-        let execution = execute_block(&rt, &self.g_pool0, &body, &static_info)?;
+        let static_info = validate_block_static(&body, &self.g, &self.g_pool1, false)?;
+        let execution = execute_block(&rt, &self.g_pool1, &body, &static_info)?;
         body.header.state_root = execution.computed_state_root;
         Ok(body)
     }
@@ -716,7 +732,7 @@ impl Storage {
         validate_block_static(
             body,
             &self.g,
-            &self.g_pool0,
+            &self.g_pool1,
             self.mode == ValidationMode::Strict,
         )
         .map(|_| ())
@@ -728,16 +744,15 @@ impl Storage {
     pub fn store_block(
         &mut self,
         body: &BlockBody,
-        verifier: &dyn ProofVerifier,
     ) -> Result<Hash, StorageError> {
         self.ensure_no_journal()?;
         let _static = validate_block_static(
             body,
             &self.g,
-            &self.g_pool0,
+            &self.g_pool1,
             self.mode == ValidationMode::Strict,
         )?;
-        verify_block_proofs(body, verifier)?;
+        verify_block_proofs(body)?;
         let encoded = body.encode()?;
         let block_id = body.header.block_id();
         let mut txn = self.db.begin_write().map_err(db_error)?;
@@ -762,23 +777,22 @@ impl Storage {
     pub fn connect_block(
         &mut self,
         body: &BlockBody,
-        verifier: &dyn ProofVerifier,
     ) -> Result<ConnectOutcome, StorageError> {
         self.ensure_no_journal()?;
         let static_info = validate_block_static(
             body,
             &self.g,
-            &self.g_pool0,
+            &self.g_pool1,
             self.mode == ValidationMode::Strict,
         )?;
-        verify_block_proofs(body, verifier)?;
+        verify_block_proofs(body)?;
         let block_id = body.header.block_id();
         let mut txn = self.db.begin_write().map_err(db_error)?;
         txn.set_durability(Durability::Immediate).map_err(db_error)?;
         if tx_get(&txn, TABLE_REORG_JOURNAL, JOURNAL_KEY)?.is_some() {
             return Err(StorageError::RecoveryRequired);
         }
-        let execution = execute_block(&txn, &self.g_pool0, body, &static_info)?;
+        let execution = execute_block(&txn, &self.g_pool1, body, &static_info)?;
         if execution.computed_state_root != body.header.state_root {
             return Err(StorageError::InvalidBlock(format!(
                 "state root mismatch: header {:02x?}, computed {:02x?}",
@@ -808,7 +822,7 @@ impl Storage {
         self.ensure_no_journal()?;
         let mut txn = self.db.begin_write().map_err(db_error)?;
         txn.set_durability(Durability::Immediate).map_err(db_error)?;
-        let (undo, prior) = rollback_tip_in_txn(&txn, &self.g_pool0)?;
+        let (undo, prior) = rollback_tip_in_txn(&txn, &self.g_pool1)?;
         txn.commit().map_err(db_error)?;
         Ok(RollbackOutcome {
             rolled_back_block: undo.block_id,
@@ -854,7 +868,7 @@ impl Storage {
         if read_journal(&rt)?.is_some() {
             return Err(StorageError::ReorgInProgress);
         }
-        let state = load_state(&rt, &self.g_pool0)?.ok_or(StorageError::NotInitialized)?;
+        let state = load_state(&rt, &self.g_pool1)?.ok_or(StorageError::NotInitialized)?;
         let from_tip = state.tip_id;
         let common_header = read_header(&rt, &common_ancestor)?
             .ok_or(StorageError::MissingBlock(common_ancestor))?;
@@ -906,7 +920,7 @@ impl Storage {
         }
         if !gram_pow::better_work(&target_work, &target_tip, &state.work, &from_tip) {
             return Err(StorageError::InvalidInput(
-                "reorg target is not a better chain under Spec §3.5 cumulative-work tie-break"
+                "reorg target is not a better chain under Spec Ã‚Â§3.5 cumulative-work tie-break"
                     .into(),
             ));
         }
@@ -1013,7 +1027,7 @@ impl Storage {
                 let mut txn = self.db.begin_write().map_err(db_error)?;
                 txn.set_durability(Durability::Immediate).map_err(db_error)?;
                 let state =
-                    load_state(&txn, &self.g_pool0)?.ok_or(StorageError::NotInitialized)?;
+                    load_state(&txn, &self.g_pool1)?.ok_or(StorageError::NotInitialized)?;
                 if state.tip_id != journal.target_tip {
                     return Err(StorageError::CorruptState(
                         "journal cursor/target does not match the committed tip".into(),
@@ -1043,7 +1057,7 @@ impl Storage {
                     }
                     let mut txn = self.db.begin_write().map_err(db_error)?;
                     txn.set_durability(Durability::Immediate).map_err(db_error)?;
-                    let (undo, _prior) = rollback_tip_in_txn(&txn, &self.g_pool0)?;
+                    let (undo, _prior) = rollback_tip_in_txn(&txn, &self.g_pool1)?;
                     let mut next = journal.clone();
                     next.cursor = undo.prior_tip;
                     if next.cursor == journal.common_ancestor {
@@ -1092,7 +1106,7 @@ impl Storage {
                     }
                     let mut txn = self.db.begin_write().map_err(db_error)?;
                     txn.set_durability(Durability::Immediate).map_err(db_error)?;
-                    let (undo, _prior) = rollback_tip_in_txn(&txn, &self.g_pool0)?;
+                    let (undo, _prior) = rollback_tip_in_txn(&txn, &self.g_pool1)?;
                     let mut next = journal.clone();
                     next.cursor = undo.prior_tip;
                     if next.cursor == journal.common_ancestor {
@@ -1137,13 +1151,13 @@ impl Storage {
         let static_info = validate_block_static(
             &body,
             &self.g,
-            &self.g_pool0,
+            &self.g_pool1,
             self.mode == ValidationMode::Strict,
         )?;
         let mut txn = self.db.begin_write().map_err(db_error)?;
         txn.set_durability(Durability::Immediate).map_err(db_error)?;
         ensure_verified(&txn, &body)?;
-        let execution = execute_block(&txn, &self.g_pool0, &body, &static_info)?;
+        let execution = execute_block(&txn, &self.g_pool1, &body, &static_info)?;
         if execution.computed_state_root != body.header.state_root {
             return Err(StorageError::InvalidBlock(
                 "reorg target block state root mismatch".into(),
@@ -1179,13 +1193,13 @@ impl Storage {
         let static_info = validate_block_static(
             &body,
             &self.g,
-            &self.g_pool0,
+            &self.g_pool1,
             self.mode == ValidationMode::Strict,
         )?;
         let mut txn = self.db.begin_write().map_err(db_error)?;
         txn.set_durability(Durability::Immediate).map_err(db_error)?;
         ensure_verified(&txn, &body)?;
-        let execution = execute_block(&txn, &self.g_pool0, &body, &static_info)?;
+        let execution = execute_block(&txn, &self.g_pool1, &body, &static_info)?;
         if execution.computed_state_root != body.header.state_root {
             return Err(StorageError::CorruptState(
                 "persisted honest block state root changed during abort restore".into(),
@@ -1234,7 +1248,7 @@ impl Storage {
     ) -> Result<ReorgOutcome, StorageError> {
         let mut txn = self.db.begin_write().map_err(db_error)?;
         txn.set_durability(Durability::Immediate).map_err(db_error)?;
-        let state = load_state(&txn, &self.g_pool0)?.ok_or(StorageError::NotInitialized)?;
+        let state = load_state(&txn, &self.g_pool1)?.ok_or(StorageError::NotInitialized)?;
         if state.tip_id != journal.from_tip {
             return Err(StorageError::CorruptState(
                 "abort restore cursor/from_tip does not match the committed tip".into(),
@@ -1258,7 +1272,7 @@ impl Storage {
     pub fn tip(&self) -> Result<Tip, StorageError> {
         self.ensure_no_journal()?;
         let rt = self.db.begin_read().map_err(db_error)?;
-        let state = load_state(&rt, &self.g_pool0)?.ok_or(StorageError::NotInitialized)?;
+        let state = load_state(&rt, &self.g_pool1)?.ok_or(StorageError::NotInitialized)?;
         Ok(Tip {
             height: state.height,
             block_id: state.tip_id,
@@ -1271,7 +1285,7 @@ impl Storage {
     pub fn state(&self) -> Result<StateInfo, StorageError> {
         self.ensure_no_journal()?;
         let rt = self.db.begin_read().map_err(db_error)?;
-        let state = load_state(&rt, &self.g_pool0)?.ok_or(StorageError::NotInitialized)?;
+        let state = load_state(&rt, &self.g_pool1)?.ok_or(StorageError::NotInitialized)?;
         let pool = state.supply.check_invariant()?;
         let total = state
             .supply
@@ -1309,28 +1323,36 @@ impl Storage {
         read_block(&rt, block_id, &self.g)
     }
 
-    pub fn is_nullifier_spent(&self, nullifier: &Hash) -> Result<bool, StorageError> {
+    pub fn is_nullifier_spent(&self, nullifier: &DigestV1) -> Result<bool, StorageError> {
         self.ensure_no_journal()?;
         let rt = self.db.begin_read().map_err(db_error)?;
-        Ok(read_get(&rt, TABLE_NULLIFIERS, nullifier)?.is_some())
+        Ok(read_get(
+            &rt,
+            TABLE_NULLIFIERS,
+            &crate::trees::digest_raw(nullifier),
+        )?
+        .is_some())
     }
 
-    pub fn spent_nullifiers(&self) -> Result<Vec<Hash>, StorageError> {
+    pub fn spent_nullifiers(&self) -> Result<Vec<DigestV1>, StorageError> {
         self.ensure_no_journal()?;
         let rt = self.db.begin_read().map_err(db_error)?;
         let mut out = Vec::new();
         for (key, _) in read_iter(&rt, TABLE_NULLIFIERS)? {
-            if key.len() != 64 {
+            if key.len() != 48 {
                 return Err(StorageError::CorruptState(
-                    "nullifier table key is not 64 bytes".into(),
+                    "nullifier table key is not 48 bytes".into(),
                 ));
             }
-            out.push(key.try_into().unwrap());
+            out.push(
+                gram_pow::decode_digest_v1(&key)
+                    .map_err(|error| StorageError::CorruptState(format!("nullifier key: {error}")))?,
+            );
         }
         Ok(out)
     }
 
-    pub fn commitment_leaf(&self, index: u64) -> Result<Option<Hash>, StorageError> {
+    pub fn commitment_leaf(&self, index: u64) -> Result<Option<DigestV1>, StorageError> {
         self.ensure_no_journal()?;
         if index > u32::MAX as u64 {
             return Ok(None);
@@ -1339,33 +1361,37 @@ impl Storage {
         let bytes = read_get(&rt, TABLE_COMMITMENT_LEAVES, &index_key(index as u32))?;
         match bytes {
             None => Ok(None),
-            Some(bytes) if bytes.len() == 64 => Ok(Some(bytes.try_into().unwrap())),
+            Some(bytes) if bytes.len() == 48 => Ok(Some(
+                gram_pow::decode_digest_v1(&bytes)
+                    .map_err(|error| StorageError::CorruptState(format!("commitment leaf: {error}")))?,
+            )),
             Some(_) => Err(StorageError::CorruptState(
-                "commitment leaf row is not 64 bytes".into(),
+                "commitment leaf row is not 48 bytes".into(),
             )),
         }
     }
 
     /// Merkle path for a populated commitment index; missing siblings use the
-    /// canonical empty roots for `g_pool0`.
-    pub fn commitment_path(&self, index: u64) -> Result<Option<[Hash; 32]>, StorageError> {
+    /// canonical empty roots for `g_pool1`.
+    pub fn commitment_path(&self, index: u64) -> Result<Option<[DigestV1; 32]>, StorageError> {
         self.ensure_no_journal()?;
         let rt = self.db.begin_read().map_err(db_error)?;
-        let state = load_state(&rt, &self.g_pool0)?.ok_or(StorageError::NotInitialized)?;
+        let state = load_state(&rt, &self.g_pool1)?.ok_or(StorageError::NotInitialized)?;
         if index >= state.commit_count || index > u32::MAX as u64 {
             return Ok(None);
         }
-        let zeros = gram_note::empty_roots(&self.g_pool0);
+        let zeros = crate::trees::commitment_empty_roots(&self.g_pool1);
         let index32 = index as u32;
-        let mut path = [[0u8; 64]; 32];
+        let mut path = [[0u32; 12]; 32];
         for (level, slot) in path.iter_mut().enumerate() {
             let sibling = (index32 >> level) ^ 1;
             let key = commitment_node_key(level as u8, sibling);
             *slot = match read_get(&rt, TABLE_COMMITMENT_NODES, &key)? {
-                Some(bytes) if bytes.len() == 64 => bytes.try_into().unwrap(),
+                Some(bytes) if bytes.len() == 48 => gram_pow::decode_digest_v1(&bytes)
+                    .map_err(|error| StorageError::CorruptState(format!("commitment node: {error}")))?,
                 Some(_) => {
                     return Err(StorageError::CorruptState(
-                        "commitment node row is not 64 bytes".into(),
+                        "commitment node row is not 48 bytes".into(),
                     ))
                 }
                 None => zeros[level],
@@ -1399,22 +1425,30 @@ impl Storage {
     }
 
     pub fn is_proof_verified(&self, txid: &Hash) -> Result<bool, StorageError> {
+        Ok(!self.verified_proof_records(txid)?.is_empty())
+    }
+
+    /// All composite verified-proof rows for a proof-independent txid.  There
+    /// may be more than one when the same statement was re-proved (P1 != P2)
+    /// and both proofs were accepted on persisted branches.
+    pub fn verified_proof_records(&self, txid: &Hash) -> Result<Vec<Vec<u8>>, StorageError> {
         let rt = self.db.begin_read().map_err(db_error)?;
+        let mut out = Vec::new();
         for (key, _) in read_iter(&rt, TABLE_VERIFIED_PROOFS)? {
             if key.len() == 64 + 66 && &key[..64] == txid.as_slice() {
-                return Ok(true);
+                out.push(key[64..].to_vec());
             }
         }
-        Ok(false)
+        Ok(out)
     }
 
     /// True iff `anchor` equals a post-block commitment root of one of the
     /// parent's last 2,000 heights (including the current tip).  The next
     /// block's own root is never admissible.
-    pub fn anchor_allowed(&self, anchor: &Hash) -> Result<bool, StorageError> {
+    pub fn anchor_allowed(&self, anchor: &DigestV1) -> Result<bool, StorageError> {
         self.ensure_no_journal()?;
         let rt = self.db.begin_read().map_err(db_error)?;
-        let state = load_state(&rt, &self.g_pool0)?.ok_or(StorageError::NotInitialized)?;
+        let state = load_state(&rt, &self.g_pool1)?.ok_or(StorageError::NotInitialized)?;
         let next_height = state.height + 1;
         let lower = next_height.saturating_sub(ANCHOR_WINDOW);
         let slots = load_anchor_slots(&rt)?;
@@ -1649,6 +1683,30 @@ fn encode_hashes(hashes: &[Hash]) -> Vec<u8> {
     out
 }
 
+fn decode_digests(bytes: &[u8]) -> Result<[DigestV1; 32], StorageError> {
+    if bytes.len() != 32 * 48 {
+        return Err(StorageError::CorruptState(
+            "expected 32-digest frontier row".into(),
+        ));
+    }
+    let mut out = [[0u32; 12]; 32];
+    for (index, digest) in out.iter_mut().enumerate() {
+        *digest = gram_pow::decode_digest_v1(&bytes[index * 48..(index + 1) * 48])
+            .map_err(|error| StorageError::CorruptState(format!("frontier digest: {error}")))?;
+    }
+    Ok(out)
+}
+
+fn encode_digests(digests: &[DigestV1]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(digests.len() * 48);
+    for digest in digests {
+        out.extend_from_slice(
+            &gram_pow::encode_digest_v1(digest).expect("canonical digest by construction"),
+        );
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // State snapshot
 // ---------------------------------------------------------------------------
@@ -1660,8 +1718,8 @@ struct StateCore {
     state_root: Hash,
     work: U256Bytes,
     commit_count: u64,
-    commit_frontier: [Hash; 32],
-    commit_root: Hash,
+    commit_frontier: [DigestV1; 32],
+    commit_root: DigestV1,
     nf_root: Hash,
     nf_root_ref: RootRef,
     nf_count: u64,
@@ -1676,7 +1734,7 @@ struct StateCore {
 
 fn load_state<R: KvRead + ?Sized>(
     r: &R,
-    g_pool0: &Hash,
+    g_pool1: &DigestV1,
 ) -> Result<Option<StateCore>, StorageError> {
     let tip_id = match r.get_row(TABLE_META, M_TIP_ID)? {
         Some(bytes) => decode_hash(&bytes)?,
@@ -1695,8 +1753,9 @@ fn load_state<R: KvRead + ?Sized>(
     let commit_frontier_bytes = r
         .get_row(TABLE_COMMITMENT_FRONTIER, FRONTIER_KEY)?
         .ok_or_else(|| StorageError::CorruptState("commitment frontier missing".into()))?;
-    let commit_frontier = decode_hashes(&commit_frontier_bytes)?;
-    let commit_root = decode_hash(&need(M_COMMITMENT_ROOT)?)?;
+    let commit_frontier = decode_digests(&commit_frontier_bytes)?;
+    let commit_root = gram_pow::decode_digest_v1(&need(M_COMMITMENT_ROOT)?)
+        .map_err(|error| StorageError::CorruptState(format!("commitment root digest: {error}")))?;
     let nf_root = decode_hash(&need(M_NULLIFIER_ROOT)?)?;
     let nf_root_ref = RootRef::decode(&need(M_NULLIFIER_ROOT_REF)?)?;
     if nf_root_ref.hash != nf_root {
@@ -1725,7 +1784,7 @@ fn load_state<R: KvRead + ?Sized>(
     }
     let pool_version = pool_version_bytes[0];
     let recomputed = compute_state_root(
-        g_pool0,
+        g_pool1,
         height,
         &commit_root,
         &nf_root,
@@ -1801,45 +1860,72 @@ fn read_block<R: KvRead + ?Sized>(
     Ok(None)
 }
 
-fn load_anchor_slots<R: KvRead + ?Sized>(r: &R) -> Result<[Option<Hash>; ANCHOR_RING_SLOTS], StorageError> {
+fn load_anchor_slots<R: KvRead + ?Sized>(
+    r: &R,
+) -> Result<[Option<DigestV1>; ANCHOR_RING_SLOTS], StorageError> {
     let mut slots = [None; ANCHOR_RING_SLOTS];
     for (key, value) in r.iter_rows(TABLE_ANCHORS)? {
-        if key.len() != 2 || value.len() != 64 {
+        if key.len() != 2 || value.len() != 48 {
             return Err(StorageError::CorruptState("invalid anchor row shape".into()));
         }
         let slot = u16::from_le_bytes(key.try_into().unwrap()) as usize;
         if slot >= ANCHOR_RING_SLOTS {
             return Err(StorageError::CorruptState("anchor slot out of range".into()));
         }
-        slots[slot] = Some(value.try_into().unwrap());
+        slots[slot] = Some(
+            gram_pow::decode_digest_v1(&value)
+                .map_err(|error| StorageError::CorruptState(format!("anchor digest: {error}")))?,
+        );
     }
     Ok(slots)
 }
 
 fn load_immature_buckets<R: KvRead + ?Sized>(
     r: &R,
-) -> Result<[Option<[Hash; 2]>; IMMATURE_BUCKETS], StorageError> {
-    let mut buckets = [None; IMMATURE_BUCKETS];
+) -> Result<[Option<Vec<DigestV1>>; IMMATURE_BUCKETS], StorageError> {
+    let mut buckets: [Option<Vec<DigestV1>>; IMMATURE_BUCKETS] = std::array::from_fn(|_| None);
     for (key, value) in r.iter_rows(TABLE_IMMATURE)? {
-        if key.len() != 1 || value.len() != 128 {
+        if key.len() != 1 || value.is_empty() {
             return Err(StorageError::CorruptState("invalid immature bucket row shape".into()));
         }
         let bucket = key[0] as usize;
         if bucket >= IMMATURE_BUCKETS {
             return Err(StorageError::CorruptState("immature bucket out of range".into()));
         }
-        let first: Hash = value[..64].try_into().unwrap();
-        let second: Hash = value[64..].try_into().unwrap();
-        buckets[bucket] = Some([first, second]);
+        let count = value[0] as usize;
+        if !(1..=128).contains(&count) || value.len() != 1 + count * 48 {
+            return Err(StorageError::CorruptState(
+                "invalid dynamic immature bucket encoding".into(),
+            ));
+        }
+        let mut outputs = Vec::with_capacity(count);
+        for index in 0..count {
+            let at = 1 + index * 48;
+            outputs.push(
+                gram_pow::decode_digest_v1(&value[at..at + 48]).map_err(|error| {
+                    StorageError::CorruptState(format!("immature digest: {error}"))
+                })?,
+            );
+        }
+        buckets[bucket] = Some(outputs);
     }
     Ok(buckets)
 }
 
-fn encode_bucket(pair: &[Hash; 2]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(128);
-    out.extend_from_slice(&pair[0]);
-    out.extend_from_slice(&pair[1]);
-    out
+fn encode_bucket(outputs: &[DigestV1]) -> Result<Vec<u8>, StorageError> {
+    if outputs.is_empty() || outputs.len() > 128 {
+        return Err(StorageError::CorruptState(
+            "immature bucket count outside 1..=128".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(1 + outputs.len() * 48);
+    out.push(outputs.len() as u8);
+    for digest in outputs {
+        out.extend_from_slice(
+            &gram_pow::encode_digest_v1(digest).expect("canonical digest by construction"),
+        );
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1851,12 +1937,13 @@ struct StaticInfo {
     block_fees: u64,
     coinbase_total: u64,
     exit_values: Vec<Option<u64>>,
+    coinbase_commitments: Vec<DigestV1>,
 }
 
 fn validate_block_static(
     body: &BlockBody,
     g: &Hash,
-    g_pool0: &Hash,
+    g_pool1: &DigestV1,
     enforce_pow: bool,
 ) -> Result<StaticInfo, StorageError> {
     let header = &body.header;
@@ -1897,52 +1984,68 @@ fn validate_block_static(
 
     let mut fees = 0u64;
     let mut exit_values = Vec::with_capacity(body.transactions.len());
-    let mut nullifiers: HashSet<Hash> = HashSet::new();
+    let mut nullifiers: HashSet<DigestV1> = HashSet::new();
     let mut ids: HashSet<Hash> = HashSet::new();
-    if !ids.insert(coinbase.coinbase_id()) {
-        return Err(StorageError::DuplicateCommitment);
+    if !ids.insert(
+        coinbase
+            .coinbase_id()
+            .map_err(|error| invalid(format!("coinbase id: {error}")))?,
+    ) {
+        return Err(invalid("duplicate coinbase id in block".into()));
     }
     for entry in &body.transactions {
-        let tx = &entry.tx;
-        tx.validate_shape()
-            .map_err(|error| invalid(format!("transaction shape: {error}")))?;
-        if tx.chain_id != *g_pool0 {
+        entry
+            .statement
+            .validate()
+            .map_err(|error| invalid(format!("statement: {error}")))?;
+        if field_to_digest(&entry.statement.g_pool1) != *g_pool1 {
             return Err(invalid(
-                "transaction statement chain id is not g_pool0".into(),
+                "transaction statement g_pool1 does not equal this chain's pool context".into(),
             ));
         }
-        if header.height > tx.valid_until {
+        // Canonical bounded proof shape; full Plonky3 verification happens
+        // only through RealProofV1Verifier at connect/store time.
+        if entry.proof.len() > MAX_PROOF_V1_BYTES {
             return Err(invalid(format!(
-                "transaction expired: height {} > valid_until {}",
-                header.height, tx.valid_until
+                "proof is {} bytes, above MAX_PROOF_V1_BYTES",
+                entry.proof.len()
             )));
         }
-        if !ids.insert(tx.txid()) {
+        entry
+            .proof_v1()
+            .map_err(|error| invalid(format!("ProofV1 decode: {error}")))?;
+        let bound = gram_pow::ct_binding_digest_v1(g_pool1, &entry.ct0, &entry.ct1)
+            .map_err(|error| invalid(format!("ct binding digest: {error}")))?;
+        if bound != field_to_digest(&entry.statement.ct_binding_digest) {
+            return Err(invalid(
+                "statement.ct_binding_digest does not bind ct0/ct1".into(),
+            ));
+        }
+        let txid = entry.txid()?;
+        if !ids.insert(txid) {
             return Err(invalid("duplicate txid in block".into()));
         }
-        for nf in &tx.nullifiers {
-            if !nullifiers.insert(*nf) {
+        for nf in &entry.statement.nf {
+            if !nullifiers.insert(field_to_digest(nf)) {
                 return Err(StorageError::DuplicateNullifier);
             }
         }
-        match (entry.kind, &entry.exit_openings) {
+        let kind = entry.kind()?;
+        match (kind, &entry.exit_openings) {
             (TxKind::Normal, None) => {
-                gram_pow::validate_normal_ciphertext(&tx.outputs[0].ciphertext.0)
-                    .map_err(|error| invalid(format!("Normal ciphertext: {error}")))?;
-                gram_pow::validate_normal_ciphertext(&tx.outputs[1].ciphertext.0)
-                    .map_err(|error| invalid(format!("Normal ciphertext: {error}")))?;
                 exit_values.push(None);
             }
             (TxKind::TurnstileExit, Some(openings)) => {
-                if tx.outputs[0].commitment == tx.outputs[1].commitment {
-                    return Err(StorageError::DuplicateCommitment);
-                }
-                let value = gram_pow::validate_turnstile_exit(
-                    g_pool0,
-                    &[tx.outputs[0].commitment, tx.outputs[1].commitment],
+                let expected_commitments = [
+                    field_to_digest(&entry.statement.cm_out[0]),
+                    field_to_digest(&entry.statement.cm_out[1]),
+                ];
+                let value = gram_pow::validate_turnstile_exit_v1(
+                    g_pool1,
+                    &expected_commitments,
                     openings,
-                    &tx.outputs[0].ciphertext.0,
-                    &tx.outputs[1].ciphertext.0,
+                    &entry.ct0,
+                    &entry.ct1,
                 )
                 .map_err(|error| invalid(format!("TurnstileExit: {error}")))?;
                 exit_values.push(Some(value));
@@ -1954,33 +2057,42 @@ fn validate_block_static(
             }
         }
         fees = fees
-            .checked_add(tx.fee)
+            .checked_add(entry.statement.fee)
             .ok_or_else(|| invalid("transaction fee total overflow".into()))?;
     }
 
     // All output commitments anywhere in the block, including coinbase and
     // TurnstileExit public outputs, must be pairwise distinct.
-    let mut commitments: HashSet<Hash> = HashSet::new();
-    for commitment in [
-        coinbase.outputs[0].commitment,
-        coinbase.outputs[1].commitment,
-    ] {
+    let mut commitments: HashSet<DigestV1> = HashSet::new();
+    let mut coinbase_commitments = Vec::with_capacity(coinbase.outputs.len());
+    for output in &coinbase.outputs {
+        let commitment = gram_pow::note_commitment_v1(
+            g_pool1,
+            output.value,
+            &output.pk,
+            &output.rho,
+            &output.rcm,
+        )
+        .map_err(|error| invalid(format!("coinbase commitment: {error}")))?;
         if !commitments.insert(commitment) {
             return Err(StorageError::DuplicateCommitment);
         }
+        coinbase_commitments.push(commitment);
     }
     for entry in &body.transactions {
-        for output in &entry.tx.outputs {
-            if !commitments.insert(output.commitment) {
+        for commitment in &entry.statement.cm_out {
+            if !commitments.insert(field_to_digest(commitment)) {
                 return Err(StorageError::DuplicateCommitment);
             }
         }
     }
 
-    let coinbase_total = gram_pow::validate_coinbase(coinbase, g_pool0, header.height, fees)
+    // pool_v1 permits under-minting: this is the actual minted value, checked
+    // to be 1 <= total <= subsidy + fees, not an exact entitlement.
+    let coinbase_total = gram_pow::validate_coinbase(coinbase, g_pool1, header.height, fees)
         .map_err(|error| invalid(format!("coinbase: {error}")))?;
 
-    let ids_in_order: Vec<Hash> = body.txids_in_block_order();
+    let ids_in_order = body.txids_in_block_order()?;
     let tx_root = gram_pow::tx_merkle_root(&ids_in_order);
     if tx_root != header.tx_root {
         return Err(invalid("tx_root does not match the body".into()));
@@ -1989,6 +2101,7 @@ fn validate_block_static(
         block_fees: fees,
         coinbase_total,
         exit_values,
+        coinbase_commitments,
     })
 }
 
@@ -2012,13 +2125,13 @@ struct Execution {
     computed_state_root: Hash,
     new_work: U256Bytes,
     prior: StateCore,
-    activated_leaves: Vec<Hash>,
-    nullifiers_added: Vec<Hash>,
+    activated_leaves: Vec<DigestV1>,
+    nullifiers_added: Vec<DigestV1>,
     exit_claims_added: Vec<Hash>,
     anchor_slot: u16,
-    anchor_slot_before: Option<Hash>,
+    anchor_slot_before: Option<DigestV1>,
     immature_bucket: u8,
-    immature_bucket_before: Option<[Hash; 2]>,
+    immature_bucket_before: Option<Vec<DigestV1>>,
 }
 
 fn expected_target<R: KvRead + ?Sized>(
@@ -2057,12 +2170,12 @@ fn median_time_past<R: KvRead + ?Sized>(
 
 fn execute_block<R: KvRead + ?Sized>(
     r: &R,
-    g_pool0: &Hash,
+    g_pool1: &DigestV1,
     body: &BlockBody,
     static_info: &StaticInfo,
 ) -> Result<Execution, StorageError> {
     let invalid = |message: String| StorageError::InvalidBlock(message);
-    let prior = load_state(r, g_pool0)?.ok_or(StorageError::NotInitialized)?;
+    let prior = load_state(r, g_pool1)?.ok_or(StorageError::NotInitialized)?;
     let header = &body.header;
     let height = header.height;
     if header.parent_block_id != prior.tip_id {
@@ -2091,13 +2204,13 @@ fn execute_block<R: KvRead + ?Sized>(
     let slots_before = load_anchor_slots(r)?;
     let buckets_before = load_immature_buckets(r)?;
     let lower = height.saturating_sub(ANCHOR_WINDOW);
-    let anchor_ok = |anchor: &Hash| -> bool {
+    let anchor_ok = |anchor: &DigestV1| -> bool {
         (lower..height).any(|ancestor_height| {
             slots_before[(ancestor_height % ANCHOR_WINDOW) as usize] == Some(*anchor)
         })
     };
     for entry in &body.transactions {
-        if !anchor_ok(&entry.tx.anchor_root) {
+        if !anchor_ok(&field_to_digest(&entry.statement.anchor_root)) {
             return Err(invalid(format!(
                 "transaction anchor is not a post-block root of the parent's last {ANCHOR_WINDOW} heights"
             )));
@@ -2106,47 +2219,46 @@ fn execute_block<R: KvRead + ?Sized>(
 
     // Immature activation happens at the start of a block before regular txs.
     let bucket_idx = (height % IMMATURE_BUCKETS as u64) as usize;
-    let immature_bucket_before = buckets_before[bucket_idx];
+    let immature_bucket_before = buckets_before[bucket_idx].clone();
     let mut buckets = buckets_before;
     let mut tree = CommitmentTree::new(
-        *g_pool0,
+        g_pool1,
         prior.commit_count,
         prior.commit_frontier,
         prior.commit_root,
     );
-    let mut activated_leaves = Vec::new();
+    let mut activated_leaves: Vec<DigestV1> = Vec::new();
     if height > MATURITY {
-        let pair = buckets[bucket_idx].take().ok_or_else(|| {
+        let outputs = buckets[bucket_idx].take().ok_or_else(|| {
             StorageError::CorruptState(format!(
                 "immature bucket {bucket_idx} missing at activation height {height}"
             ))
         })?;
-        tree.append(&pair[0])?;
-        tree.append(&pair[1])?;
-        activated_leaves.push(pair[0]);
-        activated_leaves.push(pair[1]);
+        for commitment in &outputs {
+            tree.append(commitment)?;
+            activated_leaves.push(*commitment);
+        }
     }
 
     // Every commitment in the block (coinbase, Normal outputs, Exit outputs)
     // must be absent from the active set, the still-immature buckets and the
     // commitments just activated in this block.  Pairwise block uniqueness was
     // checked in static validation.
-    let activated_set: HashSet<Hash> = activated_leaves.iter().copied().collect();
-    let mut pending_immature: HashSet<Hash> = HashSet::new();
+    let activated_set: HashSet<DigestV1> = activated_leaves.iter().copied().collect();
+    let mut pending_immature: HashSet<DigestV1> = HashSet::new();
     for bucket in buckets.iter().flatten() {
-        pending_immature.insert(bucket[0]);
-        pending_immature.insert(bucket[1]);
+        for commitment in bucket {
+            pending_immature.insert(*commitment);
+        }
     }
-    let mut block_outputs: Vec<Hash> = vec![
-        coinbase.outputs[0].commitment,
-        coinbase.outputs[1].commitment,
-    ];
+    let mut block_outputs: Vec<DigestV1> = static_info.coinbase_commitments.clone();
     for entry in &body.transactions {
-        block_outputs.push(entry.tx.outputs[0].commitment);
-        block_outputs.push(entry.tx.outputs[1].commitment);
+        block_outputs.push(field_to_digest(&entry.statement.cm_out[0]));
+        block_outputs.push(field_to_digest(&entry.statement.cm_out[1]));
     }
     for commitment in &block_outputs {
-        if r.get_row(TABLE_COMMITMENT_INDEX, commitment)?.is_some()
+        if r.get_row(TABLE_COMMITMENT_INDEX, &crate::trees::digest_raw(commitment))?
+            .is_some()
             || activated_set.contains(commitment)
             || pending_immature.contains(commitment)
         {
@@ -2161,39 +2273,46 @@ fn execute_block<R: KvRead + ?Sized>(
     };
     let mut trie = NfTrie::new(prior.nf_root_ref, &reader);
     let mut exit_tree = ExitTree::new(prior.exit_count, prior.exit_frontier, prior.exit_root);
-    let mut nullifiers_added: Vec<Hash> = Vec::new();
+    let mut nullifiers_added: Vec<DigestV1> = Vec::new();
     let mut exit_claims_added: Vec<Hash> = Vec::new();
     let mut exit_total: u128 = 0;
     let mut fees_total: u64 = 0;
 
     for (index, entry) in body.transactions.iter().enumerate() {
-        let tx = &entry.tx;
-        let txid = tx.txid();
-        for nf in &tx.nullifiers {
-            if r.get_row(TABLE_NULLIFIERS, nf)?.is_some() {
+        let txid = entry.txid()?;
+        for nf in &entry.statement.nf {
+            let nf = field_to_digest(nf);
+            if r.get_row(TABLE_NULLIFIERS, &crate::trees::digest_raw(&nf))?
+                .is_some()
+            {
                 return Err(StorageError::DuplicateNullifier);
             }
         }
-        for nf in &tx.nullifiers {
-            trie.insert(nf)?;
-            nullifiers_added.push(*nf);
-            pending.put(ID_NULLIFIERS, nf.to_vec(), vec![1u8]);
+        for nf in &entry.statement.nf {
+            let nf = field_to_digest(nf);
+            trie.insert(&nf)?;
+            nullifiers_added.push(nf);
+            pending.put(ID_NULLIFIERS, crate::trees::digest_raw(&nf).to_vec(), vec![1u8]);
         }
-        match entry.kind {
+        match entry.kind()? {
             TxKind::Normal => {
-                tree.append(&tx.outputs[0].commitment)?;
-                tree.append(&tx.outputs[1].commitment)?;
+                tree.append(&field_to_digest(&entry.statement.cm_out[0]))?;
+                tree.append(&field_to_digest(&entry.statement.cm_out[1]))?;
             }
             TxKind::TurnstileExit => {
+                let expected_commitments = [
+                    field_to_digest(&entry.statement.cm_out[0]),
+                    field_to_digest(&entry.statement.cm_out[1]),
+                ];
                 let openings = entry.exit_openings.as_ref().ok_or_else(|| {
                     invalid("TurnstileExit is missing public exit openings".into())
                 })?;
-                let value = gram_pow::validate_turnstile_exit(
-                    g_pool0,
-                    &[tx.outputs[0].commitment, tx.outputs[1].commitment],
+                let value = gram_pow::validate_turnstile_exit_v1(
+                    g_pool1,
+                    &expected_commitments,
                     openings,
-                    &tx.outputs[0].ciphertext.0,
-                    &tx.outputs[1].ciphertext.0,
+                    &entry.ct0,
+                    &entry.ct1,
                 )
                 .map_err(|error| invalid(format!("TurnstileExit: {error}")))?;
                 if static_info.exit_values.get(index).copied().flatten() != Some(value) {
@@ -2205,29 +2324,30 @@ fn execute_block<R: KvRead + ?Sized>(
                     return Err(invalid("duplicate exit claim txid".into()));
                 }
                 let claim = ExitClaim::from_openings(
+                    g_pool1,
                     txid,
                     height,
                     openings,
                     value,
-                    tx.nullifiers[0],
-                    tx.nullifiers[1],
-                );
+                    field_to_digest(&entry.statement.nf[0]),
+                    field_to_digest(&entry.statement.nf[1]),
+                )?;
                 exit_tree.append(&claim)?;
                 exit_total = exit_total
                     .checked_add(value as u128)
                     .ok_or_else(|| StorageError::SupplyInvariant("exit total overflow".into()))?;
                 exit_claims_added.push(txid);
-                pending.put(ID_EXIT_CLAIMS, txid.to_vec(), claim.encode());
+                pending.put(ID_EXIT_CLAIMS, txid.to_vec(), claim.encode()?);
             }
         }
         fees_total = fees_total
-            .checked_add(tx.fee)
+            .checked_add(entry.statement.fee)
             .ok_or_else(|| invalid("transaction fee total overflow".into()))?;
     }
     if fees_total != static_info.block_fees {
         return Err(invalid("fee total changed during execution".into()));
     }
-    let coinbase_total = gram_pow::validate_coinbase(coinbase, g_pool0, height, fees_total)
+    let coinbase_total = gram_pow::validate_coinbase(coinbase, g_pool1, height, fees_total)
         .map_err(|error| invalid(format!("coinbase: {error}")))?;
     if coinbase_total != static_info.coinbase_total {
         return Err(StorageError::CorruptState(
@@ -2240,9 +2360,18 @@ fn execute_block<R: KvRead + ?Sized>(
             "immature bucket should be empty before storing the new coinbase".into(),
         ));
     }
-    let new_bucket = [coinbase.outputs[0].commitment, coinbase.outputs[1].commitment];
+    if static_info.coinbase_commitments.len() != coinbase.outputs.len() {
+        return Err(StorageError::CorruptState(
+            "static coinbase commitment list has the wrong length".into(),
+        ));
+    }
+    let new_bucket = static_info.coinbase_commitments.clone();
+    pending.put(
+        ID_IMMATURE,
+        vec![bucket_idx as u8],
+        encode_bucket(&new_bucket)?,
+    );
     buckets[bucket_idx] = Some(new_bucket);
-    pending.put(ID_IMMATURE, vec![bucket_idx as u8], encode_bucket(&new_bucket));
     let immature_root = immature_queue_root(&buckets);
 
     let anchor_slot = (height % ANCHOR_WINDOW) as u16;
@@ -2253,7 +2382,7 @@ fn execute_block<R: KvRead + ?Sized>(
     pending.put(
         ID_ANCHORS,
         anchor_slot.to_le_bytes().to_vec(),
-        tree.root.to_vec(),
+        crate::trees::digest_raw(&tree.root).to_vec(),
     );
 
     // Supply counters, all checked.
@@ -2279,10 +2408,25 @@ fn execute_block<R: KvRead + ?Sized>(
         .exit_claims
         .checked_add(exit_total)
         .ok_or_else(|| StorageError::SupplyInvariant("exit claims overflow".into()))?;
+    // Under-minting: subsidy + fees - actual minted is cumulative unclaimed
+    // entitlement, tracked in `burned` so the conservation law stays exact.
+    let entitlement = subsidy
+        .checked_add(fees_total as u128)
+        .ok_or_else(|| StorageError::SupplyInvariant("entitlement overflow".into()))?;
+    let actual = coinbase_total as u128;
+    if actual > entitlement {
+        return Err(StorageError::InvalidBlock(
+            "coinbase actual minted sum exceeds subsidy + fees".into(),
+        ));
+    }
+    supply.burned = supply
+        .burned
+        .checked_add(entitlement - actual)
+        .ok_or_else(|| StorageError::SupplyInvariant("unclaimed overflow".into()))?;
     let pool_value = supply.check_invariant()?;
 
     let computed_state_root = compute_state_root(
-        g_pool0,
+        g_pool1,
         height,
         &tree.root,
         &trie.root.hash,
@@ -2290,7 +2434,7 @@ fn execute_block<R: KvRead + ?Sized>(
         &immature_root,
         &exit_tree.root,
         &supply,
-        0,
+        1,
     );
 
     let delta_work = block_work(&header.target)
@@ -2300,24 +2444,29 @@ fn execute_block<R: KvRead + ?Sized>(
 
     // Pending writes: state tables/meta only.  Header/body/work/undo/proof rows
     // are written by `apply_execution` alongside these.
-    for (level, index, hash) in &tree.node_writes {
+    for (level, index, digest) in &tree.node_writes {
         pending.put(
             ID_COMMITMENT_NODES,
             commitment_node_key(*level, *index),
-            hash.to_vec(),
+            crate::trees::digest_raw(digest).to_vec(),
         );
     }
     for (index, commitment) in &tree.leaf_writes {
-        pending.put(ID_COMMITMENT_LEAVES, index_key(*index), commitment.to_vec());
-        pending.put(ID_COMMITMENT_INDEX, commitment.to_vec(), index_key(*index));
+        let raw = crate::trees::digest_raw(commitment).to_vec();
+        pending.put(ID_COMMITMENT_LEAVES, index_key(*index), raw.clone());
+        pending.put(ID_COMMITMENT_INDEX, raw, index_key(*index));
     }
     pending.put(
         ID_COMMITMENT_FRONTIER,
         FRONTIER_KEY.to_vec(),
-        encode_hashes(&tree.frontier),
+        encode_digests(&tree.frontier),
     );
     pending.put(ID_META, M_COMMITMENT_COUNT.to_vec(), tree.count.to_le_bytes().to_vec());
-    pending.put(ID_META, M_COMMITMENT_ROOT.to_vec(), tree.root.to_vec());
+    pending.put(
+        ID_META,
+        M_COMMITMENT_ROOT.to_vec(),
+        crate::trees::digest_raw(&tree.root).to_vec(),
+    );
     for (key, value) in &trie.nodes {
         pending.put(ID_SMT_NODES, key.clone(), value.clone());
     }
@@ -2353,7 +2502,7 @@ fn execute_block<R: KvRead + ?Sized>(
     ] {
         pending.put(ID_META, key.to_vec(), value.to_le_bytes().to_vec());
     }
-    pending.put(ID_META, M_POOL_VERSION.to_vec(), vec![0u8]);
+    pending.put(ID_META, M_POOL_VERSION.to_vec(), vec![1u8]);
     if height == 1 {
         pending.put(
             ID_META,
@@ -2445,7 +2594,7 @@ fn apply_execution(
         prior_immature_root: prior.immature_root,
         immature_buckets_before: vec![ImmatureBucketBefore {
             bucket: execution.immature_bucket,
-            prior: execution.immature_bucket_before,
+            prior: execution.immature_bucket_before.clone(),
         }],
         prior_exit_ledger_root: prior.exit_root,
         prior_exit_claim_count: prior.exit_count,
@@ -2467,9 +2616,9 @@ fn apply_execution(
 
 fn rollback_tip_in_txn(
     txn: &WriteTransaction,
-    g_pool0: &Hash,
+    g_pool1: &DigestV1,
 ) -> Result<(UndoBlock, StateCore), StorageError> {
-    let current = load_state(txn, g_pool0)?.ok_or(StorageError::NotInitialized)?;
+    let current = load_state(txn, g_pool1)?.ok_or(StorageError::NotInitialized)?;
     if current.height == 0 {
         return Err(StorageError::CannotRollback);
     }
@@ -2499,7 +2648,7 @@ fn rollback_tip_in_txn(
             None => tx_del(txn, definition, &image.key)?,
         }
     }
-    let restored = load_state(txn, g_pool0)?.ok_or_else(|| {
+    let restored = load_state(txn, g_pool1)?.ok_or_else(|| {
         StorageError::CorruptUndo("state is uninitialized after applying undo".into())
     })?;
     if restored.tip_id != undo.prior_tip
@@ -2529,38 +2678,67 @@ fn rollback_tip_in_txn(
 // Proof verification records
 // ---------------------------------------------------------------------------
 
-fn proof_record(tx: &Transaction, kind: TxKind) -> [u8; 66] {
-    let statement = tx.statement();
-    let mut hasher = Sha512::new();
-    hasher.update(statement);
-    hasher.update(&tx.proof);
-    let digest = hasher.finalize();
-    let mut out = [0u8; 66];
-    out[0] = 1;
-    out[1] = kind as u8;
-    out[2..].copy_from_slice(&digest);
-    out
+/// Production proof verifier for `pool_v1`.  It calls the frozen circuit
+/// crate's real `verify_spend_v1` directly; there is no mock implementation,
+/// no default feature bypass, and no alternate verifier entry point in this
+/// crate.  (The optional `test-utils` feature only relaxes Argon2d PoW for
+/// long storage chains; it never relaxes STARK verification.)
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RealProofV1Verifier;
+
+impl RealProofV1Verifier {
+    pub fn verify(
+        &self,
+        statement: &StatementV1,
+        proof: &gram_circuit_v1::ProofV1,
+    ) -> Result<(), gram_circuit_v1::VerifyError> {
+        verify_spend_v1(statement, proof)
+    }
 }
 
-fn verify_block_proofs(body: &BlockBody, verifier: &dyn ProofVerifier) -> Result<(), StorageError> {
+/// Composite receipt record: version 2 || kind || SHA-512(statement bytes ||
+/// canonical ProofV1 bytes).  The verified-proof table key is
+/// `txid(64) || this_record(66)`, so two valid proofs P1 != P2 for the same
+/// proof-independent txid occupy distinct rows and both bind their statement.
+fn proof_record(entry: &BlockTransaction) -> Result<[u8; 66], StorageError> {
+    let statement = entry.statement_bytes()?;
+    let kind = entry.kind()?;
+    let mut hasher = Sha512::new();
+    hasher.update(statement);
+    hasher.update(&entry.proof);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 66];
+    out[0] = crate::types::RECORD_VERSION;
+    out[1] = kind as u8;
+    out[2..].copy_from_slice(&digest);
+    Ok(out)
+}
+
+fn verify_block_proofs(body: &BlockBody) -> Result<(), StorageError> {
+    let verifier = RealProofV1Verifier;
     for entry in &body.transactions {
-        let statement = entry.tx.statement();
-        if statement.len() != gram_types::STATEMENT_LEN {
+        entry
+            .statement
+            .validate()
+            .map_err(|error| StorageError::ProofRejected(format!("invalid statement: {error}")))?;
+        if entry.proof.len() > MAX_PROOF_V1_BYTES {
             return Err(StorageError::ProofRejected(
-                "statement length is not 547".into(),
+                "proof length exceeds MAX_PROOF_V1_BYTES".into(),
             ));
         }
-        if let Err(error) = verifier.verify(&statement, &entry.tx.proof) {
-            return Err(StorageError::ProofRejected(format!("{error:?}")));
-        }
+        let proof = ProofV1::decode(&entry.proof)
+            .map_err(|error| StorageError::ProofRejected(format!("ProofV1 decode: {error}")))?;
+        verifier
+            .verify(&entry.statement, &proof)
+            .map_err(|error| StorageError::ProofRejected(format!("{error}")))?;
     }
     Ok(())
 }
 
 fn write_verified_proofs(txn: &WriteTransaction, body: &BlockBody) -> Result<(), StorageError> {
     for entry in &body.transactions {
-        let txid = entry.tx.txid();
-        let record = proof_record(&entry.tx, entry.kind);
+        let txid = entry.txid()?;
+        let record = proof_record(entry)?;
         let key = proof_key(&txid, &record);
         tx_put(txn, TABLE_VERIFIED_PROOFS, &key, &record)?;
     }
@@ -2580,8 +2758,8 @@ fn proof_key(txid: &Hash, record: &[u8; 66]) -> Vec<u8> {
 
 fn ensure_verified(txn: &WriteTransaction, body: &BlockBody) -> Result<(), StorageError> {
     for entry in &body.transactions {
-        let txid = entry.tx.txid();
-        let expected = proof_record(&entry.tx, entry.kind);
+        let txid = entry.txid()?;
+        let expected = proof_record(entry)?;
         let key = proof_key(&txid, &expected);
         let stored = tx_get(txn, TABLE_VERIFIED_PROOFS, &key)?;
         if stored.as_deref() != Some(expected.as_slice()) {

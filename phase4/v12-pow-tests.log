@@ -1,0 +1,36 @@
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+    Finished `release` profile [optimized] target(s) in 1.06s
+     Running unittests src/lib.rs (target/release/deps/gram_pow-a9a451de768c7084)
+
+running 20 tests
+test tests::asert_rev1_vectors_and_block1_anchor ... ok
+test tests::chain_id_has_no_validator_inputs_and_pool_context_is_distinct ... ok
+test tests::emission_and_tail_are_exact ... ok
+test tests::coinbase_v1_rejects_noncanonical_words_and_noncanonical_encodings ... ok
+test tests::coinbase_v1_allows_under_mint_and_checks_header_and_reward_bounds ... ok
+test tests::coinbase_v1_rejects_bad_counts_values_duplicates_overflow_and_overmint ... ok
+test tests::genesis_validator_and_builder_have_pinned_fields ... ok
+test tests::header_is_exactly_316_bytes_and_roundtrips ... ok
+test tests::mtp_is_not_a_future_cap_and_local_time_is_wall_clock_only ... ok
+test tests::ciphertext_v1_view_tag_aead_helpers_and_classification_are_exact ... ok
+test tests::exit_openings_v1_digest_codec_and_turnstile_validation ... ok
+test tests::pool_v1_digest_and_word_codecs_are_canonical_little_endian ... ok
+test tests::tx_root_domains_and_empty_are_deterministic ... ok
+test tests::rfc9106_argon2d_v13_official_kat ... ok
+test tests::v1_2_regression_constants_are_pinned ... ok
+test tests::work_is_floor_and_accumulator_saturates ... ok
+test tests::tx_root_matches_independent_nonrecursive_reference_for_0_through_16_leaves ... ok
+test tests::coinbase_v1_accepts_counts_1_2_64_128_and_roundtrips_canonical_codec ... ok
+test tests::pool_v1_native_hash_wrappers_match_frozen_hash_note_v1 ... ok
+test tests::normative_argon2d_profile_is_deterministic_and_g_domain_bound ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+
+   Doc-tests gram_pow
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

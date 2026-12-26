@@ -1,15 +1,15 @@
-//! Canonical binary types owned by `gram-storage`.
+//! Canonical binary types owned by `gram-storage` for `pool_v1` (schema v2).
 //!
-//! Every integer in a structure encoding is little-endian unless the structure
-//! comment says otherwise.  Hash/domain formulas that mention a big-endian
-//! depth or index keep that order explicitly.
+//! Integers are little-endian unless a hash/key formula says otherwise.  A
+//! `DigestV1` is 12 canonical KoalaBear words and is stored raw as 48 bytes;
+//! every decode validates each word `< p`.
 
-use gram_note::note_commitment;
+use gram_circuit_v1::proof::ProofV1;
+use gram_circuit_v1::types::{StatementV1, MAX_PROOF_V1_BYTES, STATEMENT_V1_BYTES};
 use gram_pow::{
-    CoinbaseV1, ExitOpening, Header, CIPHERTEXT_LEN, COINBASE_V1_LEN, HEADER_LEN,
-    MAX_BLOCK_BYTES, MAX_REGULAR_TXS,
+    classify_tx_kind_v1, CoinbaseV1, CiphertextV1, DigestV1, ExitOpeningV1, Header, PowError,
+    TxKindV1, CT_V1_LEN, MAX_BLOCK_BYTES, MAX_REGULAR_TXS,
 };
-use gram_tx::Transaction;
 use gram_types::Hash;
 use sha2::{Digest, Sha512};
 
@@ -17,10 +17,10 @@ use crate::StorageError;
 
 pub type U256Bytes = [u8; 32];
 
-pub const STORAGE_FORMAT_VERSION: u32 = 1;
-pub const RECORD_VERSION: u8 = 1;
-const UNDO_MAGIC: &[u8; 8] = b"GRAMUNDO";
-const JOURNAL_MAGIC: &[u8; 8] = b"GRAMJRNL";
+pub const STORAGE_FORMAT_VERSION: u32 = 2;
+pub const RECORD_VERSION: u8 = 2;
+const UNDO_MAGIC: &[u8; 8] = b"GRAMUND2";
+const JOURNAL_MAGIC: &[u8; 8] = b"GRAMJRN2";
 
 pub(crate) fn codec<T>(message: impl Into<String>) -> Result<T, StorageError> {
     Err(StorageError::Codec(message.into()))
@@ -69,15 +69,18 @@ impl<'a> Reader<'a> {
         Ok(self.take(64)?.try_into().unwrap())
     }
 
+    pub(crate) fn digest(&mut self) -> Result<DigestV1, StorageError> {
+        let bytes = self.take(48)?;
+        gram_pow::decode_digest_v1(bytes).map_err(|error| StorageError::Codec(error.to_string()))
+    }
+
     pub(crate) fn bytes(&mut self) -> Result<Vec<u8>, StorageError> {
         let len = self.u32()? as usize;
         Ok(self.take(len)?.to_vec())
     }
 
-    /// Read a `u32` vector count and reject it before the caller reserves a
-    /// buffer when the remaining payload cannot possibly hold that many
-    /// minimum-size elements.  This prevents a corrupt undo payload from
-    /// requesting a multi-gigabyte allocation before the bounds check fails.
+    /// Read a u32 vector count and reject it before any caller reserves memory
+    /// when the remaining payload cannot hold that many minimum-size elements.
     pub(crate) fn bounded_count(
         &mut self,
         min_bytes_per_element: usize,
@@ -124,6 +127,13 @@ pub(crate) fn get_opt_bytes(r: &mut Reader<'_>) -> Result<Option<Vec<u8>>, Stora
     }
 }
 
+pub(crate) fn put_digest(out: &mut Vec<u8>, digest: &DigestV1) -> Result<(), StorageError> {
+    out.extend_from_slice(
+        &gram_pow::encode_digest_v1(digest).map_err(|error| StorageError::Codec(error.to_string()))?,
+    );
+    Ok(())
+}
+
 /// SHA-512 tag over `magic || version || payload_len || payload`.
 pub(crate) fn seal_record(magic: &[u8; 8], payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + 1 + 4 + payload.len() + 64);
@@ -166,7 +176,7 @@ pub(crate) fn open_record<'a>(
 }
 
 // ---------------------------------------------------------------------------
-// Transactions and blocks
+// pool_v1 transactions and blocks
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,82 +196,160 @@ impl TxKind {
     }
 }
 
-/// One regular transaction plus the protocol-selected kind/openings.  `Normal`
-/// carries no openings; `TurnstileExit` always carries the two public openings.
+/// One regular `pool_v1` transaction.  The statement is the canonical 345-byte
+/// `StatementV1`; ciphertexts are full fixed 1,852-byte slots; `proof` is the
+/// canonical `ProofV1` encoding (decode-validated, <= 524,288 bytes).
+/// TurnstileExit additionally carries its two public 88-byte openings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockTransaction {
-    pub tx: Transaction,
-    pub kind: TxKind,
-    pub exit_openings: Option<[ExitOpening; 2]>,
+    pub statement: StatementV1,
+    pub ct0: CiphertextV1,
+    pub ct1: CiphertextV1,
+    pub proof: Vec<u8>,
+    pub exit_openings: Option<[ExitOpeningV1; 2]>,
 }
 
 impl BlockTransaction {
-    pub fn normal(tx: Transaction) -> Self {
-        Self {
-            tx,
-            kind: TxKind::Normal,
-            exit_openings: None,
+    /// Classify by the ciphertext layout.  `Invalid` is rejected.
+    pub fn kind(&self) -> Result<TxKind, StorageError> {
+        match classify_tx_kind_v1(&self.ct0, &self.ct1) {
+            TxKindV1::Normal => Ok(TxKind::Normal),
+            TxKindV1::TurnstileExit => Ok(TxKind::TurnstileExit),
+            TxKindV1::Invalid => Err(StorageError::InvalidBlock(
+                "ciphertext layout is neither Normal nor TurnstileExit".into(),
+            )),
         }
     }
 
-    pub fn turnstile_exit(tx: Transaction, openings: [ExitOpening; 2]) -> Self {
-        Self {
-            tx,
-            kind: TxKind::TurnstileExit,
-            exit_openings: Some(openings),
-        }
+    pub fn statement_bytes(&self) -> Result<[u8; STATEMENT_V1_BYTES], StorageError> {
+        self.statement
+            .to_bytes()
+            .map_err(|error| StorageError::InvalidBlock(format!("invalid statement: {error}")))
     }
 
-    /// Canonical storage record: `kind || tx.encode() || [openings]`.
+    /// Proof-independent effect ID.  It binds the complete canonical statement
+    /// and both full ciphertexts; changing proof bytes (same statement/witness
+    /// re-proved) does not change the txid.
+    pub fn txid(&self) -> Result<Hash, StorageError> {
+        let statement = self.statement_bytes()?;
+        let mut preimage = Vec::with_capacity(STATEMENT_V1_BYTES + 2 * CT_V1_LEN);
+        preimage.extend_from_slice(&statement);
+        preimage.extend_from_slice(&self.ct0);
+        preimage.extend_from_slice(&self.ct1);
+        Ok(gram_types::hash_tagged("gram/v1/txid", &[&preimage]))
+    }
+
+    pub fn proof_v1(&self) -> Result<ProofV1, StorageError> {
+        if self.proof.len() > MAX_PROOF_V1_BYTES {
+            return Err(StorageError::Codec(format!(
+                "proof is {} bytes, above MAX_PROOF_V1_BYTES ({MAX_PROOF_V1_BYTES})",
+                self.proof.len()
+            )));
+        }
+        ProofV1::decode(&self.proof)
+            .map_err(|error| StorageError::Codec(format!("ProofV1 decode: {error}")))
+    }
+
+    /// Canonical storage record:
+    /// `statement(345) || ct0(1852) || ct1(1852) || exit_flag:u8 ||
+    ///  [exit_openings(176)] || proof_len:u32 || proof`.
     fn encode_record(&self) -> Result<Vec<u8>, StorageError> {
-        let mut out = Vec::with_capacity(1 + gram_tx::TX_FIXED_OVERHEAD + 4 + self.tx.proof.len() + 272);
-        out.push(self.kind as u8);
-        out.extend_from_slice(&self.tx.encode());
-        match (self.kind, &self.exit_openings) {
-            (TxKind::Normal, None) => {}
+        let statement = self.statement_bytes()?;
+        let kind = self.kind()?;
+        let mut out = Vec::with_capacity(
+            STATEMENT_V1_BYTES + 2 * CT_V1_LEN + 1 + 176 + 4 + self.proof.len(),
+        );
+        out.extend_from_slice(&statement);
+        out.extend_from_slice(&self.ct0);
+        out.extend_from_slice(&self.ct1);
+        match (kind, &self.exit_openings) {
+            (TxKind::Normal, None) => out.push(0),
             (TxKind::TurnstileExit, Some(openings)) => {
-                out.extend_from_slice(&gram_pow::encode_exit_openings(openings));
+                out.push(1);
+                out.extend_from_slice(
+                    &gram_pow::encode_exit_openings_v1(openings).map_err(|error| {
+                        StorageError::Codec(format!("exit openings: {error}"))
+                    })?,
+                );
             }
-            _ => return codec("transaction kind and openings are inconsistent"),
+            _ => {
+                return codec("transaction kind and public exit openings are inconsistent");
+            }
         }
+        if self.proof.len() > MAX_PROOF_V1_BYTES {
+            return codec("proof exceeds MAX_PROOF_V1_BYTES");
+        }
+        out.extend_from_slice(&(self.proof.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.proof);
         Ok(out)
     }
 
     fn decode_record(record: &[u8]) -> Result<Self, StorageError> {
-        if record.is_empty() {
-            return codec("empty transaction record");
+        const FIXED: usize = STATEMENT_V1_BYTES + 2 * CT_V1_LEN;
+        if record.len() < FIXED + 1 + 4 {
+            return codec("truncated transaction record");
         }
-        let kind = TxKind::from_u8(record[0])
-            .ok_or_else(|| StorageError::Codec("unknown transaction kind".into()))?;
-        match kind {
-            TxKind::Normal => {
-                if record.len() < 2 {
-                    return codec("truncated Normal transaction");
+        let statement = StatementV1::from_bytes(&record[..STATEMENT_V1_BYTES])
+            .map_err(|error| StorageError::Codec(format!("statement decode: {error}")))?;
+        let mut ct0 = [0u8; CT_V1_LEN];
+        ct0.copy_from_slice(&record[STATEMENT_V1_BYTES..STATEMENT_V1_BYTES + CT_V1_LEN]);
+        let mut ct1 = [0u8; CT_V1_LEN];
+        ct1.copy_from_slice(
+            &record[STATEMENT_V1_BYTES + CT_V1_LEN..STATEMENT_V1_BYTES + 2 * CT_V1_LEN],
+        );
+        let kind = match classify_tx_kind_v1(&ct0, &ct1) {
+            TxKindV1::Normal => TxKind::Normal,
+            TxKindV1::TurnstileExit => TxKind::TurnstileExit,
+            TxKindV1::Invalid => return codec("invalid pool_v1 ciphertext layout"),
+        };
+        let mut at = FIXED;
+        let exit_flag = record[at];
+        at += 1;
+        let exit_openings = match (kind, exit_flag) {
+            (TxKind::Normal, 0) => None,
+            (TxKind::TurnstileExit, 1) => {
+                if record.len() < at + 176 + 4 {
+                    return codec("truncated TurnstileExit openings");
                 }
-                let tx = Transaction::decode(&record[1..])
-                    .map_err(|error| StorageError::Codec(format!("transaction decode: {error}")))?;
-                Ok(Self::normal(tx))
-            }
-            TxKind::TurnstileExit => {
-                if record.len() < 1 + 272 {
-                    return codec("truncated TurnstileExit transaction");
-                }
-                let split = record.len() - 272;
-                let tx = Transaction::decode(&record[1..split])
-                    .map_err(|error| StorageError::Codec(format!("transaction decode: {error}")))?;
-                let openings = gram_pow::decode_exit_openings(&record[split..])
+                let openings = gram_pow::decode_exit_openings_v1(&record[at..at + 176])
                     .map_err(|error| StorageError::Codec(format!("exit openings: {error}")))?;
-                Ok(Self::turnstile_exit(tx, openings))
+                at += 176;
+                Some(openings)
             }
+            _ => return codec("exit opening flag does not match ciphertext kind"),
+        };
+        if record.len() < at + 4 {
+            return codec("truncated proof length");
         }
+        let proof_len =
+            u32::from_le_bytes(record[at..at + 4].try_into().unwrap()) as usize;
+        at += 4;
+        if proof_len > MAX_PROOF_V1_BYTES {
+            return codec("proof length exceeds MAX_PROOF_V1_BYTES");
+        }
+        if record.len() != at.checked_add(proof_len).ok_or_else(|| {
+            StorageError::Codec("proof length overflow".into())
+        })? {
+            return codec("proof length does not match record remainder");
+        }
+        let proof = record[at..at + proof_len].to_vec();
+        // Decode-validate the canonical ProofV1 shape before any block can be
+        // stored.  Verification repeats this in the real verifier.
+        ProofV1::decode(&proof)
+            .map_err(|error| StorageError::Codec(format!("ProofV1 decode: {error}")))?;
+        Ok(Self {
+            statement,
+            ct0,
+            ct1,
+            proof,
+            exit_openings,
+        })
     }
 }
 
-/// The canonical block as stored by this crate.  A genesis block is exactly its
-/// 316-byte header.  For height > 0 the storage encoding is
-/// `header || coinbase || tx_count:u8 || (record_len:u32 || record)[tx_count]`.
-/// The record framing is storage-local because the A2 wire format for the
-/// kind/openings extension is not fixed by the frozen statement or guest.
+/// Canonical storage block body.  A genesis block is exactly its 316-byte
+/// header.  Otherwise:
+/// `header || coinbase.encode() || tx_count:u8 || (record_len:u32 || record)*`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockBody {
     pub header: Header,
@@ -278,18 +366,21 @@ impl BlockBody {
         }
     }
 
-    pub fn regular_txids(&self) -> Vec<Hash> {
-        self.transactions.iter().map(|tx| tx.tx.txid()).collect()
+    pub fn regular_txids(&self) -> Result<Vec<Hash>, StorageError> {
+        self.transactions.iter().map(|tx| tx.txid()).collect()
     }
 
-    /// IDs in the exact tx-Merkle leaf order: coinbase first, then regular txs.
-    pub fn txids_in_block_order(&self) -> Vec<Hash> {
+    pub fn txids_in_block_order(&self) -> Result<Vec<Hash>, StorageError> {
         let mut ids = Vec::with_capacity(self.transactions.len() + 1);
         if let Some(coinbase) = &self.coinbase {
-            ids.push(coinbase.coinbase_id());
+            ids.push(
+                coinbase
+                    .coinbase_id()
+                    .map_err(|error| StorageError::Codec(format!("coinbase id: {error}")))?,
+            );
         }
-        ids.extend(self.regular_txids());
-        ids
+        ids.extend(self.regular_txids()?);
+        Ok(ids)
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
@@ -299,32 +390,42 @@ impl BlockBody {
             }
             return Ok(self.header.encode().to_vec());
         }
-        if self.coinbase.is_none() {
-            return codec("non-genesis block is missing its coinbase");
-        }
+        let coinbase = self
+            .coinbase
+            .as_ref()
+            .ok_or_else(|| StorageError::Codec("non-genesis block is missing its coinbase".into()))?;
         if self.transactions.len() > MAX_REGULAR_TXS {
             return codec("too many regular transactions");
         }
+        let cb = coinbase
+            .encode()
+            .map_err(|error| StorageError::Codec(format!("coinbase encode: {error}")))?;
         let mut out = Vec::new();
         out.extend_from_slice(&self.header.encode());
-        out.extend_from_slice(&self.coinbase.as_ref().unwrap().encode());
+        out.extend_from_slice(&cb);
         out.push(self.transactions.len() as u8);
         for tx in &self.transactions {
             let record = tx.encode_record()?;
             out.extend_from_slice(&(record.len() as u32).to_le_bytes());
             out.extend_from_slice(&record);
         }
+        if out.len() > MAX_BLOCK_BYTES {
+            return Err(StorageError::Codec(format!(
+                "block body is {} bytes, above MAX_BLOCK_BYTES ({MAX_BLOCK_BYTES})",
+                out.len()
+            )));
+        }
         Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, StorageError> {
         if bytes.len() > MAX_BLOCK_BYTES {
-            return codec(format!(
+            return Err(StorageError::Codec(format!(
                 "block body is {} bytes, above MAX_BLOCK_BYTES ({MAX_BLOCK_BYTES})",
                 bytes.len()
-            ));
+            )));
         }
-        if bytes.len() == HEADER_LEN {
+        if bytes.len() == 316 {
             let header = Header::decode(bytes)
                 .map_err(|error| StorageError::Codec(format!("header decode: {error}")))?;
             if header.height != 0 {
@@ -332,29 +433,48 @@ impl BlockBody {
             }
             return Ok(Self::genesis(header));
         }
-        let fixed = HEADER_LEN + COINBASE_V1_LEN + 1;
-        if bytes.len() < fixed {
+        // header || coinbase fixed prefix (26 bytes incl. count) || tx_count
+        const FIXED: usize = 316 + 26 + 1;
+        if bytes.len() < FIXED {
             return codec("truncated block body");
         }
-        let header = Header::decode(&bytes[..HEADER_LEN])
+        let header = Header::decode(&bytes[..316])
             .map_err(|error| StorageError::Codec(format!("header decode: {error}")))?;
         if header.height == 0 {
             return codec("genesis body must be exactly its header");
         }
-        let coinbase = CoinbaseV1::decode(&bytes[HEADER_LEN..HEADER_LEN + COINBASE_V1_LEN])
+        let count = bytes[316 + 25] as usize;
+        if !(1..=128).contains(&count) {
+            return codec("coinbase output count outside 1..=128");
+        }
+        let cb_len = 26 + count * 88;
+        if bytes.len() < 316 + cb_len + 1 {
+            return codec("truncated coinbase or tx count");
+        }
+        let coinbase = CoinbaseV1::decode(&bytes[316..316 + cb_len])
             .map_err(|error| StorageError::Codec(format!("coinbase decode: {error}")))?;
-        let tx_count = bytes[HEADER_LEN + COINBASE_V1_LEN] as usize;
+        let mut at = 316 + cb_len;
+        let tx_count = bytes[at] as usize;
+        at += 1;
         if tx_count > MAX_REGULAR_TXS {
             return codec("too many regular transactions");
         }
-        let mut reader = Reader::new(&bytes[fixed..]);
         let mut transactions = Vec::with_capacity(tx_count);
         for _ in 0..tx_count {
-            let record_len = reader.u32()? as usize;
-            let record = reader.take(record_len)?;
-            transactions.push(BlockTransaction::decode_record(record)?);
+            if bytes.len() < at + 4 {
+                return codec("truncated transaction record length");
+            }
+            let record_len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+            at += 4;
+            if record_len > bytes.len() - at {
+                return codec("transaction record length exceeds block body");
+            }
+            transactions.push(BlockTransaction::decode_record(&bytes[at..at + record_len])?);
+            at += record_len;
         }
-        reader.finish()?;
+        if at != bytes.len() {
+            return codec("trailing bytes after block body");
+        }
         Ok(Self {
             header,
             coinbase: Some(coinbase),
@@ -364,16 +484,20 @@ impl BlockBody {
 }
 
 // ---------------------------------------------------------------------------
-// Supply and public state
+// Public supply and state
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SupplyCounters {
     pub subsidy_issued: u128,
+    /// Actual minted value credited by `gram_pow::validate_coinbase`.
     pub coinbase_value: u128,
     pub fees_charged: u128,
     pub fees_reminted: u128,
     pub exit_claims: u128,
+    /// pool_v1: cumulative unclaimed/burned entitlement
+    /// `sum(subsidy + fees - actual_minted)`.  `fees_reminted == fees_charged`
+    /// is the public fee accounting; the unminted remainder is tracked here.
     pub burned: u128,
 }
 
@@ -417,14 +541,14 @@ impl SupplyCounters {
             .checked_add(self.burned)
     }
 
-    /// Checked-arithmetic conservation law of spec section 4.5.  `burned` is
-    /// structurally zero in pool_v0; the field is retained for a future rule.
+    /// pool_v1 conservation:
+    /// `fees_reminted == fees_charged`;
+    /// `pool = coinbase_value - fees_charged - exit_claims >= 0`;
+    /// `total = pool + exit_claims + burned == subsidy_issued`;
+    /// `coinbase_value + burned == subsidy_issued + fees_reminted`.
+    /// `burned` is the cumulative unminted/unclaimed entitlement
+    /// `sum(subsidy + fees - actual_minted)`.
     pub fn check_invariant(&self) -> Result<u128, StorageError> {
-        if self.burned != 0 {
-            return Err(StorageError::SupplyInvariant(
-                "burned must be zero in pool_v0".into(),
-            ));
-        }
         if self.fees_reminted != self.fees_charged {
             return Err(StorageError::SupplyInvariant(
                 "fees_reminted != fees_charged".into(),
@@ -443,17 +567,16 @@ impl SupplyCounters {
             )));
         }
         let entered = self
+            .coinbase_value
+            .checked_add(self.burned)
+            .ok_or_else(|| StorageError::SupplyInvariant("entitlement overflow".into()))?;
+        let entitled = self
             .subsidy_issued
             .checked_add(self.fees_reminted)
-            .ok_or_else(|| StorageError::SupplyInvariant("entered overflow".into()))?;
-        if self.coinbase_value != entered {
+            .ok_or_else(|| StorageError::SupplyInvariant("entitled overflow".into()))?;
+        if entered != entitled {
             return Err(StorageError::SupplyInvariant(
-                "coinbase_value != subsidy_issued + fees_reminted".into(),
-            ));
-        }
-        if self.exit_claims > self.subsidy_issued {
-            return Err(StorageError::SupplyInvariant(
-                "exit claims exceed issued supply".into(),
+                "coinbase_value + burned != subsidy_issued + fees_reminted".into(),
             ));
         }
         Ok(pool)
@@ -474,7 +597,7 @@ pub struct StateInfo {
     pub tip_block_id: Hash,
     pub state_root: Hash,
     pub cumulative_work: U256Bytes,
-    pub commitment_root: Hash,
+    pub commitment_root: DigestV1,
     pub commitment_leaf_count: u64,
     pub nullifier_root: Hash,
     pub nullifier_count: u64,
@@ -496,37 +619,40 @@ pub struct ExitClaim {
     pub v0: u64,
     pub v1: u64,
     pub exit_value: u64,
-    pub openings_digest: Hash,
-    pub nf0: Hash,
-    pub nf1: Hash,
+    pub openings_digest: DigestV1,
+    pub nf0: DigestV1,
+    pub nf1: DigestV1,
 }
 
 impl ExitClaim {
-    pub const EMPTY_LEN: usize = 1 + 64 + 32 + 3 * 64;
+    pub const EMPTY_LEN: usize = 1 + 64 + 32 + 3 * 48;
 
     pub fn from_openings(
+        g_pool1: &DigestV1,
         txid: Hash,
         height: u64,
-        openings: &[ExitOpening; 2],
+        openings: &[ExitOpeningV1; 2],
         exit_value: u64,
-        nf0: Hash,
-        nf1: Hash,
-    ) -> Self {
-        Self {
+        nf0: DigestV1,
+        nf1: DigestV1,
+    ) -> Result<Self, StorageError> {
+        let openings_digest = gram_pow::exit_openings_digest_v1(g_pool1, openings)
+            .map_err(|error| StorageError::Codec(format!("exit openings digest: {error}")))?;
+        Ok(Self {
             txid,
             height,
             v0: openings[0].value,
             v1: openings[1].value,
             exit_value,
-            openings_digest: gram_pow::exit_openings_digest(openings),
+            openings_digest,
             nf0,
             nf1,
-        }
+        })
     }
 
-    /// `version=1 || txid || height || v0 || v1 || exit_value || digest || nf0 || nf1`.
-    /// This exact encoding is also the preimage of the exit-ledger leaf.
-    pub fn encode(&self) -> Vec<u8> {
+    /// `version=1 || txid || height || v0 || v1 || exit_value ||
+    ///  opening_digest(48) || nf0(48) || nf1(48)` (241 bytes).
+    pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
         let mut out = Vec::with_capacity(Self::EMPTY_LEN);
         out.push(1u8);
         out.extend_from_slice(&self.txid);
@@ -534,11 +660,11 @@ impl ExitClaim {
         out.extend_from_slice(&self.v0.to_le_bytes());
         out.extend_from_slice(&self.v1.to_le_bytes());
         out.extend_from_slice(&self.exit_value.to_le_bytes());
-        out.extend_from_slice(&self.openings_digest);
-        out.extend_from_slice(&self.nf0);
-        out.extend_from_slice(&self.nf1);
+        put_digest(&mut out, &self.openings_digest)?;
+        put_digest(&mut out, &self.nf0)?;
+        put_digest(&mut out, &self.nf1)?;
         debug_assert_eq!(out.len(), Self::EMPTY_LEN);
-        out
+        Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, StorageError> {
@@ -552,9 +678,9 @@ impl ExitClaim {
             v0: r.u64()?,
             v1: r.u64()?,
             exit_value: r.u64()?,
-            openings_digest: r.hash()?,
-            nf0: r.hash()?,
-            nf1: r.hash()?,
+            openings_digest: r.digest()?,
+            nf0: r.digest()?,
+            nf1: r.digest()?,
         };
         r.finish()?;
         Ok(claim)
@@ -570,12 +696,7 @@ impl ExitClaim {
 pub enum ReorgPhase {
     Disconnecting = 0,
     Connecting = 1,
-    /// A target block failed deterministic contextual validation after zero
-    /// or more target blocks were already attached.  Roll the partial target
-    /// back one committed block at a time until the common ancestor is reached.
     AbortDisconnecting = 2,
-    /// Reattach the original persisted canonical branch from the common
-    /// ancestor back to `from_tip` after the poisoned target was unwound.
     AbortReattaching = 3,
 }
 
@@ -593,13 +714,9 @@ impl ReorgPhase {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReorgJournal {
-    /// Tip when the reorg was first planned.
     pub from_tip: Hash,
-    /// Final tip of the selected branch.
     pub target_tip: Hash,
-    /// Canonical ancestor to restore before attaching the target branch.
     pub common_ancestor: Hash,
-    /// Last fully applied tip (a cursor into the rollback/attach plan).
     pub cursor: Hash,
     pub phase: ReorgPhase,
 }
@@ -646,17 +763,17 @@ pub struct RawBefore {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnchorSlotBefore {
     pub slot: u16,
-    pub prior: Option<Hash>,
+    pub prior: Option<DigestV1>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImmatureBucketBefore {
     pub bucket: u8,
-    pub prior: Option<[Hash; 2]>,
+    pub prior: Option<Vec<DigestV1>>,
 }
 
-/// One before-image of a state table row.  `table` is the numeric schema table
-/// id from `schema` (only state tables 0..=9 occur here).
+/// One before-image of a state table row.  `table` is the numeric schema id
+/// from `schema` (state tables 0..=9).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BeforeImage {
     pub table: u8,
@@ -664,10 +781,6 @@ pub struct BeforeImage {
     pub prior: Option<Vec<u8>>,
 }
 
-/// Everything needed to revert one block without replay and without consulting
-/// the block body.  `state_before` is a full row-level before-image of every
-/// state-table write in the block; the structured fields mirror the audit
-/// requirements of spec section 5.4.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UndoBlock {
     pub block_id: Hash,
@@ -677,11 +790,11 @@ pub struct UndoBlock {
     pub prior_cumulative_work: U256Bytes,
     pub prior_state_root: Hash,
     pub prior_commitment_leaf_count: u64,
-    pub prior_commitment_frontier: [Hash; 32],
-    pub prior_commitment_root: Hash,
+    pub prior_commitment_frontier: [DigestV1; 32],
+    pub prior_commitment_root: DigestV1,
     pub prior_nullifier_root: Hash,
     pub prior_nullifier_root_ref: Vec<u8>,
-    pub nullifiers_added: Vec<Hash>,
+    pub nullifiers_added: Vec<DigestV1>,
     pub nullifier_nodes_before: Vec<RawBefore>,
     pub prior_anchor_ring_root: Hash,
     pub anchor_slots_before: Vec<AnchorSlotBefore>,
@@ -693,12 +806,12 @@ pub struct UndoBlock {
     pub exit_claims_added: Vec<Hash>,
     pub prior_supply: SupplyCounters,
     pub prior_pool_version: u8,
-    pub activated_leaves: Vec<Hash>,
+    pub activated_leaves: Vec<DigestV1>,
     pub state_before: Vec<BeforeImage>,
 }
 
 impl UndoBlock {
-    fn encode_payload(&self) -> Vec<u8> {
+    fn encode_payload(&self) -> Result<Vec<u8>, StorageError> {
         let mut out = Vec::new();
         out.extend_from_slice(&self.block_id);
         out.extend_from_slice(&self.block_height.to_le_bytes());
@@ -707,16 +820,16 @@ impl UndoBlock {
         out.extend_from_slice(&self.prior_cumulative_work);
         out.extend_from_slice(&self.prior_state_root);
         out.extend_from_slice(&self.prior_commitment_leaf_count.to_le_bytes());
-        for hash in &self.prior_commitment_frontier {
-            out.extend_from_slice(hash);
+        for digest in &self.prior_commitment_frontier {
+            put_digest(&mut out, digest)?;
         }
-        out.extend_from_slice(&self.prior_commitment_root);
+        put_digest(&mut out, &self.prior_commitment_root)?;
         out.extend_from_slice(&self.prior_nullifier_root);
         put_bytes(&mut out, &self.prior_nullifier_root_ref);
 
         out.extend_from_slice(&(self.nullifiers_added.len() as u32).to_le_bytes());
-        for hash in &self.nullifiers_added {
-            out.extend_from_slice(hash);
+        for digest in &self.nullifiers_added {
+            put_digest(&mut out, digest)?;
         }
         out.extend_from_slice(&(self.nullifier_nodes_before.len() as u32).to_le_bytes());
         for item in &self.nullifier_nodes_before {
@@ -728,11 +841,11 @@ impl UndoBlock {
         out.extend_from_slice(&(self.anchor_slots_before.len() as u32).to_le_bytes());
         for item in &self.anchor_slots_before {
             out.extend_from_slice(&item.slot.to_le_bytes());
-            match item.prior {
+            match &item.prior {
                 None => out.push(0),
-                Some(hash) => {
+                Some(digest) => {
                     out.push(1);
-                    out.extend_from_slice(&hash);
+                    put_digest(&mut out, digest)?;
                 }
             }
         }
@@ -740,12 +853,14 @@ impl UndoBlock {
         out.extend_from_slice(&(self.immature_buckets_before.len() as u32).to_le_bytes());
         for item in &self.immature_buckets_before {
             out.push(item.bucket);
-            match item.prior {
+            match &item.prior {
                 None => out.push(0),
-                Some(hashes) => {
+                Some(digests) => {
                     out.push(1);
-                    out.extend_from_slice(&hashes[0]);
-                    out.extend_from_slice(&hashes[1]);
+                    out.extend_from_slice(&(digests.len() as u32).to_le_bytes());
+                    for digest in digests {
+                        put_digest(&mut out, digest)?;
+                    }
                 }
             }
         }
@@ -763,8 +878,8 @@ impl UndoBlock {
         out.push(self.prior_pool_version);
 
         out.extend_from_slice(&(self.activated_leaves.len() as u32).to_le_bytes());
-        for hash in &self.activated_leaves {
-            out.extend_from_slice(hash);
+        for digest in &self.activated_leaves {
+            put_digest(&mut out, digest)?;
         }
 
         out.extend_from_slice(&(self.state_before.len() as u32).to_le_bytes());
@@ -773,7 +888,7 @@ impl UndoBlock {
             put_bytes(&mut out, &item.key);
             put_opt_bytes(&mut out, &item.prior);
         }
-        out
+        Ok(out)
     }
 
     fn decode_payload(payload: &[u8]) -> Result<Self, StorageError> {
@@ -785,18 +900,18 @@ impl UndoBlock {
         let prior_cumulative_work: U256Bytes = r.take(32)?.try_into().unwrap();
         let prior_state_root = r.hash()?;
         let prior_commitment_leaf_count = r.u64()?;
-        let mut prior_commitment_frontier = [[0u8; 64]; 32];
-        for hash in &mut prior_commitment_frontier {
-            *hash = r.hash()?;
+        let mut prior_commitment_frontier = [[0u32; 12]; 32];
+        for digest in &mut prior_commitment_frontier {
+            *digest = r.digest()?;
         }
-        let prior_commitment_root = r.hash()?;
+        let prior_commitment_root = r.digest()?;
         let prior_nullifier_root = r.hash()?;
         let prior_nullifier_root_ref = r.bytes()?;
 
-        let nullifier_count = r.bounded_count(64, "nullifiers_added")?;
+        let nullifier_count = r.bounded_count(48, "nullifiers_added")?;
         let mut nullifiers_added = Vec::with_capacity(nullifier_count);
         for _ in 0..nullifier_count {
-            nullifiers_added.push(r.hash()?);
+            nullifiers_added.push(r.digest()?);
         }
         let node_count = r.bounded_count(5, "nullifier_nodes_before")?;
         let mut nullifier_nodes_before = Vec::with_capacity(node_count);
@@ -814,19 +929,31 @@ impl UndoBlock {
             let slot = r.u16()?;
             let prior = match r.u8()? {
                 0 => None,
-                1 => Some(r.hash()?),
+                1 => Some(r.digest()?),
                 _ => return codec("invalid anchor before-image tag"),
             };
             anchor_slots_before.push(AnchorSlotBefore { slot, prior });
         }
         let prior_immature_root = r.hash()?;
-        let immature_count = r.bounded_count(2, "immature_buckets_before")?;
+        let immature_count = r.bounded_count(3, "immature_buckets_before")?;
         let mut immature_buckets_before = Vec::with_capacity(immature_count);
         for _ in 0..immature_count {
             let bucket = r.u8()?;
             let prior = match r.u8()? {
                 0 => None,
-                1 => Some([r.hash()?, r.hash()?]),
+                1 => {
+                    // bounded by the remaining bytes; a bucket is 1..=128
+                    // digests, requiring at least one 48-byte digest.
+                    let count = r.bounded_count(48, "immature bucket digests")?;
+                    if count == 0 || count > 128 {
+                        return codec("invalid immature bucket digest count");
+                    }
+                    let mut digests = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        digests.push(r.digest()?);
+                    }
+                    Some(digests)
+                }
                 _ => return codec("invalid immature before-image tag"),
             };
             immature_buckets_before.push(ImmatureBucketBefore { bucket, prior });
@@ -846,10 +973,10 @@ impl UndoBlock {
         let prior_supply = SupplyCounters::decode(r.take(SupplyCounters::ENCODED_LEN)?)?;
         let prior_pool_version = r.u8()?;
 
-        let activated_count = r.bounded_count(64, "activated_leaves")?;
+        let activated_count = r.bounded_count(48, "activated_leaves")?;
         let mut activated_leaves = Vec::with_capacity(activated_count);
         for _ in 0..activated_count {
-            activated_leaves.push(r.hash()?);
+            activated_leaves.push(r.digest()?);
         }
 
         let before_count = r.bounded_count(6, "state_before")?;
@@ -891,13 +1018,16 @@ impl UndoBlock {
         })
     }
 
-    /// Length-prefixed SHA-512-tagged canonical encoding.
     pub fn encode_checked(&self) -> Vec<u8> {
-        seal_record(UNDO_MAGIC, &self.encode_payload())
+        // Encoding only fails if an internal digest is non-canonical; all
+        // stored/computed digests are canonical.  `seal_record` itself is
+        // infallible and checksummed.
+        let payload = self
+            .encode_payload()
+            .expect("undo digests are canonical by construction");
+        seal_record(UNDO_MAGIC, &payload)
     }
 
-    /// Strictly decode and verify the integrity tag.  Any mismatch is
-    /// `CorruptUndo`; callers must not guess or partially apply the result.
     pub fn decode_checked(bytes: &[u8]) -> Result<Self, StorageError> {
         let payload = open_record(bytes, UNDO_MAGIC).map_err(|error| {
             StorageError::CorruptUndo(format!("undo integrity check failed: {error}"))
@@ -908,31 +1038,18 @@ impl UndoBlock {
     }
 }
 
-/// Deterministic coinbase helper used by tests and miners: recomputes both
-/// commitments for the two public openings.  Values are supplied by the caller.
-pub fn coinbase_output_for(
-    g_pool0: &Hash,
-    value: u64,
-    address: &Hash,
-    rho: &[u8; 32],
-    rcm: &[u8; 32],
-    ciphertext: [u8; CIPHERTEXT_LEN],
-) -> gram_pow::CoinbaseOutput {
-    let commitment = note_commitment(g_pool0, 0, 0, value, address, rho, rcm);
-    gram_pow::CoinbaseOutput {
-        value,
-        address: *address,
-        rho: *rho,
-        rcm: *rcm,
-        commitment,
-        ciphertext,
-    }
+/// The commitment of a public `CoinbaseOutputV1` under `g_pool1`.
+pub fn coinbase_output_commitment_v1(
+    g_pool1: &DigestV1,
+    output: &gram_pow::CoinbaseOutputV1,
+) -> Result<DigestV1, StorageError> {
+    gram_pow::note_commitment_v1(g_pool1, output.value, &output.pk, &output.rho, &output.rcm)
+        .map_err(|error: PowError| StorageError::Codec(format!("coinbase commitment: {error}")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gram_pow::MAX_BLOCK_BYTES;
 
     fn minimal_undo() -> UndoBlock {
         UndoBlock {
@@ -943,8 +1060,8 @@ mod tests {
             prior_cumulative_work: [0u8; 32],
             prior_state_root: [3u8; 64],
             prior_commitment_leaf_count: 0,
-            prior_commitment_frontier: [[0u8; 64]; 32],
-            prior_commitment_root: [4u8; 64],
+            prior_commitment_frontier: [[0u32; 12]; 32],
+            prior_commitment_root: [0u32; 12],
             prior_nullifier_root: [5u8; 64],
             prior_nullifier_root_ref: Vec::new(),
             nullifiers_added: Vec::new(),
@@ -958,7 +1075,7 @@ mod tests {
             prior_exit_frontier: [[0u8; 64]; 32],
             exit_claims_added: Vec::new(),
             prior_supply: SupplyCounters::default(),
-            prior_pool_version: 0,
+            prior_pool_version: 1,
             activated_leaves: Vec::new(),
             state_before: Vec::new(),
         }
@@ -976,19 +1093,16 @@ mod tests {
 
     #[test]
     fn undo_decode_rejects_every_hostile_vector_count_before_allocation() {
-        let payload = minimal_undo().encode_payload();
-        assert_eq!(payload.len(), 4801);
-        // Offsets of each u32 count in the canonical payload for the minimal
-        // undo above.  A huge count must fail against the remaining bytes
-        // before Vec::with_capacity is called.
+        let payload = minimal_undo().encode_payload().unwrap();
+        assert_eq!(payload.len(), 4273);
         let counts = [
-            ("nullifiers_added", 2428usize, 64usize),
-            ("nullifier_nodes_before", 2432, 5),
-            ("anchor_slots_before", 2500, 3),
-            ("immature_buckets_before", 2568, 2),
-            ("exit_claims_added", 4692, 64),
-            ("activated_leaves", 4793, 64),
-            ("state_before", 4797, 6),
+            ("nullifiers_added", 1900usize, 48usize),
+            ("nullifier_nodes_before", 1904, 5),
+            ("anchor_slots_before", 1972, 3),
+            ("immature_buckets_before", 2040, 3),
+            ("exit_claims_added", 4164, 64),
+            ("activated_leaves", 4265, 48),
+            ("state_before", 4269, 6),
         ];
         for (label, offset, min_bytes) in counts {
             let remaining = payload.len() - (offset + 4);

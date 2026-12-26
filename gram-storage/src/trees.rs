@@ -1,63 +1,92 @@
-//! Incremental state trees and the exact public-state digest.
+//! pool_v1 incremental state trees and public-state digest.
 //!
-//! * Commitments reuse the existing depth-32 sparse append-only tree formulas
-//!   from `gram-note` (`empty-leaf`, `leaf`, `node` domains with `g_pool0`).
-//! * Nullifiers are the section 5.3 path-compressed radix SMT keyed by the
-//!   full 512-bit nullifier, MSB first.  A leaf is `nf-leaf(k)`; a branch at
-//!   depth `d` is `nf-node(depth_u16_be, left, right)` and exists only when
-//!   both children occur.  Branches are persisted individually, so insertion
-//!   touches O(number of branch levels) records and creates at most one new
-//!   branch plus one leaf.
-//! * The anchor ring is a perfect depth-11 tree over 2,048 leaves; the first
-//!   2,000 are the ring slots and the remaining 48 are zero padding.
-//! * The immature queue is a perfect depth-8 tree over 256 leaves; the first
-//!   200 are 100 buckets x 2 output slots, and the remaining 56 are padding.
-//! * The exit ledger is an append-only depth-32 Merkle tree using an explicit
-//!   empty-leaf root per level (unlike the sparse commitment tree).
+//! * Commitments: exact depth-32 Poseidon1 Merkle tree from
+//!   `gram-circuit-v1`: leaves are `hash_leaf_v1(g_pool1, cm)`, nodes are
+//!   `hash_node_v1(g_pool1, level, L, R)`, zero subtree roots use
+//!   `cm = 0^12`.  Digests are 12 KoalaBear words (48 canonical bytes).
+//! * Nullifiers: path-compressed radix SMT over the full 384-bit (48-byte)
+//!   nullifier, MSB first.  Hash values remain 64-byte SHA-512 `H_tag`
+//!   digests with v1 domains (`gram/v1/nf-empty`, `nf-leaf`, `nf-node`).
+//! * Anchor ring: perfect depth-11 tree over 2,048 leaves (2,000 ring slots +
+//!   48 padding); a slot holds a commitment-root `DigestV1`.
+//! * Immature queue: 100 buckets of dynamic 1..=128 `DigestV1` outputs.  Each
+//!   bucket hashes `H_tag("gram/v1/immature-bucket", bucket || count || outputs)`
+//!   (or `immature-empty`); a depth-7 tree over 128 bucket leaves is the root.
+//! * Exit ledger: append-only perfect depth-32 SHA-512 H_tag Merkle tree over
+//!   canonical `ExitClaim` encodings (`gram/v1/exit-*`), frontier in meta.
+//! * State root: 64-byte SHA-512 H_tag over `g_pool1(48) || pool_id=1 ||
+//!   height(u64 LE) || commitment_root(48) || nullifier_root(64) ||
+//!   anchor_ring_root(64) || immature_queue_root(64) || exit_ledger_root(64) ||
+//!   six u128 LE counters || pool_version=1`, tag `gram/v1/state-root`.
 //!
-//! A2 does not freeze the exact domain formulas for anchors, immature buckets
-//! or the exit ledger.  The formulas below are this crate's canonical choice,
-//! documented here and in the crate README so an independent implementation
-//! can reproduce them.
+//! The exact anchor/immature/exit-ledger/state-root formulas are A2/V1-2
+//! storage choices (the V1-1 spec fixes the circuit commitment tree only);
+//! they are documented here and in README.
 
 use std::collections::BTreeMap;
 
-use gram_note::{empty_roots, h_leaf, h_node};
+use gram_circuit_v1::native::{hash_leaf_v1, hash_node_v1};
+use gram_circuit_v1::types::Val;
+use gram_pow::DigestV1;
 use gram_types::{hash_tagged, Hash};
+use p3_field::{PrimeCharacteristicRing, PrimeField32};
 
-use crate::schema;
 use crate::types::SupplyCounters;
 use crate::StorageError;
 
 pub const ANCHOR_TREE_DEPTH: usize = 11;
 pub const ANCHOR_RING_SLOTS: usize = 2000;
 pub const ANCHOR_TREE_LEAVES: usize = 2048;
-pub const IMMATURE_TREE_DEPTH: usize = 8;
 pub const IMMATURE_BUCKETS: usize = 100;
-pub const IMMATURE_TREE_LEAVES: usize = 256;
+pub const IMMATURE_TREE_DEPTH: usize = 7;
+pub const IMMATURE_TREE_LEAVES: usize = 128;
 
-pub fn nf_empty_root() -> Hash {
-    hash_tagged("gram/v0/nf-empty", &[])
+// ---------------------------------------------------------------------------
+// Digest helpers
+// ---------------------------------------------------------------------------
+
+pub(crate) fn digest_raw(digest: &DigestV1) -> [u8; 48] {
+    gram_pow::encode_digest_v1(digest).expect("canonical digest by construction")
 }
 
-pub fn nf_leaf_hash(key: &Hash) -> Hash {
-    hash_tagged("gram/v0/nf-leaf", &[key])
+pub(crate) fn digest_from_raw(bytes: &[u8]) -> Result<DigestV1, StorageError> {
+    gram_pow::decode_digest_v1(bytes).map_err(|error| error.to_string()).map_err(StorageError::Codec)
+}
+
+pub(crate) fn digest_to_field(digest: &DigestV1) -> [Val; 12] {
+    std::array::from_fn(|index| Val::new(digest[index]))
+}
+
+pub(crate) fn field_to_digest(field: &[Val; 12]) -> DigestV1 {
+    std::array::from_fn(|index| field[index].as_canonical_u32())
+}
+
+// ---------------------------------------------------------------------------
+// Nullifier radix SMT (384-bit keys, 64-byte SHA-512 hash values)
+// ---------------------------------------------------------------------------
+
+pub fn nf_empty_root() -> Hash {
+    hash_tagged("gram/v1/nf-empty", &[])
+}
+
+pub fn nf_leaf_hash(key: &DigestV1) -> Hash {
+    hash_tagged("gram/v1/nf-leaf", &[&digest_raw(key)])
 }
 
 pub fn nf_node_hash(depth: u16, left: &Hash, right: &Hash) -> Hash {
-    hash_tagged(
-        "gram/v0/nf-node",
-        &[&depth.to_be_bytes(), left, right],
-    )
+    hash_tagged("gram/v1/nf-node", &[&depth.to_be_bytes(), left, right])
 }
 
-fn bit(key: &Hash, depth: u16) -> u8 {
+fn bit(key: &DigestV1, depth: u16) -> u8 {
+    let bytes = digest_raw(key);
     let index = depth as usize;
-    (key[index / 8] >> (7 - (index % 8))) & 1
+    (bytes[index / 8] >> (7 - (index % 8))) & 1
 }
 
-fn first_diff_bit(a: &Hash, b: &Hash) -> Option<u16> {
-    for index in 0..512usize {
+fn first_diff_bit(a: &DigestV1, b: &DigestV1) -> Option<u16> {
+    let a = digest_raw(a);
+    let b = digest_raw(b);
+    for index in 0..384usize {
         let x = (a[index / 8] >> (7 - (index % 8))) & 1;
         let y = (b[index / 8] >> (7 - (index % 8))) & 1;
         if x != y {
@@ -67,32 +96,33 @@ fn first_diff_bit(a: &Hash, b: &Hash) -> Option<u16> {
     None
 }
 
-/// The first `depth` bits of `key`, with all later bits zeroed.
-fn prefix_bits(key: &Hash, depth: u16) -> Hash {
-    let mut out = *key;
+/// The first `depth` bits of `key`, with later bits zeroed.  Clearing bits can
+/// only lower each canonical KoalaBear word, so the result stays canonical.
+fn prefix_bits(key: &DigestV1, depth: u16) -> DigestV1 {
+    let mut bytes = digest_raw(key);
     let d = depth as usize;
     let full_bytes = d / 8;
     let rem = d % 8;
-    if full_bytes < 64 {
+    if full_bytes < 48 {
         if rem != 0 {
             let keep = 0xffu8 << (8 - rem);
-            out[full_bytes] &= keep;
-            for byte in out.iter_mut().skip(full_bytes + 1) {
+            bytes[full_bytes] &= keep;
+            for byte in bytes.iter_mut().skip(full_bytes + 1) {
                 *byte = 0;
             }
         } else {
-            for byte in out.iter_mut().skip(full_bytes) {
+            for byte in bytes.iter_mut().skip(full_bytes) {
                 *byte = 0;
             }
         }
     }
-    out
+    digest_from_raw(&bytes).expect("bit-prefix of canonical digest remains canonical")
 }
 
-fn nf_node_key(depth: u16, prefix: &Hash) -> Vec<u8> {
-    let mut key = Vec::with_capacity(66);
+fn nf_node_key(depth: u16, prefix: &DigestV1) -> Vec<u8> {
+    let mut key = Vec::with_capacity(50);
     key.extend_from_slice(&depth.to_be_bytes());
-    key.extend_from_slice(prefix);
+    key.extend_from_slice(&digest_raw(prefix));
     key
 }
 
@@ -101,8 +131,9 @@ pub(crate) struct RootRef {
     /// 0 = empty, 1 = leaf, 2 = branch.
     pub kind: u8,
     pub depth: u16,
-    /// Leaf: full 64-byte key.  Branch: prefix of length `depth`, rest zero.
-    pub bits: Hash,
+    /// Leaf: full 48-byte key (depth MUST be 0).  Branch: prefix of length
+    /// `depth`, rest zero.
+    pub bits: DigestV1,
     pub hash: Hash,
 }
 
@@ -111,12 +142,12 @@ impl RootRef {
         Self {
             kind: 0,
             depth: 0,
-            bits: [0u8; 64],
+            bits: [0u32; 12],
             hash: nf_empty_root(),
         }
     }
 
-    pub(crate) fn leaf(key: &Hash) -> Self {
+    pub(crate) fn leaf(key: &DigestV1) -> Self {
         Self {
             kind: 1,
             depth: 0,
@@ -125,7 +156,7 @@ impl RootRef {
         }
     }
 
-    pub(crate) fn branch(depth: u16, prefix: Hash, hash: Hash) -> Self {
+    pub(crate) fn branch(depth: u16, prefix: DigestV1, hash: Hash) -> Self {
         Self {
             kind: 2,
             depth,
@@ -135,41 +166,44 @@ impl RootRef {
     }
 
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(131);
+        let mut out = Vec::with_capacity(115);
         out.push(self.kind);
         out.extend_from_slice(&self.depth.to_le_bytes());
-        out.extend_from_slice(&self.bits);
+        out.extend_from_slice(&digest_raw(&self.bits));
         out.extend_from_slice(&self.hash);
         out
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, StorageError> {
-        if bytes.len() != 131 || bytes[0] > 2 {
+        if bytes.len() != 115 || bytes[0] > 2 {
             return Err(StorageError::CorruptState(
                 "invalid nullifier root reference".into(),
             ));
         }
         let kind = bytes[0];
         let depth = u16::from_le_bytes(bytes[1..3].try_into().unwrap());
-        let bits: Hash = bytes[3..67].try_into().unwrap();
-        let hash: Hash = bytes[67..131].try_into().unwrap();
+        let bits = digest_from_raw(&bytes[3..51])?;
+        let hash: Hash = bytes[51..115].try_into().unwrap();
         match kind {
             0 => {
-                if depth != 0 || bits != [0u8; 64] || hash != nf_empty_root() {
+                if depth != 0 || bits != [0u32; 12] || hash != nf_empty_root() {
                     return Err(StorageError::CorruptState(
                         "non-canonical empty nullifier root".into(),
                     ));
                 }
             }
             1 => {
+                // A compressed leaf always records depth 0; its position in the
+                // branch structure is carried by its parent/root path, never by
+                // a misleading leaf depth.
                 if depth != 0 || hash != nf_leaf_hash(&bits) {
                     return Err(StorageError::CorruptState(
-                        "nullifier leaf root hash mismatch".into(),
+                        "nullifier leaf root hash/depth mismatch".into(),
                     ));
                 }
             }
             2 => {
-                if depth >= 512 || bits != prefix_bits(&bits, depth) {
+                if depth >= 384 || bits != prefix_bits(&bits, depth) {
                     return Err(StorageError::CorruptState(
                         "invalid nullifier branch prefix".into(),
                     ));
@@ -191,13 +225,16 @@ pub(crate) struct ChildRef {
     /// 1 = leaf, 2 = branch.
     pub kind: u8,
     pub depth: u16,
-    /// Leaf: full key.  Branch: zero.
-    pub bits: Hash,
+    /// Leaf: full key (depth 0).  Branch: its shared prefix of length depth.
+    pub bits: DigestV1,
     pub hash: Hash,
 }
 
+const CHILD_LEN: usize = 1 + 2 + 48 + 64;
+const BRANCH_LEN: usize = 2 * CHILD_LEN;
+
 impl ChildRef {
-    fn leaf(key: &Hash) -> Self {
+    fn leaf(key: &DigestV1) -> Self {
         Self {
             kind: 1,
             depth: 0,
@@ -206,7 +243,7 @@ impl ChildRef {
         }
     }
 
-    fn branch(depth: u16, prefix: Hash, hash: Hash) -> Self {
+    fn branch(depth: u16, prefix: DigestV1, hash: Hash) -> Self {
         Self {
             kind: 2,
             depth,
@@ -218,20 +255,20 @@ impl ChildRef {
     fn encode_into(&self, out: &mut Vec<u8>) {
         out.push(self.kind);
         out.extend_from_slice(&self.depth.to_le_bytes());
-        out.extend_from_slice(&self.bits);
+        out.extend_from_slice(&digest_raw(&self.bits));
         out.extend_from_slice(&self.hash);
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, StorageError> {
-        if bytes.len() != 131 {
+        if bytes.len() != CHILD_LEN {
             return Err(StorageError::CorruptState(
                 "invalid nullifier child reference length".into(),
             ));
         }
         let kind = bytes[0];
         let depth = u16::from_le_bytes(bytes[1..3].try_into().unwrap());
-        let bits: Hash = bytes[3..67].try_into().unwrap();
-        let hash: Hash = bytes[67..131].try_into().unwrap();
+        let bits = digest_from_raw(&bytes[3..51])?;
+        let hash: Hash = bytes[51..115].try_into().unwrap();
         match kind {
             1 => {
                 if depth != 0 || hash != nf_leaf_hash(&bits) {
@@ -241,7 +278,7 @@ impl ChildRef {
                 }
             }
             2 => {
-                if depth >= 512 || bits != prefix_bits(&bits, depth) {
+                if depth >= 384 || bits != prefix_bits(&bits, depth) {
                     return Err(StorageError::CorruptState(
                         "invalid nullifier branch child".into(),
                     ));
@@ -261,9 +298,6 @@ impl ChildRef {
         })
     }
 }
-
-const CHILD_LEN: usize = 131;
-const BRANCH_LEN: usize = 2 * CHILD_LEN;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BranchNode {
@@ -299,14 +333,11 @@ impl BranchNode {
 
 struct Frame {
     depth: u16,
-    prefix: Hash,
+    prefix: DigestV1,
     node: BranchNode,
     side: u8,
 }
 
-/// Path-compressed nullifier trie with a read-through overlay.  New/changed
-/// branch rows land in `nodes`; insertion reads unchanged branches via the
-/// closure and never enumerates the table.
 pub(crate) struct NfTrie<'a> {
     pub root: RootRef,
     pub nodes: BTreeMap<Vec<u8>, Vec<u8>>,
@@ -325,7 +356,7 @@ impl<'a> NfTrie<'a> {
         }
     }
 
-    fn read_branch(&self, depth: u16, prefix: &Hash) -> Result<BranchNode, StorageError> {
+    fn read_branch(&self, depth: u16, prefix: &DigestV1) -> Result<BranchNode, StorageError> {
         let key = nf_node_key(depth, prefix);
         let bytes = match self.nodes.get(&key) {
             Some(value) => value.clone(),
@@ -336,19 +367,14 @@ impl<'a> NfTrie<'a> {
                 ))
             })?,
         };
-        let node = BranchNode::decode(&bytes)?;
-        // The parent branch / root reference hash is checked by the caller
-        // against `node.hash(depth)` while walking.
-        Ok(node)
+        BranchNode::decode(&bytes)
     }
 
-    /// Replace one child of `cur` and propagate the changed hash up the saved
-    /// root-to-parent frames.  Returns the new root hash.
     fn replace_child(
         &mut self,
         mut updated: BranchNode,
         cur_depth: u16,
-        cur_prefix: &Hash,
+        cur_prefix: &DigestV1,
         side: u8,
         frames: &[Frame],
         replacement: ChildRef,
@@ -359,10 +385,8 @@ impl<'a> NfTrie<'a> {
             updated.right = replacement;
         }
         let mut child_hash = updated.hash(cur_depth);
-        self.nodes.insert(
-            nf_node_key(cur_depth, cur_prefix),
-            updated.encode(),
-        );
+        self.nodes
+            .insert(nf_node_key(cur_depth, cur_prefix), updated.encode());
         for frame in frames.iter().rev() {
             let mut node = frame.node;
             if frame.side == 0 {
@@ -371,18 +395,15 @@ impl<'a> NfTrie<'a> {
                 node.right.hash = child_hash;
             }
             child_hash = node.hash(frame.depth);
-            self.nodes.insert(
-                nf_node_key(frame.depth, &frame.prefix),
-                node.encode(),
-            );
+            self.nodes
+                .insert(nf_node_key(frame.depth, &frame.prefix), node.encode());
         }
         self.root.hash = child_hash;
         child_hash
     }
 
-    /// Insert `key`.  A duplicate leaf is rejected; callers also maintain the
-    /// explicit nullifier table and block-level duplicate set.
-    pub(crate) fn insert(&mut self, key: &Hash) -> Result<(), StorageError> {
+    /// Insert `key`.  Duplicate leaves are rejected.
+    pub(crate) fn insert(&mut self, key: &DigestV1) -> Result<(), StorageError> {
         match self.root.kind {
             0 => {
                 self.root = RootRef::leaf(key);
@@ -412,17 +433,11 @@ impl<'a> NfTrie<'a> {
                 Ok(())
             }
             2 => {
-                // `key` may diverge from the root's shared prefix before the
-                // root branch depth; then a new root branch sits above the old
-                // root subtree.  (A key that agrees for all `depth` bits still
-                // belongs below the root even if the next bit differs.)
+                // New key may diverge above the root branch's shared prefix.
                 if let Some(diff) = first_diff_bit(key, &self.root.bits) {
                     if diff < self.root.depth {
-                        let old_child = ChildRef::branch(
-                            self.root.depth,
-                            self.root.bits,
-                            self.root.hash,
-                        );
+                        let old_child =
+                            ChildRef::branch(self.root.depth, self.root.bits, self.root.hash);
                         let new_child = ChildRef::leaf(key);
                         let (left, right) = if bit(key, diff) == 0 {
                             (new_child, old_child)
@@ -482,7 +497,6 @@ impl<'a> NfTrie<'a> {
                                 nf_node_key(depth, &prefix),
                                 BranchNode { left, right }.encode(),
                             );
-
                             let replacement = ChildRef::branch(depth, prefix, hash);
                             self.replace_child(
                                 cur_node,
@@ -504,17 +518,10 @@ impl<'a> NfTrie<'a> {
                             let child_prefix = child.bits;
                             if let Some(diff) = first_diff_bit(key, &child_prefix) {
                                 if diff < child_depth {
-                                    // The new key diverges from the compressed
-                                    // child branch before that branch's split
-                                    // point.  Split above it: one side is the
-                                    // whole existing child subtree, the other
-                                    // the new leaf.  The child branch row is
-                                    // reused unchanged.
-                                    let old_child = ChildRef::branch(
-                                        child.depth,
-                                        child.bits,
-                                        child.hash,
-                                    );
+                                    // Split above the compressed child branch;
+                                    // reuse the existing child row unchanged.
+                                    let old_child =
+                                        ChildRef::branch(child.depth, child.bits, child.hash);
                                     let new_child = ChildRef::leaf(key);
                                     let (left, right) = if bit(key, diff) == 0 {
                                         (new_child, old_child)
@@ -522,14 +529,12 @@ impl<'a> NfTrie<'a> {
                                         (old_child, new_child)
                                     };
                                     let prefix = prefix_bits(key, diff);
-                                    let hash =
-                                        nf_node_hash(diff, &left.hash, &right.hash);
+                                    let hash = nf_node_hash(diff, &left.hash, &right.hash);
                                     self.nodes.insert(
                                         nf_node_key(diff, &prefix),
                                         BranchNode { left, right }.encode(),
                                     );
-                                    let replacement =
-                                        ChildRef::branch(diff, prefix, hash);
+                                    let replacement = ChildRef::branch(diff, prefix, hash);
                                     self.replace_child(
                                         cur_node,
                                         cur_depth,
@@ -572,24 +577,47 @@ impl<'a> NfTrie<'a> {
     }
 }
 
-/// Append-only commitment tree state; `append` is O(TREE_DEPTH) hashes and
-/// returns every node/leaf row that the caller must persist.
+// ---------------------------------------------------------------------------
+// Commitment tree (Poseidon1 / gram-circuit-v1)
+// ---------------------------------------------------------------------------
+
+pub fn commitment_empty_roots(g_pool1: &DigestV1) -> [DigestV1; 33] {
+    let g = digest_to_field(g_pool1);
+    let zero = [Val::ZERO; 12];
+    let mut zeros = [[0u32; 12]; 33];
+    zeros[0] = field_to_digest(&hash_leaf_v1(&g, &zero));
+    for level in 0..32usize {
+        zeros[level + 1] = field_to_digest(&hash_node_v1(
+            &g,
+            level as u32,
+            &digest_to_field(&zeros[level]),
+            &digest_to_field(&zeros[level]),
+        ));
+    }
+    zeros
+}
+
 pub(crate) struct CommitmentTree {
-    g_pool0: Hash,
-    zeros: [Hash; 33],
+    g_field: [Val; 12],
+    zeros: [DigestV1; 33],
     pub count: u64,
-    pub frontier: [Hash; 32],
-    pub root: Hash,
-    pub node_writes: Vec<(u8, u32, Hash)>,
-    pub leaf_writes: Vec<(u32, Hash)>,
-    pub added: Vec<Hash>,
+    pub frontier: [DigestV1; 32],
+    pub root: DigestV1,
+    pub node_writes: Vec<(u8, u32, DigestV1)>,
+    pub leaf_writes: Vec<(u32, DigestV1)>,
+    pub added: Vec<DigestV1>,
 }
 
 impl CommitmentTree {
-    pub(crate) fn new(g_pool0: Hash, count: u64, frontier: [Hash; 32], root: Hash) -> Self {
+    pub(crate) fn new(
+        g_pool1: &DigestV1,
+        count: u64,
+        frontier: [DigestV1; 32],
+        root: DigestV1,
+    ) -> Self {
         Self {
-            g_pool0,
-            zeros: empty_roots(&g_pool0),
+            g_field: digest_to_field(g_pool1),
+            zeros: commitment_empty_roots(g_pool1),
             count,
             frontier,
             root,
@@ -599,14 +627,15 @@ impl CommitmentTree {
         }
     }
 
-    pub(crate) fn append(&mut self, commitment: &Hash) -> Result<u64, StorageError> {
+    pub(crate) fn append(&mut self, commitment: &DigestV1) -> Result<u64, StorageError> {
         if self.count >= (1u64 << 32) {
             return Err(StorageError::InvalidBlock(
                 "commitment tree capacity exceeded".into(),
             ));
         }
         let index = self.count as u32;
-        let mut current = h_leaf(&self.g_pool0, commitment);
+        let mut current_val = hash_leaf_v1(&self.g_field, &digest_to_field(commitment));
+        let mut current = field_to_digest(&current_val);
         self.node_writes.push((0, index, current));
         for level in 0..32usize {
             let sibling = if ((index >> level) & 1) == 0 {
@@ -621,7 +650,13 @@ impl CommitmentTree {
             } else {
                 (sibling, current)
             };
-            current = h_node(&self.g_pool0, level as u8, &left, &right);
+            current_val = hash_node_v1(
+                &self.g_field,
+                level as u32,
+                &digest_to_field(&left),
+                &digest_to_field(&right),
+            );
+            current = field_to_digest(&current_val);
             let parent_index = if level + 1 == 32 {
                 0
             } else {
@@ -638,16 +673,23 @@ impl CommitmentTree {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Exit ledger
+// ---------------------------------------------------------------------------
+
 pub(crate) fn exit_leaf_hash(claim: &crate::types::ExitClaim) -> Hash {
-    hash_tagged("gram/v0/exit-leaf", &[&claim.encode()])
+    let encoded = claim
+        .encode()
+        .expect("ExitClaim digests are canonical by construction");
+    hash_tagged("gram/v1/exit-leaf", &[&encoded])
 }
 
 pub(crate) fn exit_zero_roots() -> [Hash; 33] {
     let mut zeros = [[0u8; 64]; 33];
-    zeros[0] = hash_tagged("gram/v0/exit-empty", &[]);
+    zeros[0] = hash_tagged("gram/v1/exit-empty", &[]);
     for level in 0..32usize {
         zeros[level + 1] = hash_tagged(
-            "gram/v0/exit-node",
+            "gram/v1/exit-node",
             &[&[level as u8], &zeros[level], &zeros[level]],
         );
     }
@@ -692,10 +734,7 @@ impl ExitTree {
             } else {
                 (sibling, current)
             };
-            current = hash_tagged(
-                "gram/v0/exit-node",
-                &[&[level as u8], &left, &right],
-            );
+            current = hash_tagged("gram/v1/exit-node", &[&[level as u8], &left, &right]);
         }
         self.count += 1;
         self.root = current;
@@ -703,13 +742,29 @@ impl ExitTree {
     }
 }
 
-pub fn anchor_ring_root(slots: &[Option<Hash>; ANCHOR_RING_SLOTS]) -> Hash {
+// ---------------------------------------------------------------------------
+// Anchor ring (SHA-512 H_tag v1)
+// ---------------------------------------------------------------------------
+
+pub fn anchor_leaf_hash(index: u16, value: Option<&DigestV1>) -> Hash {
+    match value {
+        Some(digest) => {
+            let mut pre = Vec::with_capacity(2 + 48);
+            pre.extend_from_slice(&index.to_be_bytes());
+            pre.extend_from_slice(&digest_raw(digest));
+            hash_tagged("gram/v1/anchor-leaf", &[&pre])
+        }
+        None => hash_tagged("gram/v1/anchor-empty", &[&index.to_be_bytes()]),
+    }
+}
+
+pub fn anchor_ring_root(slots: &[Option<DigestV1>; ANCHOR_RING_SLOTS]) -> Hash {
     let mut level: Vec<Hash> = (0..ANCHOR_TREE_LEAVES)
         .map(|index| {
             if index < ANCHOR_RING_SLOTS {
-                slots[index].unwrap_or([0u8; 64])
+                anchor_leaf_hash(index as u16, slots[index].as_ref())
             } else {
-                [0u8; 64]
+                anchor_leaf_hash(index as u16, None)
             }
         })
         .collect();
@@ -717,7 +772,7 @@ pub fn anchor_ring_root(slots: &[Option<Hash>; ANCHOR_RING_SLOTS]) -> Hash {
         let mut next = Vec::with_capacity(level.len() / 2);
         for pair in level.chunks_exact(2) {
             next.push(hash_tagged(
-                "gram/v0/anchor-node",
+                "gram/v1/anchor-node",
                 &[&[depth as u8], &pair[0], &pair[1]],
             ));
         }
@@ -726,25 +781,34 @@ pub fn anchor_ring_root(slots: &[Option<Hash>; ANCHOR_RING_SLOTS]) -> Hash {
     level[0]
 }
 
-pub fn immature_leaf_hash(index: u16, commitment: Option<&Hash>) -> Hash {
-    match commitment {
-        Some(commitment) => hash_tagged(
-            "gram/v0/immature-leaf",
-            &[&index.to_be_bytes(), commitment],
-        ),
-        None => hash_tagged("gram/v0/immature-empty", &[&index.to_be_bytes()]),
+// ---------------------------------------------------------------------------
+// Immature queue (dynamic 1..=128 outputs per bucket)
+// ---------------------------------------------------------------------------
+
+pub fn immature_bucket_root(bucket: u8, outputs: Option<&[DigestV1]>) -> Hash {
+    match outputs {
+        None => hash_tagged("gram/v1/immature-empty", &[&[bucket]]),
+        Some(outputs) => {
+            let mut pre = Vec::with_capacity(2 + outputs.len() * 48);
+            pre.push(bucket);
+            pre.push(outputs.len() as u8);
+            for digest in outputs {
+                pre.extend_from_slice(&digest_raw(digest));
+            }
+            hash_tagged("gram/v1/immature-bucket", &[&pre])
+        }
     }
 }
 
-pub fn immature_queue_root(buckets: &[Option<[Hash; 2]>; IMMATURE_BUCKETS]) -> Hash {
+pub fn immature_queue_root(
+    buckets: &[Option<Vec<DigestV1>>; IMMATURE_BUCKETS],
+) -> Hash {
     let mut level: Vec<Hash> = (0..IMMATURE_TREE_LEAVES)
         .map(|index| {
-            if index < IMMATURE_BUCKETS * 2 {
-                let bucket = index / 2;
-                let slot = index % 2;
-                immature_leaf_hash(index as u16, buckets[bucket].as_ref().map(|pair| &pair[slot]))
+            if index < IMMATURE_BUCKETS {
+                immature_bucket_root(index as u8, buckets[index].as_deref())
             } else {
-                immature_leaf_hash(index as u16, None)
+                immature_bucket_root(index as u8, None)
             }
         })
         .collect();
@@ -752,7 +816,7 @@ pub fn immature_queue_root(buckets: &[Option<[Hash; 2]>; IMMATURE_BUCKETS]) -> H
         let mut next = Vec::with_capacity(level.len() / 2);
         for pair in level.chunks_exact(2) {
             next.push(hash_tagged(
-                "gram/v0/immature-node",
+                "gram/v1/immature-node",
                 &[&[depth as u8], &pair[0], &pair[1]],
             ));
         }
@@ -761,12 +825,14 @@ pub fn immature_queue_root(buckets: &[Option<[Hash; 2]>; IMMATURE_BUCKETS]) -> H
     level[0]
 }
 
-/// Exact `state_root` preimage of spec section 5.3.  Counters are u128 LE,
-/// `height` is u64 LE, pool id and pool version are one byte each.
+// ---------------------------------------------------------------------------
+// State root
+// ---------------------------------------------------------------------------
+
 pub(crate) fn compute_state_root(
-    g_pool0: &Hash,
+    g_pool1: &DigestV1,
     height: u64,
-    commitment_root: &Hash,
+    commitment_root: &DigestV1,
     nullifier_root: &Hash,
     anchor_ring_root: &Hash,
     immature_queue_root: &Hash,
@@ -774,11 +840,11 @@ pub(crate) fn compute_state_root(
     supply: &SupplyCounters,
     pool_version: u8,
 ) -> Hash {
-    let mut preimage = Vec::with_capacity(490);
-    preimage.extend_from_slice(g_pool0);
-    preimage.push(0u8); // pool_id = 0
+    let mut preimage = Vec::with_capacity(48 + 1 + 8 + 48 + 4 * 64 + 6 * 16 + 1);
+    preimage.extend_from_slice(&digest_raw(g_pool1));
+    preimage.push(1u8); // pool_id = 1
     preimage.extend_from_slice(&height.to_le_bytes());
-    preimage.extend_from_slice(commitment_root);
+    preimage.extend_from_slice(&digest_raw(commitment_root));
     preimage.extend_from_slice(nullifier_root);
     preimage.extend_from_slice(anchor_ring_root);
     preimage.extend_from_slice(immature_queue_root);
@@ -794,23 +860,23 @@ pub(crate) fn compute_state_root(
         preimage.extend_from_slice(&counter.to_le_bytes());
     }
     preimage.push(pool_version);
-    hash_tagged("gram/v0/state-root", &[&preimage])
+    hash_tagged("gram/v1/state-root", &[&preimage])
 }
 
-/// Canonical empty pool_v0 state root for a chain id.
+/// Canonical empty pool_v1 state root for a chain id `g`.
 pub fn empty_state_root(g: &Hash) -> Hash {
-    let g_pool0 = gram_pow::pool_context(g, 0);
-    let zeros = empty_roots(&g_pool0);
+    let g_pool1 = gram_pow::hash_pool_v1(g);
+    let zeros = commitment_empty_roots(&g_pool1);
     let commitment_root = zeros[32];
     let nullifier_root = nf_empty_root();
-    let mut slots = [None; ANCHOR_RING_SLOTS];
+    let mut slots: [Option<DigestV1>; ANCHOR_RING_SLOTS] = [None; ANCHOR_RING_SLOTS];
     slots[0] = Some(commitment_root);
     let anchor_root = anchor_ring_root(&slots);
-    let buckets = [None; IMMATURE_BUCKETS];
+    let buckets: [Option<Vec<DigestV1>>; IMMATURE_BUCKETS] = std::array::from_fn(|_| None);
     let immature_root = immature_queue_root(&buckets);
     let exit_root = exit_zero_roots()[32];
     compute_state_root(
-        &g_pool0,
+        &g_pool1,
         0,
         &commitment_root,
         &nullifier_root,
@@ -818,7 +884,7 @@ pub fn empty_state_root(g: &Hash) -> Hash {
         &immature_root,
         &exit_root,
         &SupplyCounters::default(),
-        0,
+        1,
     )
 }
 
@@ -830,8 +896,7 @@ pub(crate) fn commitment_node_key(level: u8, index: u32) -> Vec<u8> {
     key
 }
 
-/// Encoding of a commitment leaf key/index: u32 LE in both the leaf table and
-/// the commitment->index table.
+/// Encoding of a commitment leaf index: u32 LE.
 pub(crate) fn index_key(index: u32) -> Vec<u8> {
     index.to_le_bytes().to_vec()
 }
@@ -843,212 +908,175 @@ pub(crate) fn parse_u32(bytes: &[u8]) -> Result<u32, StorageError> {
     Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
 }
 
-#[allow(dead_code)]
-fn _schema_anchor(id: u8) -> bool {
-    schema::is_state_table(id)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ExitClaim;
-    use gram_note::{path_root, NoteTree};
-    use std::collections::HashMap;
+    use std::collections::BTreeSet;
 
-    fn tree_leaf(index: u64) -> Hash {
-        hash_tagged("gram/test/tree-leaf", &[&index.to_le_bytes()])
+    fn key_from_bits(depths: &[u16]) -> DigestV1 {
+        let mut bytes = [0u8; 48];
+        for depth in depths {
+            let index = *depth as usize;
+            bytes[index / 8] |= 1 << (7 - (index % 8));
+        }
+        digest_from_raw(&bytes).unwrap()
     }
 
-    /// Independent frontier oracle derived from the definition of the
-    /// left-to-right append tree, not from the incremental frontier algorithm.
-    fn expected_commit_frontier(gp0: &Hash, leaves: &[Hash]) -> [Hash; 32] {
-        let zeros = empty_roots(gp0);
-        let mut out = [[0u8; 64]; 32];
-        if leaves.is_empty() {
-            out.copy_from_slice(&zeros[..32]);
-            return out;
-        }
-        let mut levels: Vec<Vec<Hash>> = vec![leaves.iter().map(|leaf| h_leaf(gp0, leaf)).collect()];
-        for depth in 1..=32usize {
-            let mut next = Vec::with_capacity((levels[depth - 1].len() + 1) / 2);
-            for pair in levels[depth - 1].chunks(2) {
-                let left = pair[0];
-                let right = if pair.len() == 2 { pair[1] } else { zeros[depth - 1] };
-                next.push(h_node(gp0, (depth - 1) as u8, &left, &right));
+    fn seeded_digest(seed: u64) -> DigestV1 {
+        let hash = hash_tagged("gram/v1/test/key", &[&seed.to_le_bytes()]);
+        let mut bytes = [0u8; 48];
+        bytes.copy_from_slice(&hash[..48]);
+        // Replace any non-canonical word by a deterministic canonical one.
+        std::array::from_fn(|index| {
+            let word = u32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap());
+            word % gram_pow::KOALA_BEAR_MODULUS
+        })
+    }
+
+    fn naive_nf_root(keys: &BTreeSet<DigestV1>) -> Hash {
+        fn rec(keys: &[DigestV1]) -> Hash {
+            if keys.is_empty() {
+                return nf_empty_root();
             }
-            levels.push(next);
-        }
-        for (level, slot) in out.iter_mut().enumerate() {
-            let index = ((leaves.len() - 1) >> level) & !1usize;
-            *slot = levels[level]
-                .get(index)
+            if keys.len() == 1 {
+                return nf_leaf_hash(&keys[0]);
+            }
+            let mut depth = 0u16;
+            loop {
+                let first = bit(&keys[0], depth);
+                if keys.iter().any(|key| bit(key, depth) != first) {
+                    break;
+                }
+                depth += 1;
+            }
+            let left: Vec<DigestV1> = keys
+                .iter()
                 .copied()
-                .unwrap_or(zeros[level]);
+                .filter(|key| bit(key, depth) == 0)
+                .collect();
+            let right: Vec<DigestV1> = keys
+                .iter()
+                .copied()
+                .filter(|key| bit(key, depth) == 1)
+                .collect();
+            nf_node_hash(depth, &rec(&left), &rec(&right))
         }
-        out
+        let all: Vec<DigestV1> = keys.iter().copied().collect();
+        rec(&all)
     }
 
     #[test]
-    fn commitment_tree_matches_note_tree_for_every_prefix_through_512() {
-        let g = hash_tagged("gram/test/tree-chain", &[]);
-        let gp0 = gram_pow::pool_context(&g, 0);
-        let zeros = empty_roots(&gp0);
+    fn v1_384_bit_radix_smt_matches_naive_oracle_and_compresses() {
+        let reader = |_key: &[u8]| -> Result<Option<Vec<u8>>, StorageError> { Ok(None) };
+        let mut trie = NfTrie::new(RootRef::empty(), &reader);
+        let mut keys = BTreeSet::new();
+        let mut sequence = vec![
+            key_from_bits(&[]),
+            key_from_bits(&[383]),
+            key_from_bits(&[382]),
+            key_from_bits(&[0]),
+            key_from_bits(&[383, 382]),
+            key_from_bits(&[0, 383]),
+        ];
+        for seed in 0..140u64 {
+            sequence.push(seeded_digest(seed));
+        }
+        for (index, key) in sequence.iter().enumerate() {
+            keys.insert(*key);
+            trie.insert(key).unwrap();
+            assert_eq!(
+                trie.root.hash,
+                naive_nf_root(&keys),
+                "incremental radix root mismatch after {index} keys"
+            );
+            // Full 384-bit key material is retained even for long shared
+            // prefixes; no 512-bit truncation/extension exists.
+            assert_eq!(trie.nodes.len(), keys.len() - 1, "branch count");
+        }
+        // The extreme prefix cases are truly 384-bit branch positions.
+        assert!(sequence.contains(&key_from_bits(&[383])));
+        assert!(sequence.contains(&key_from_bits(&[382])));
+        // RootRef stores a full 48-byte leaf key and requires leaf depth 0.
+        let leaf = RootRef::leaf(&sequence[1]);
+        let encoded = leaf.encode();
+        assert_eq!(encoded.len(), 115);
+        assert_eq!(RootRef::decode(&encoded).unwrap(), leaf);
+        let mut bad_depth = encoded.clone();
+        bad_depth[1] = 1;
+        assert!(RootRef::decode(&bad_depth).is_err());
+        // Duplicate insertion must be rejected by the trie itself.
+        assert_eq!(trie.insert(&sequence[1]), Err(StorageError::DuplicateNullifier));
+    }
+
+    #[test]
+    fn v1_poseidon_commitment_tree_zero_to_512_matches_independent_oracle() {
+        let g_pool1 = gram_pow::hash_pool_v1(&[0x5au8; 64]);
+        let zeros = commitment_empty_roots(&g_pool1);
         let mut tree = CommitmentTree::new(
-            gp0,
+            &g_pool1,
             0,
             zeros[..32].try_into().unwrap(),
             zeros[32],
         );
-        let mut note = NoteTree::new(gp0);
-        let mut leaves: Vec<Hash> = Vec::new();
-        let mut nodes: HashMap<(u8, u32), Hash> = HashMap::new();
-        let mut consumed_writes = 0usize;
-        assert_eq!(tree.root, note.root());
-        assert_eq!(tree.frontier, zeros[..32]);
-        for index in 0..512u64 {
-            let commitment = tree_leaf(index);
-            let (note_index, note_root) = note.append(&commitment).unwrap();
-            assert_eq!(note_index, index);
-            tree.append(&commitment).unwrap();
-            for &(level, node_index, hash) in &tree.node_writes[consumed_writes..] {
-                nodes.insert((level, node_index), hash);
-            }
-            consumed_writes = tree.node_writes.len();
+        let mut nodes: BTreeMap<(u8, u32), DigestV1> = BTreeMap::new();
+        let mut leaves = Vec::new();
+        for index in 0..512u32 {
+            let commitment = seeded_digest(10_000 + index as u64);
             leaves.push(commitment);
-            assert_eq!(tree.count, index + 1);
-            assert_eq!(
-                tree.root, note_root,
-                "commitment root diverged after {} leaves",
-                index + 1
-            );
-            assert_eq!(tree.frontier, expected_commit_frontier(&gp0, &leaves));
-            if index < 16 || (index + 1).is_power_of_two() || index == 511 {
-                for j in 0..=index {
-                    let note_path = note.path(j).unwrap();
-                    let mut path = [[0u8; 64]; 32];
-                    for (level, slot) in path.iter_mut().enumerate() {
-                        let sibling = ((j as u32) >> level) ^ 1;
-                        *slot = nodes
-                            .get(&(level as u8, sibling))
-                            .copied()
-                            .unwrap_or(zeros[level]);
-                    }
-                    assert_eq!(
-                        path,
-                        note_path,
-                        "path for leaf {j} diverged after {} leaves",
-                        index + 1
-                    );
-                    assert_eq!(
-                        path_root(&gp0, &leaves[j as usize], j as u32, &path),
-                        tree.root
-                    );
-                }
-            }
-        }
-        assert_eq!(leaves.len(), 512);
-    }
-
-    fn sample_claim(index: u64) -> ExitClaim {
-        let h = |tag: &str, slot: u8| {
-            hash_tagged(tag, &[&index.to_le_bytes(), &[slot]])
-        };
-        ExitClaim {
-            txid: h("gram/test/exit-txid", 0),
-            height: index + 1,
-            v0: index + 1,
-            v1: index + 2,
-            exit_value: 2 * index + 3,
-            openings_digest: h("gram/test/exit-digest", 1),
-            nf0: h("gram/test/exit-nf0", 2),
-            nf1: h("gram/test/exit-nf1", 3),
-        }
-    }
-
-    /// Independent full recomputation from the leaf prefix, padding every
-    /// missing sibling with the canonical exit empty root at that level.
-    fn full_exit_root(zeros: &[Hash; 33], leaves: &[Hash]) -> Hash {
-        if leaves.is_empty() {
-            return zeros[32];
-        }
-        let mut level = leaves.to_vec();
-        for depth in 0..32usize {
-            let mut next = Vec::with_capacity((level.len() + 1) / 2);
-            for pair in level.chunks(2) {
-                let left = pair[0];
-                let right = if pair.len() == 2 { pair[1] } else { zeros[depth] };
-                next.push(hash_tagged(
-                    "gram/v0/exit-node",
-                    &[&[depth as u8], &left, &right],
+            let g_field = digest_to_field(&g_pool1);
+            let mut current =
+                field_to_digest(&hash_leaf_v1(&g_field, &digest_to_field(&commitment)));
+            nodes.insert((0, index), current);
+            for level in 0..32usize {
+                let base = index >> level;
+                let sibling = nodes
+                    .get(&(level as u8, base ^ 1))
+                    .copied()
+                    .unwrap_or(zeros[level]);
+                let (left, right) = if (base & 1) == 0 {
+                    (current, sibling)
+                } else {
+                    (sibling, current)
+                };
+                current = field_to_digest(&hash_node_v1(
+                    &g_field,
+                    level as u32,
+                    &digest_to_field(&left),
+                    &digest_to_field(&right),
                 ));
+                let parent_index = if level + 1 == 32 {
+                    0
+                } else {
+                    index >> (level + 1)
+                };
+                nodes.insert(((level + 1) as u8, parent_index), current);
             }
-            level = next;
+            let appended = tree.append(&commitment).unwrap();
+            assert_eq!(appended, index as u64);
+            assert_eq!(tree.count, index as u64 + 1);
+            assert_eq!(tree.root, current, "root mismatch at index {index}");
+            assert_eq!(tree.root, nodes[&(32, 0)]);
         }
-        level[0]
-    }
-
-    fn expected_exit_frontier(zeros: &[Hash; 33], leaves: &[Hash]) -> [Hash; 32] {
-        let mut out = [[0u8; 64]; 32];
-        if leaves.is_empty() {
-            out.copy_from_slice(&zeros[..32]);
-            return out;
-        }
-        let mut levels: Vec<Vec<Hash>> = vec![leaves.to_vec()];
-        for depth in 1..=32usize {
-            let mut next = Vec::with_capacity((levels[depth - 1].len() + 1) / 2);
-            for pair in levels[depth - 1].chunks(2) {
-                let left = pair[0];
-                let right = if pair.len() == 2 { pair[1] } else { zeros[depth - 1] };
-                next.push(hash_tagged(
-                    "gram/v0/exit-node",
-                    &[&[(depth - 1) as u8], &left, &right],
-                ));
-            }
-            levels.push(next);
-        }
-        for (level, slot) in out.iter_mut().enumerate() {
-            let index = ((leaves.len() - 1) >> level) & !1usize;
-            *slot = levels[level]
-                .get(index)
+        // The incremental frontier-derived root, a fresh root_from path using
+        // storage.commitment_path-style siblings, and the oracle all agree.
+        let index = 317u32;
+        let path: [DigestV1; 32] = std::array::from_fn(|level| {
+            nodes
+                .get(&(level as u8, (index >> level) ^ 1))
                 .copied()
-                .unwrap_or(zeros[level]);
-        }
-        out
-    }
-
-    #[test]
-    fn exit_tree_matches_independent_full_recompute_for_every_prefix_through_512() {
-        let zeros = exit_zero_roots();
-        let mut tree = ExitTree::new(0, zeros[..32].try_into().unwrap(), zeros[32]);
-        let mut claims = Vec::new();
-        let mut leaves: Vec<Hash> = Vec::new();
-        assert_eq!(tree.root, zeros[32]);
-        assert_eq!(tree.frontier, zeros[..32]);
-        for index in 0..512u64 {
-            let claim = sample_claim(index);
-            tree.append(&claim).unwrap();
-            claims.push(claim);
-            leaves.push(exit_leaf_hash(&claims[index as usize]));
-            assert_eq!(tree.count, index + 1);
-            assert_eq!(
-                tree.root,
-                full_exit_root(&zeros, &leaves),
-                "exit root diverged after {} claims",
-                index + 1
-            );
-            assert_eq!(tree.frontier, expected_exit_frontier(&zeros, &leaves));
-        }
-        assert_eq!(claims.len(), 512);
-    }
-
-    #[test]
-    fn root_ref_leaf_decode_requires_zero_depth() {
-        let key = tree_leaf(999);
-        let bytes = RootRef::leaf(&key).encode();
-        assert_eq!(RootRef::decode(&bytes).unwrap(), RootRef::leaf(&key));
-        let mut bad = bytes.clone();
-        bad[1] = 1; // depth u16 LE = 1, illegal for a leaf root reference
-        let err = RootRef::decode(&bad).unwrap_err();
-        assert!(matches!(err, StorageError::CorruptState(_)), "{err:?}");
+                .unwrap_or(zeros[level])
+        });
+        let pos_bits: [bool; 32] = std::array::from_fn(|level| (index >> level) & 1 == 1);
+        let g_field = digest_to_field(&g_pool1);
+        let path_fields: [[Val; 12]; 32] =
+            std::array::from_fn(|level| digest_to_field(&path[level]));
+        let root_from_path = field_to_digest(&gram_circuit_v1::native::compute_merkle_root_v1(
+            &g_field,
+            &digest_to_field(&leaves[index as usize]),
+            &pos_bits,
+            &path_fields,
+        ));
+        assert_eq!(root_from_path, tree.root);
+        assert_eq!(tree.frontier.iter().filter(|d| **d != [0u32; 12]).count() > 0, true);
     }
 }

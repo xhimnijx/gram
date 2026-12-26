@@ -5,10 +5,10 @@ edition = "2021"
 publish = false
 
 [dependencies]
-gram-note = { path = "../core/gram-note" }
+gram-circuit-v1 = { path = "../gram-circuit-v1" }
 gram-pow = { path = "../gram-pow" }
-gram-tx = { path = "../core/gram-tx" }
 gram-types = { path = "../core/gram-types" }
+p3-field = "=0.8.0"
 redb = "=5.0.1"
 sha2 = "=0.10.9"
 
@@ -19,6 +19,16 @@ default = []
 test-utils = []
 
 [[test]]
-name = "phase_a2"
-path = "tests/phase_a2.rs"
+name = "v1_2_core"
+path = "tests/v1_2_core.rs"
+required-features = ["test-utils"]
+
+[[test]]
+name = "v1_2_real_proof"
+path = "tests/v1_2_real_proof.rs"
+required-features = ["test-utils"]
+
+[[test]]
+name = "v1_2_extra"
+path = "tests/v1_2_extra.rs"
 required-features = ["test-utils"]

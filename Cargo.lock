@@ -1362,10 +1362,10 @@ dependencies = [
 name = "gram-storage"
 version = "0.1.0"
 dependencies = [
- "gram-note",
+ "gram-circuit-v1",
  "gram-pow",
- "gram-tx",
  "gram-types",
+ "p3-field",
  "redb",
  "sha2",
 ]

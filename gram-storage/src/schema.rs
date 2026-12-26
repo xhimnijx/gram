@@ -5,24 +5,24 @@ use redb::TableDefinition;
 
 pub type BytesTable = TableDefinition<'static, &'static [u8], &'static [u8]>;
 
-pub const TABLE_META: BytesTable = TableDefinition::new("gram/v1/meta");
-pub const TABLE_HEADERS: BytesTable = TableDefinition::new("gram/v1/headers");
-pub const TABLE_BLOCKS: BytesTable = TableDefinition::new("gram/v1/blocks");
-pub const TABLE_WORK: BytesTable = TableDefinition::new("gram/v1/cumulative_work");
-pub const TABLE_COMMITMENT_LEAVES: BytesTable = TableDefinition::new("gram/v1/commitment_leaves");
-pub const TABLE_COMMITMENT_NODES: BytesTable = TableDefinition::new("gram/v1/commitment_nodes");
+pub const TABLE_META: BytesTable = TableDefinition::new("gram/v2/meta");
+pub const TABLE_HEADERS: BytesTable = TableDefinition::new("gram/v2/headers");
+pub const TABLE_BLOCKS: BytesTable = TableDefinition::new("gram/v2/blocks");
+pub const TABLE_WORK: BytesTable = TableDefinition::new("gram/v2/cumulative_work");
+pub const TABLE_COMMITMENT_LEAVES: BytesTable = TableDefinition::new("gram/v2/commitment_leaves");
+pub const TABLE_COMMITMENT_NODES: BytesTable = TableDefinition::new("gram/v2/commitment_nodes");
 pub const TABLE_COMMITMENT_FRONTIER: BytesTable =
-    TableDefinition::new("gram/v1/commitment_frontier");
-pub const TABLE_COMMITMENT_INDEX: BytesTable = TableDefinition::new("gram/v1/commitment_index");
-pub const TABLE_NULLIFIERS: BytesTable = TableDefinition::new("gram/v1/nullifiers");
-pub const TABLE_SMT_NODES: BytesTable = TableDefinition::new("gram/v1/smt_nodes");
-pub const TABLE_ANCHORS: BytesTable = TableDefinition::new("gram/v1/anchors");
-pub const TABLE_IMMATURE: BytesTable = TableDefinition::new("gram/v1/immature");
-pub const TABLE_EXIT_CLAIMS: BytesTable = TableDefinition::new("gram/v1/exit_claims");
+    TableDefinition::new("gram/v2/commitment_frontier");
+pub const TABLE_COMMITMENT_INDEX: BytesTable = TableDefinition::new("gram/v2/commitment_index");
+pub const TABLE_NULLIFIERS: BytesTable = TableDefinition::new("gram/v2/nullifiers");
+pub const TABLE_SMT_NODES: BytesTable = TableDefinition::new("gram/v2/smt_nodes");
+pub const TABLE_ANCHORS: BytesTable = TableDefinition::new("gram/v2/anchors");
+pub const TABLE_IMMATURE: BytesTable = TableDefinition::new("gram/v2/immature");
+pub const TABLE_EXIT_CLAIMS: BytesTable = TableDefinition::new("gram/v2/exit_claims");
 pub const TABLE_VERIFIED_PROOFS: BytesTable =
-    TableDefinition::new("gram/v1/verified_proofs");
-pub const TABLE_UNDO: BytesTable = TableDefinition::new("gram/v1/undo");
-pub const TABLE_REORG_JOURNAL: BytesTable = TableDefinition::new("gram/v1/reorg_journal");
+    TableDefinition::new("gram/v2/verified_proofs");
+pub const TABLE_UNDO: BytesTable = TableDefinition::new("gram/v2/undo");
+pub const TABLE_REORG_JOURNAL: BytesTable = TableDefinition::new("gram/v2/reorg_journal");
 
 /// Numeric ids are used inside `Pending`/`BeforeImage`; they are a stable part
 /// of the undo format (changing them is a schema version bump).

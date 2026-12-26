@@ -1,0 +1,16 @@
+[package]
+name = "gram-pow"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+argon2 = "=0.5.3"
+gram-note = { path = "../core/gram-note" }
+gram-types = { path = "../core/gram-types" }
+hex = "=0.4.3"
+num-bigint = "=0.4.8"
+sha2 = "=0.10.9"
+
+[dev-dependencies]
+hex = "=0.4.3"

@@ -21,6 +21,7 @@ members = [
     "gram-net",
     "gram-node",
     "gram-cli",
+    "gram-pow",
     "spec/vector-generator",
 ]
 

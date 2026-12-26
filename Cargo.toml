@@ -16,6 +16,11 @@ members = [
     "core/gram-crypto",
     "core/gram-wallet",
     "gram-zk-verifier",
+    "gram-consensus",
+    "gram-mempool",
+    "gram-net",
+    "gram-node",
+    "gram-cli",
     "spec/vector-generator",
 ]
 

@@ -1,0 +1,18 @@
+[package]
+name = "gram-net"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+getrandom = "=0.3.4"
+gram-codec = { path = "../core/gram-codec" }
+gram-consensus = { path = "../gram-consensus" }
+gram-crypto = { path = "../core/gram-crypto", default-features = false, features = ["ml-dsa"] }
+gram-mempool = { path = "../gram-mempool" }
+gram-state = { path = "../core/gram-state" }
+gram-tx = { path = "../core/gram-tx" }
+gram-types = { path = "../core/gram-types" }
+
+[dev-dependencies]
+gram-consensus = { path = "../gram-consensus" }

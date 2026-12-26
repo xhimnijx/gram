@@ -1,0 +1,10 @@
+[package]
+name = "gram-mempool"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+gram-state = { path = "../core/gram-state" }
+gram-tx = { path = "../core/gram-tx" }
+gram-types = { path = "../core/gram-types" }

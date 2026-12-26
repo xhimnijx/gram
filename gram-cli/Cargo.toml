@@ -1,0 +1,19 @@
+[package]
+name = "gram-cli"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "gram-cli"
+path = "src/main.rs"
+
+[dependencies]
+gram-consensus = { path = "../gram-consensus" }
+gram-crypto = { path = "../core/gram-crypto", default-features = false, features = ["ml-dsa"] }
+gram-node = { path = "../gram-node" }
+gram-state = { path = "../core/gram-state" }
+gram-types = { path = "../core/gram-types" }
+gram-wallet = { path = "../core/gram-wallet" }
+hex = "0.4"
+serde_json = "1.0"

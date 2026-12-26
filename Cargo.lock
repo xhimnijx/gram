@@ -1144,8 +1144,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
+name = "gram-cli"
+version = "0.1.0"
+dependencies = [
+ "gram-consensus",
+ "gram-crypto",
+ "gram-node",
+ "gram-state",
+ "gram-types",
+ "gram-wallet",
+ "hex",
+ "serde_json",
+]
+
+[[package]]
 name = "gram-codec"
 version = "0.1.0"
+
+[[package]]
+name = "gram-consensus"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "gram-codec",
+ "gram-crypto",
+ "gram-tx",
+ "gram-types",
+ "hex",
+]
 
 [[package]]
 name = "gram-crypto"
@@ -1160,6 +1186,47 @@ dependencies = [
  "libcrux-ml-kem",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "gram-mempool"
+version = "0.1.0"
+dependencies = [
+ "gram-state",
+ "gram-tx",
+ "gram-types",
+]
+
+[[package]]
+name = "gram-net"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "gram-codec",
+ "gram-consensus",
+ "gram-crypto",
+ "gram-mempool",
+ "gram-state",
+ "gram-tx",
+ "gram-types",
+]
+
+[[package]]
+name = "gram-node"
+version = "0.1.0"
+dependencies = [
+ "gram-codec",
+ "gram-consensus",
+ "gram-crypto",
+ "gram-mempool",
+ "gram-net",
+ "gram-note",
+ "gram-state",
+ "gram-tx",
+ "gram-types",
+ "gram-wallet",
+ "gram-zk-verifier",
+ "hex",
 ]
 
 [[package]]

@@ -2361,6 +2361,38 @@ fn begin_reorg_requires_strictly_better_work_and_a_non_ancestor_target() {
     assert!(st.journal().unwrap().is_none());
     assert_eq!(st.tip().unwrap(), tip_before);
     assert_eq!(st.state().unwrap(), state_before);
+
+    // Equal work with a lexicographically *smaller* target id is the canonical
+    // Spec §3.5 winner and must switch tips cleanly. Build a fully valid
+    // competing two-block branch from the same height-1 common ancestor by
+    // replaying it in an independent database with the same timestamps and
+    // therefore the same per-block ASERT targets.
+    let db_alt = TempDb::new("reorg-equal-smaller");
+    let mut other = init_relaxed(&db_alt);
+    connect(&mut other, &canonical[0]);
+    let alt2 = seal_plain(&other, GENESIS_TIME + 240, 50_002);
+    connect(&mut other, &alt2);
+    let mut smaller = None;
+    for salt in 50_003..50_100u64 {
+        let candidate = seal_plain(&other, GENESIS_TIME + 360, salt);
+        if candidate.header.block_id() < from_tip {
+            smaller = Some(candidate);
+            break;
+        }
+    }
+    let alt3 = smaller.expect("find a smaller-id equal-work target tip");
+    connect(&mut other, &alt3);
+    let alt2_id = st.store_block(&alt2, &AcceptAll).unwrap();
+    assert_eq!(alt3.header.parent_block_id, alt2_id);
+    let alt_tip = st.store_block(&alt3, &AcceptAll).unwrap();
+    assert!(alt_tip < from_tip, "equal-work target id must be smaller");
+    assert_ne!(alt_tip, from_tip);
+    st.begin_reorg(common, alt_tip).unwrap();
+    assert!(st.journal().unwrap().is_some());
+    st.resume_reorg().unwrap();
+    assert_eq!(st.tip().unwrap().block_id, alt_tip);
+    assert_eq!(st.state().unwrap(), other.state().unwrap());
+    assert!(st.journal().unwrap().is_none());
 }
 
 struct AcceptTwoProofs;

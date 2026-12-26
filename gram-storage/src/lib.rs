@@ -904,9 +904,9 @@ impl Storage {
                 .map_err(|error| StorageError::InvalidInput(format!("target block work: {error}")))?;
             target_work = add_work(&target_work, &delta);
         }
-        if !work_strictly_greater(&target_work, &state.work) {
+        if !gram_pow::better_work(&target_work, &target_tip, &state.work, &from_tip) {
             return Err(StorageError::InvalidInput(
-                "reorg target cumulative work is not strictly greater than the current tip work"
+                "reorg target is not a better chain under Spec §3.5 cumulative-work tie-break"
                     .into(),
             ));
         }
@@ -2641,17 +2641,6 @@ fn poison_abort_error(journal: &ReorgJournal, reason: &str) -> StorageError {
         &journal.from_tip[..8],
         &journal.common_ancestor[..8],
     ))
-}
-
-/// Strict greater-than on little-endian u256 bytes.  Ties (even when the
-/// target block id sorts after the current tip id) are not a better chain.
-fn work_strictly_greater(a: &U256Bytes, b: &U256Bytes) -> bool {
-    for index in (0..32).rev() {
-        if a[index] != b[index] {
-            return a[index] > b[index];
-        }
-    }
-    false
 }
 
 fn is_ancestor<R: KvRead + ?Sized>(

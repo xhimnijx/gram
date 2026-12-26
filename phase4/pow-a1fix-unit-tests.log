@@ -1,0 +1,32 @@
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+   Compiling gram-pow v0.1.0 (/home/gram/gram/gram-pow)
+    Finished `test` profile [optimized + debuginfo] target(s) in 16.77s
+     Running unittests src/lib.rs (target/debug/deps/gram_pow-c01a7a93937ae962)
+
+running 15 tests
+test tests::coinbase_rejects_duplicate_commitments_and_height_zero ... ok
+test tests::emission_and_tail_are_exact ... ok
+test tests::coinbase_public_openings_must_sum_and_match_commitments ... ok
+test tests::chain_id_has_no_validator_inputs_and_pool_context_is_distinct ... ok
+test tests::coinbase_canonical_codec_and_coinbase_id ... ok
+test tests::asert_rev1_vectors_and_block1_anchor ... ok
+test tests::genesis_validator_and_builder_have_pinned_fields ... ok
+test tests::header_is_exactly_316_bytes_and_roundtrips ... ok
+test tests::mtp_is_not_a_future_cap_and_local_time_is_wall_clock_only ... ok
+test tests::exit_ciphertext_crypto_binds_openings_and_kind_without_guest_change ... ok
+test tests::tx_root_domains_and_empty_are_deterministic ... ok
+test tests::work_is_floor_and_accumulator_saturates ... ok
+test tests::tx_root_matches_independent_nonrecursive_reference_for_0_through_16_leaves ... ok
+test tests::rfc9106_argon2d_v13_official_kat ... ok
+test tests::normative_argon2d_profile_is_deterministic_and_g_domain_bound ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
+
+   Doc-tests gram_pow
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

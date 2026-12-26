@@ -1,0 +1,344 @@
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+   Compiling gram-phase1-methods v0.1.0 (/home/gram/gram/methods)
+   Compiling gram-pow v0.1.0 (/home/gram/gram/gram-pow)
+   Compiling gram-phase1 v0.1.0 (/home/gram/gram)
+    Finished `test` profile [optimized + debuginfo] target(s) in 25.18s
+     Running unittests src/main.rs (target/debug/deps/gram_cli-9447a0312486c842)
+
+running 5 tests
+test tests::flags_parse_strictly_and_status_reports_the_pinned_boundary ... ok
+test tests::view_and_scan_index_arithmetic_is_checked_and_bounded_to_64_addresses ... ok
+test tests::wallet_and_view_derive_the_same_public_address_without_spend_secret ... ok
+test tests::genesis_output_is_deterministic_four_validator_and_domain_separated ... ok
+test tests::scan_cli_recovers_value_and_rejects_another_seed_as_not_mine ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.55s
+
+     Running unittests src/lib.rs (target/debug/deps/gram_codec-62e54200c77bed76)
+
+running 3 tests
+test tests::malformed_values_are_rejected_without_alternatives ... ok
+test tests::encoder_length_is_not_a_choice ... ok
+test tests::primitive_roundtrip_is_exact ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src/lib.rs (target/debug/deps/gram_consensus-0af9d4be4de11147)
+
+running 16 tests
+test block::tests::genesis_hash_is_separate_from_chain_id_and_depends_on_state_root ... ok
+test block::tests::block_rejects_trailing_bytes_bad_version_root_count_and_oversize ... ok
+test block::tests::block_roundtrips_and_commits_full_transaction_bytes ... ok
+test engine::tests::message_wire_roundtrips_and_rejects_unknown_tags ... ok
+test engine::tests::future_round_votes_beyond_the_lookahead_window_are_not_buffered ... ok
+test engine::tests::certificate_requires_three_distinct_ordered_precommits ... ok
+test engine::tests::proposal_with_unproven_valid_round_does_not_unlock ... ok
+test engine::tests::pending_commit_survives_timeouts_and_round_skips_until_its_block_arrives ... ok
+test vote::tests::ml_dsa_votes_verify_and_tamper_is_rejected ... ok
+test vote::tests::vote_digest_is_canonical_domain_separated_and_binds_every_field ... ok
+test vote::tests::vote_wire_rejects_unknown_tags_versions_and_trailing_bytes ... ok
+test vote::tests::proposal_context_is_distinct_from_vote_context_and_roundtrips ... ok
+test engine::tests::proposer_rejects_a_conflicting_block_and_reproposes_locked_block_with_valid_round ... ok
+test engine::tests::current_round_polka_replaces_an_older_lock_and_updates_valid_round ... ok
+test engine::tests::future_round_votes_are_verified_bounded_and_skip_at_f_plus_one ... ok
+test engine::tests::valid_round_reproposal_lets_a_locked_proposer_prevote_the_polka_block ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.15s
+
+     Running unittests src/lib.rs (target/debug/deps/gram_crypto-2d8134953ba3aafd)
+
+running 3 tests
+test secret_hygiene::key_pairs_redact_debug_and_implement_zeroization ... ok
+test fips_kats::official_acvp_ml_kem_1024_keygen_encapsulate_decapsulate ... ok
+test fips_kats::official_acvp_ml_dsa_87_keygen_siggen_sigver ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+     Running unittests src/lib.rs (target/debug/deps/gram_mempool-f79e9d16422c0a63)
+
+running 15 tests
+test rate::tests::bucket_count_is_bounded_and_deterministic ... ok
+test rate::tests::bucket_exhaustion_refill_and_source_isolation ... ok
+test tests::queue_bound_is_enforced_before_verification ... ok
+test tests::cheap_checks_reject_wrong_chain_fee_proof_expiry_anchor_and_spent ... ok
+test tests::accepted_effect_conflicts_are_rejected_before_queueing ... ok
+test tests::raw_path_enforces_bound_and_canonical_decode_before_queueing ... ok
+test tests::rate_limit_is_charged_before_new_work_and_refills_by_logical_tick ... ok
+test tests::rejected_proof_is_removed_without_reservations_or_queue_orphans ... ok
+test tests::prune_after_block_removes_committed_and_expired_entries_and_scrubs_queue ... ok
+test tests::structural_admission_dedup_and_worker_acceptance ... ok
+test tests::remove_entry_and_finish_job_scrub_every_queue_occurrence ... ok
+test tests::synchronous_and_raw_verify_paths_leave_no_queue_orphans ... ok
+test tests::unverified_conflicts_are_not_reserved_until_atomic_verified_promotion ... ok
+test tests::unverified_queue_never_evicts_or_reserves_the_accepted_pool ... ok
+test tests::verified_eviction_requires_a_strictly_higher_fee ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running unittests src/lib.rs (target/debug/deps/gram_net-1485987650b0a894)
+
+running 7 tests
+test tests::frame_decoder_handles_fragmentation_coalescing_and_multiple_frames ... ok
+test tests::frame_decoder_rejects_zero_oversize_incomplete_and_eof_truncation ... ok
+test tests::anonymous_submission_rejects_oversize_and_malformed_frames_before_verification ... ok
+test tests::anonymous_submission_edge_forwards_only_verified_raw_transaction ... ok
+test tests::validator_envelope_digest_binds_chain_id_and_sequence ... ok
+test tests::validator_frames_are_authenticated_and_bound_to_sender_and_payload ... ok
+test tests::validator_session_rejects_cross_chain_and_replayed_sequences ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.68s
+
+     Running unittests src/lib.rs (target/debug/deps/gram_node-041e3bc0c1794f3c)
+
+running 2 tests
+test tests::node_verifier_enforces_exact_statement_and_proof_lengths ... ok
+test tests::pinned_guest_id_and_mock_boundary_are_fixed ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/phase4_consensus.rs (target/debug/deps/phase4_consensus-8e019029d2e0ca27)
+
+running 5 tests
+test duplicate_validated_proposal_skips_state_clone_and_verifier ... ok
+test node_future_round_votes_skip_and_finalize_the_locked_block ... ok
+test pending_commit_survives_timeouts_until_matching_block_is_proposed ... ok
+test locked_proposer_reproposes_locked_block_with_valid_round ... ok
+test four_node_phase4_consensus_mempool_network_and_wallet_end_to_end ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.95s
+
+     Running unittests src/lib.rs (target/debug/deps/gram_note-d2b1447f51d084fa)
+
+running 3 tests
+test tests::dummy_is_value_zero_only_and_keeps_nullifier_distribution ... ok
+test tests::address_commitment_and_nullifier_bind_all_parts ... ok
+test tests::tree_is_append_only_and_paths_recompute_roots ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/main.rs (target/debug/deps/gram_phase1-7b93ba8a3b50a42b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/debug/deps/gram_phase1_methods-87bc2ac7b9d3f267)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/debug/deps/gram_phase1_relation-cf953bd542fefe26)
+
+running 1 test
+test tests::encoding_roundtrip ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/debug/deps/gram_pow-46770366277f22ec)
+
+running 15 tests
+test tests::emission_and_tail_are_exact ... ok
+test tests::coinbase_rejects_duplicate_commitments_and_height_zero ... ok
+test tests::coinbase_public_openings_must_sum_and_match_commitments ... ok
+test tests::chain_id_has_no_validator_inputs_and_pool_context_is_distinct ... ok
+test tests::coinbase_canonical_codec_and_coinbase_id ... ok
+test tests::asert_rev1_vectors_and_block1_anchor ... ok
+test tests::genesis_validator_and_builder_have_pinned_fields ... ok
+test tests::header_is_exactly_316_bytes_and_roundtrips ... ok
+test tests::mtp_is_not_a_future_cap_and_local_time_is_wall_clock_only ... ok
+test tests::exit_ciphertext_crypto_binds_openings_and_kind_without_guest_change ... ok
+test tests::tx_root_domains_and_empty_are_deterministic ... ok
+test tests::work_is_floor_and_accumulator_saturates ... ok
+test tests::tx_root_matches_independent_nonrecursive_reference_for_0_through_16_leaves ... ok
+test tests::rfc9106_argon2d_v13_official_kat ... ok
+test tests::normative_argon2d_profile_is_deterministic_and_g_domain_bound ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.39s
+
+     Running unittests src/lib.rs (target/debug/deps/gram_state-1298aaae07d7db2a)
+
+running 6 tests
+test tests::genesis_chain_id_is_independent_of_allocations ... ok
+test tests::fee_expiry_inclusive_anchor_and_supply_invariant ... ok
+test tests::maximum_fee_is_inclusive_when_supply_can_pay_it ... ok
+test tests::cumulative_overlay_rejects_duplicate_spend_or_commit_in_a_block ... ok
+test tests::zero_fee_above_max_and_supply_underflow_reject_atomically ... ok
+test tests::anchor_window_clamps_at_genesis_and_retains_exactly_2000_heights ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.32s
+
+     Running unittests src/lib.rs (target/debug/deps/gram_tx-84fbb8b920a3124e)
+
+running 5 tests
+test tests::codec_roundtrip_is_canonical ... ok
+test tests::mock_is_test_only_and_rejects_wrong_inputs ... ok
+test tests::txid_is_independent_of_proof_bytes_and_statement_is_proof_free ... ok
+test tests::statement_is_exact_layout_and_length ... ok
+test tests::deterministic_roundtrip_property_over_256_generated_transactions ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+     Running unittests src/lib.rs (target/debug/deps/gram_types-bc32ef7e57920286)
+
+running 2 tests
+test tests::statement_domain_framing_is_the_exact_v0_byte_layout ... ok
+test tests::chain_id_is_domain_separated_and_pre_state_only ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/main.rs (target/debug/deps/gram_vectors-cf0d7e26ada2be0d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/gram_wallet-2898a8cf101a1f00)
+
+running 9 tests
+test tests::hkdf_key_derivation_is_deterministic_and_domain_separated ... ok
+test tests::encryption_roundtrip_scanning_and_shared_scanning_key ... ok
+test tests::fresh_dummy_input_and_output_are_valid_fresh_and_zero_valued ... ok
+test tests::secret_bearing_types_redact_debug_and_implement_zeroization ... ok
+test tests::address_mismatch_and_unknown_address_collapse_to_uniform_not_mine ... ok
+test tests::view_key_decrypts_and_nullifies_but_excludes_spend_secret ... ok
+test tests::ciphertext_tampering_and_lengths_fail_cleanly ... ok
+test tests::padding_validation_is_bitwise_and_checks_every_byte ... ok
+test tests::authenticated_malformed_notes_collapse_to_uniform_not_mine ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.80s
+
+     Running unittests src/bin/scan_bench.rs (target/debug/deps/scan_bench-0fa94e2b44be81b5)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/gram_zk_verifier-9926a1ad708b3299)
+
+running 8 tests
+test canonical::tests::empty_input_is_rejected_as_wrong_canonical_length ... ok
+test canonical::tests::canonical_proof_size_is_exactly_223007_bytes ... ok
+test canonical::tests::in_memory_unreduced_fields_are_rejected_by_validate_shape ... ok
+test claim::tests::claim_digest_binds_exact_image_and_statement_bytes ... ok
+test claim::tests::claim_digest_binds_statement_length ... ok
+test claim::tests::pinned_rv32im_tag_helpers_still_compile ... ok
+test merkle::tests::unreduced_leaf_or_sibling_never_reaches_hash_pair ... ok
+test canonical::tests::unreduced_control_id_and_siblings_are_rejected_before_stark_verify ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running unittests src/main.rs (target/debug/deps/gram_zk_verifier-e009e0725e8477f4)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/verifier.rs (target/debug/deps/verifier-94087ba3c7b9d6f2)
+
+running 10 tests
+test canonical_decoder_rejects_raw_fixture_codec_bytes ... ok
+test in_memory_public_field_shape_changes_cannot_bypass_validation ... ok
+test canonical_wire_layout_is_exactly_the_documented_grammar ... ok
+test pinned_profile_constants_match_upstream_and_canonical_spec ... ok
+test genuine_fixtures_report_exact_canonical_size ... ok
+test noncanonical_lengths_versions_profiles_and_indices_are_rejected ... ok
+test wrong_image_and_statement_bytes_are_rejected_by_claim_binding ... ok
+test both_genuine_v3_2_0_fixtures_convert_and_verify_as_canonical_proofs ... ok
+test mutating_every_header_or_tail_byte_is_rejected ... ok
+test representative_seal_word_mutations_are_rejected_by_stark_verification ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 26.04s
+
+   Doc-tests gram_codec
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests gram_consensus
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests gram_crypto
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests gram_mempool
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests gram_net
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests gram_node
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests gram_note
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests gram_phase1_methods
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests gram_phase1_relation
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests gram_pow
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests gram_state
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests gram_tx
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests gram_types
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests gram_wallet
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests gram_zk_verifier
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

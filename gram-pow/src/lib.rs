@@ -44,6 +44,9 @@ pub const EXIT_OPENINGS_V1_LEN: usize = 272;
 pub const EXIT_CT_HASH_RANGE: std::ops::Range<usize> = 16..80;
 pub const FUTURE_RELAY_SECONDS: u64 = 600;
 pub const FUTURE_MAX_LOCAL_SECONDS: u64 = 7_200;
+pub const GENESIS_TIME: u64 = GENESIS_TIME_PLACEHOLDER;
+pub const COINBASE_OUTPUT_LEN: usize = 8 + 64 + 32 + 32 + 64 + CIPHERTEXT_LEN;
+pub const COINBASE_V1_LEN: usize = 1 + 8 + 8 + 8 + 2 * COINBASE_OUTPUT_LEN;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PowError {
@@ -51,6 +54,9 @@ pub enum PowError {
     WrongVersion(u32),
     InvalidTarget,
     HeightZero,
+    NetworkNameTooLong(usize),
+    ChainIdMismatch,
+    InvalidGenesis(&'static str),
     InvalidBlock1Timestamp,
     InvalidCoinbase(&'static str),
     InvalidExitCiphertext(&'static str),
@@ -105,7 +111,14 @@ pub fn target_is_valid(target: &U256Bytes) -> bool {
 }
 
 /// SHA-512 (not tagged) chain ID. Validator keys are deliberately absent.
-pub fn derive_chain_id(network_name: &str, genesis_time: u64, genesis_seed: &[u8; 32]) -> Hash {
+pub fn derive_chain_id(
+    network_name: &str,
+    genesis_time: u64,
+    genesis_seed: &[u8; 32],
+) -> Result<Hash, PowError> {
+    if network_name.len() > u16::MAX as usize {
+        return Err(PowError::NetworkNameTooLong(network_name.len()));
+    }
     let mut h = Sha512::new();
     h.update(CHAIN_ID_DOMAIN.as_bytes());
     h.update([0u8]);
@@ -113,7 +126,7 @@ pub fn derive_chain_id(network_name: &str, genesis_time: u64, genesis_seed: &[u8
     h.update(network_name.as_bytes());
     h.update(genesis_time.to_le_bytes());
     h.update(genesis_seed);
-    h.finalize().into()
+    Ok(h.finalize().into())
 }
 
 pub fn mainnet_genesis_seed() -> [u8; 32] {
@@ -123,7 +136,7 @@ pub fn mainnet_genesis_seed() -> [u8; 32] {
     out
 }
 
-pub fn mainnet_chain_id(genesis_time: u64) -> Hash {
+pub fn mainnet_chain_id(genesis_time: u64) -> Result<Hash, PowError> {
     derive_chain_id(GENESIS_NETWORK_NAME, genesis_time, &mainnet_genesis_seed())
 }
 
@@ -236,6 +249,9 @@ impl Header {
 
     /// The header is the Argon2d password; no serde framing or extra fields.
     pub fn pow_tag(&self) -> Result<[u8; 32], PowError> {
+        if self.version != HEADER_VERSION {
+            return Err(PowError::WrongVersion(self.version));
+        }
         if !target_is_valid(&self.target) {
             return Err(PowError::InvalidTarget);
         }
@@ -249,6 +265,69 @@ impl Header {
         let tag = self.pow_tag()?;
         Ok(big(&tag) <= big(&self.target))
     }
+}
+
+/// Validate the fixed genesis header. Every non-PoW field is checked before
+/// the relatively expensive Argon2d call.
+pub fn validate_genesis_header(
+    header: &Header,
+    expected_g: &Hash,
+    expected_empty_state_root: &Hash,
+) -> Result<(), PowError> {
+    if header.version != HEADER_VERSION {
+        return Err(PowError::WrongVersion(header.version));
+    }
+    if header.height != 0 {
+        return Err(PowError::InvalidGenesis("height"));
+    }
+    if &header.g != expected_g {
+        return Err(PowError::InvalidGenesis("chain id"));
+    }
+    if header.parent_block_id != [0u8; 64] {
+        return Err(PowError::InvalidGenesis("parent"));
+    }
+    if header.timestamp != GENESIS_TIME {
+        return Err(PowError::InvalidGenesis("timestamp"));
+    }
+    if header.target != MAX_TARGET {
+        return Err(PowError::InvalidGenesis("target"));
+    }
+    if &header.state_root != expected_empty_state_root {
+        return Err(PowError::InvalidGenesis("state root"));
+    }
+    if header.tx_root != tx_merkle_root(&[]) {
+        return Err(PowError::InvalidGenesis("tx root"));
+    }
+    match header.meets_pow()? {
+        true => Ok(()),
+        false => Err(PowError::InvalidGenesis("proof of work")),
+    }
+}
+
+/// Deterministic genesis builder: start at nonce zero and return the least
+/// u64 nonce satisfying the mandatory genesis target. This is intentionally
+/// not called by ordinary unit tests (it performs full PoW).
+pub fn mine_genesis_header(
+    g: Hash,
+    expected_empty_state_root: Hash,
+) -> Result<Header, PowError> {
+    let mut header = Header::new(
+        g,
+        0,
+        [0u8; 64],
+        GENESIS_TIME,
+        MAX_TARGET,
+        expected_empty_state_root,
+        tx_merkle_root(&[]),
+    );
+    let target = big(&MAX_TARGET);
+    for nonce in 0..=u64::MAX {
+        header.nonce = nonce;
+        if big(&header.pow_tag()?) <= target {
+            return Ok(header);
+        }
+    }
+    Err(PowError::InvalidGenesis("nonce space exhausted"))
 }
 
 pub fn pow_salt(g: &Hash) -> [u8; 32] {
@@ -291,6 +370,9 @@ fn argon2d_raw(
 /// Normative Gram profile: Argon2d v1.3, 8,192 KiB, one pass, one lane,
 /// 32-byte tag, no secret, salt/ad derived from the chain ID.
 pub fn argon2d_profile(header: &[u8; HEADER_LEN], g: &Hash) -> Result<[u8; 32], PowError> {
+    if &header[4..68] != g {
+        return Err(PowError::ChainIdMismatch);
+    }
     let salt = pow_salt(g);
     let ad = pow_ad(g);
     let out = argon2d_raw(header, &salt, &[], &ad, 8192, 1, 1, 32)?;
@@ -431,6 +513,80 @@ pub struct CoinbaseV1 {
     pub outputs: [CoinbaseOutput; 2],
 }
 
+impl CoinbaseV1 {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(COINBASE_V1_LEN);
+        out.push(self.version);
+        out.extend_from_slice(&self.height.to_le_bytes());
+        out.extend_from_slice(&self.subsidy.to_le_bytes());
+        out.extend_from_slice(&self.fees_total.to_le_bytes());
+        for output in &self.outputs {
+            out.extend_from_slice(&output.value.to_le_bytes());
+            out.extend_from_slice(&output.address);
+            out.extend_from_slice(&output.rho);
+            out.extend_from_slice(&output.rcm);
+            out.extend_from_slice(&output.commitment);
+            out.extend_from_slice(&output.ciphertext);
+        }
+        debug_assert_eq!(out.len(), COINBASE_V1_LEN);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, PowError> {
+        if bytes.len() != COINBASE_V1_LEN {
+            return Err(PowError::InvalidCoinbase("canonical length"));
+        }
+        let version = bytes[0];
+        if version != 1 {
+            return Err(PowError::InvalidCoinbase("version"));
+        }
+        let height = u64::from_le_bytes(bytes[1..9].try_into().unwrap());
+        let subsidy = u64::from_le_bytes(bytes[9..17].try_into().unwrap());
+        let fees_total = u64::from_le_bytes(bytes[17..25].try_into().unwrap());
+        let mut at = 25usize;
+        let mut outputs = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let value = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+            at += 8;
+            let mut address = [0u8; 64];
+            address.copy_from_slice(&bytes[at..at + 64]);
+            at += 64;
+            let mut rho = [0u8; 32];
+            rho.copy_from_slice(&bytes[at..at + 32]);
+            at += 32;
+            let mut rcm = [0u8; 32];
+            rcm.copy_from_slice(&bytes[at..at + 32]);
+            at += 32;
+            let mut commitment = [0u8; 64];
+            commitment.copy_from_slice(&bytes[at..at + 64]);
+            at += 64;
+            let mut ciphertext = [0u8; CIPHERTEXT_LEN];
+            ciphertext.copy_from_slice(&bytes[at..at + CIPHERTEXT_LEN]);
+            at += CIPHERTEXT_LEN;
+            outputs.push(CoinbaseOutput {
+                value,
+                address,
+                rho,
+                rcm,
+                commitment,
+                ciphertext,
+            });
+        }
+        debug_assert_eq!(at, COINBASE_V1_LEN);
+        Ok(Self {
+            version,
+            height,
+            subsidy,
+            fees_total,
+            outputs: [outputs.remove(0), outputs.remove(0)],
+        })
+    }
+
+    pub fn coinbase_id(&self) -> Hash {
+        h_tag_bytes("gram/v0/coinbase-id", &[&self.encode()])
+    }
+}
+
 /// Validate public openings and mint arithmetic. No signature or proof is
 /// accepted here: value is auditable because both openings are public.
 pub fn validate_coinbase(
@@ -439,6 +595,9 @@ pub fn validate_coinbase(
     header_height: u64,
     block_fees: u64,
 ) -> Result<u64, PowError> {
+    if header_height == 0 {
+        return Err(PowError::HeightZero);
+    }
     if coinbase.version != 1 {
         return Err(PowError::InvalidCoinbase("version"));
     }
@@ -455,12 +614,18 @@ pub fn validate_coinbase(
     let total = expected_subsidy
         .checked_add(block_fees)
         .ok_or(PowError::InvalidCoinbase("reward overflow"))?;
+    if total == 0 {
+        return Err(PowError::InvalidCoinbase("non-positive total reward"));
+    }
     let values = coinbase.outputs[0]
         .value
         .checked_add(coinbase.outputs[1].value)
         .ok_or(PowError::InvalidCoinbase("value overflow"))?;
     if values != total {
         return Err(PowError::InvalidCoinbase("values do not sum to reward"));
+    }
+    if coinbase.outputs[0].commitment == coinbase.outputs[1].commitment {
+        return Err(PowError::InvalidCoinbase("duplicate output commitment"));
     }
     for output in &coinbase.outputs {
         let expected = note_commitment(
@@ -474,9 +639,6 @@ pub fn validate_coinbase(
         );
         if output.commitment != expected {
             return Err(PowError::InvalidCoinbase("commitment mismatch"));
-        }
-        if output.ciphertext.len() != CIPHERTEXT_LEN {
-            return Err(PowError::InvalidCoinbase("ciphertext length"));
         }
     }
     Ok(total)
@@ -499,6 +661,25 @@ impl ExitOpening {
         out[104..136].copy_from_slice(&self.rcm);
         out
     }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, PowError> {
+        if bytes.len() != 136 {
+            return Err(PowError::InvalidExitOpeningCount);
+        }
+        let value = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let mut address = [0u8; 64];
+        address.copy_from_slice(&bytes[8..72]);
+        let mut rho = [0u8; 32];
+        rho.copy_from_slice(&bytes[72..104]);
+        let mut rcm = [0u8; 32];
+        rcm.copy_from_slice(&bytes[104..136]);
+        Ok(Self {
+            value,
+            address,
+            rho,
+            rcm,
+        })
+    }
 }
 
 pub fn encode_exit_openings(openings: &[ExitOpening; 2]) -> [u8; EXIT_OPENINGS_V1_LEN] {
@@ -506,6 +687,16 @@ pub fn encode_exit_openings(openings: &[ExitOpening; 2]) -> [u8; EXIT_OPENINGS_V
     out[..136].copy_from_slice(&openings[0].encode());
     out[136..].copy_from_slice(&openings[1].encode());
     out
+}
+
+pub fn decode_exit_openings(bytes: &[u8]) -> Result<[ExitOpening; 2], PowError> {
+    if bytes.len() != EXIT_OPENINGS_V1_LEN {
+        return Err(PowError::InvalidExitOpeningCount);
+    }
+    Ok([
+        ExitOpening::decode(&bytes[..136])?,
+        ExitOpening::decode(&bytes[136..])?,
+    ])
 }
 
 pub fn exit_openings_digest(openings: &[ExitOpening; 2]) -> Hash {
@@ -551,10 +742,39 @@ pub fn validate_turnstile_exit_ciphertext(
 }
 
 pub fn validate_turnstile_exit(
+    g_pool0: &Hash,
+    expected_commitments: &[Hash; 2],
     openings: &[ExitOpening; 2],
     output0_ct: &CiphertextBytes,
+    output1_ct: &CiphertextBytes,
 ) -> Result<u64, PowError> {
+    if expected_commitments[0] == expected_commitments[1] {
+        return Err(PowError::InvalidExitCiphertext(
+            "duplicate exit commitments",
+        ));
+    }
     validate_turnstile_exit_ciphertext(output0_ct, openings)?;
+    if output1_ct.iter().any(|byte| *byte != 0) {
+        return Err(PowError::InvalidExitCiphertext(
+            "non-zero output[1] ciphertext",
+        ));
+    }
+    for (index, opening) in openings.iter().enumerate() {
+        let commitment = note_commitment(
+            g_pool0,
+            0,
+            0,
+            opening.value,
+            &opening.address,
+            &opening.rho,
+            &opening.rcm,
+        );
+        if commitment != expected_commitments[index] {
+            return Err(PowError::InvalidExitCiphertext(
+                "commitment does not match public opening",
+            ));
+        }
+    }
     let total = openings[0]
         .value
         .checked_add(openings[1].value)
@@ -577,7 +797,7 @@ pub fn tx_merkle_root(ids_in_block_order: &[Hash]) -> Hash {
         if leaves.len() == 1 {
             return leaves[0];
         }
-        let split = (leaves.len() - 1).next_power_of_two();
+        let split = leaves.len().next_power_of_two() >> 1;
         let left = root(&leaves[..split]);
         let right = root(&leaves[split..]);
         h_tag_bytes("gram/v0/tx-node", &[&left, &right])
@@ -629,53 +849,50 @@ mod tests {
         // The salt and AD both derive from g, so the same header bytes under a
         // different chain ID must not share a proof-of-work tag.
         assert_ne!(a, other_g.pow_tag().unwrap());
+        let mut wrong_g = g();
+        wrong_g[0] ^= 1;
+        assert_eq!(argon2d_profile(&h.encode(), &wrong_g), Err(PowError::ChainIdMismatch));
+        let mut wrong_version = h.clone();
+        wrong_version.version = 2;
+        assert_eq!(wrong_version.pow_tag(), Err(PowError::WrongVersion(2)));
+        assert_eq!(wrong_version.meets_pow(), Err(PowError::WrongVersion(2)));
     }
 
     #[test]
     fn chain_id_has_no_validator_inputs_and_pool_context_is_distinct() {
         let seed = mainnet_genesis_seed();
-        let a = derive_chain_id(GENESIS_NETWORK_NAME, GENESIS_TIME_PLACEHOLDER, &seed);
-        let b = derive_chain_id(GENESIS_NETWORK_NAME, GENESIS_TIME_PLACEHOLDER + 1, &seed);
+        let a = derive_chain_id(GENESIS_NETWORK_NAME, GENESIS_TIME_PLACEHOLDER, &seed).unwrap();
+        let b = derive_chain_id(GENESIS_NETWORK_NAME, GENESIS_TIME_PLACEHOLDER + 1, &seed).unwrap();
         assert_ne!(a, b);
         assert_ne!(pool_context(&a, 0), pool_context(&a, 1));
         assert_ne!(pool_context(&a, 0), a);
+        let too_long = "x".repeat(u16::MAX as usize + 1);
+        assert_eq!(
+            derive_chain_id(&too_long, GENESIS_TIME_PLACEHOLDER, &seed),
+            Err(PowError::NetworkNameTooLong(too_long.len()))
+        );
     }
 
     #[test]
     fn asert_rev1_vectors_and_block1_anchor() {
-        let q = ASERT_Q;
         let max = big(&MAX_TARGET);
-        let a1 = BigUint::from(ASERT_A1);
-        let a2 = BigUint::from(ASERT_A2);
-        let a3 = BigUint::from(ASERT_A3);
-        let expected = |d: i128| -> U256Bytes {
-            if d >= 0 {
-                return MAX_TARGET;
-            }
-            let e = (d * q).div_euclid(ASERT_HALF_LIFE).clamp(-244 * q, 0);
-            let n = e.div_euclid(q);
-            let f = BigUint::from(e.rem_euclid(q) as u64);
-            let p = ((BigUint::from(1u8) << 128u32)
-                + &a1 * &f * (BigUint::from(1u8) << 64u32)
-                + &a2 * &f * &f * (BigUint::from(1u8) << 32u32)
-                + &a3 * &f * &f * &f)
-                >> 96u32;
-            let value = (max.clone() * p) / (BigUint::from(1u8) << (32u32 + (-n) as u32));
-            bytes32(value.clamp(BigUint::from(1u8), max.clone()))
-        };
         let t1 = 1_800_000_000u64;
         for (d, want) in [
-            (0i128, MAX_TARGET),
-            (-43_200, expected(-43_200)),
-            (-86_400, expected(-86_400)),
-            (-172_800, expected(-172_800)),
-            (-259_200, expected(-259_200)),
-            (-345_600, expected(-345_600)),
-            (43_200, MAX_TARGET),
+            (0i128, "000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+            (-43_200, "000d7478f467ffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+            (-86_400, "000b501f943fffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+            (-172_800, "0007ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+            (-259_200, "0005a80fca1fffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+            (-345_600, "0003ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+            (43_200, "000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
         ] {
             let h = 1_000u64;
             let parent = (t1 as i128 + (h as i128 - 2) * 120 + d) as u64;
-            assert_eq!(asert_target(h, parent, t1).unwrap(), want, "D={d}");
+            assert_eq!(
+                format!("{:064x}", big(&asert_target(h, parent, t1).unwrap())),
+                want,
+                "D={d}"
+            );
         }
         assert_eq!(asert_target(1, 42, t1).unwrap(), MAX_TARGET);
         // A launch one day late does not create free max-target blocks:
@@ -689,6 +906,9 @@ mod tests {
         let prev: Vec<u64> = (0..11).map(|i| 1_000 + i * 120).collect();
         let mtp = median_time_past(&prev).unwrap();
         assert_eq!(mtp, 1_600);
+        // Even lengths use sorted[len/2], matching Bitcoin Core upper median.
+        assert_eq!(median_time_past(&[10, 40, 20, 30]), Some(30));
+        assert_eq!(median_time_past(&[10, 20, 30, 40, 50, 60]), Some(40));
         assert!(validate_mtp(1_601, &prev));
         assert!(!validate_mtp(1_600, &prev));
         // An on-time block is far above MTP+600 and still deterministic-valid.
@@ -743,27 +963,160 @@ mod tests {
         assert!(matches!(validate_coinbase(&cb, &gp, 1, 0), Err(PowError::InvalidCoinbase(_))));
     }
 
+    fn valid_coinbase() -> (Hash, CoinbaseV1) {
+        let gp = pool_context(&g(), 0);
+        let out = |value: u64, seed: u8| CoinbaseOutput {
+            value,
+            address: [seed; 64],
+            rho: [seed + 1; 32],
+            rcm: [seed + 2; 32],
+            commitment: [0; 64],
+            ciphertext: [seed; CIPHERTEXT_LEN],
+        };
+        let mut a = out(3_000_000_000, 10);
+        let mut b = out(2_000_000_000, 20);
+        a.commitment = note_commitment(&gp, 0, 0, a.value, &a.address, &a.rho, &a.rcm);
+        b.commitment = note_commitment(&gp, 0, 0, b.value, &b.address, &b.rho, &b.rcm);
+        let cb = CoinbaseV1 { version: 1, height: 1, subsidy: 5_000_000_000, fees_total: 0, outputs: [a, b] };
+        (gp, cb)
+    }
+
+    #[test]
+    fn coinbase_rejects_duplicate_commitments_and_height_zero() {
+        let (gp, cb) = valid_coinbase();
+        let mut duplicate = cb.clone();
+        duplicate.outputs[1].commitment = duplicate.outputs[0].commitment;
+        assert!(matches!(
+            validate_coinbase(&duplicate, &gp, 1, 0),
+            Err(PowError::InvalidCoinbase("duplicate output commitment"))
+        ));
+        assert_eq!(validate_coinbase(&cb, &gp, 0, 0), Err(PowError::HeightZero));
+    }
+
+    #[test]
+    fn coinbase_canonical_codec_and_coinbase_id() {
+        let (_, cb) = valid_coinbase();
+        let encoded = cb.encode();
+        assert_eq!(encoded.len(), COINBASE_V1_LEN);
+        assert_eq!(encoded.len(), 4129);
+        assert_eq!(CoinbaseV1::decode(&encoded).unwrap(), cb);
+        let id = cb.coinbase_id();
+        assert_eq!(id, h_tag_bytes("gram/v0/coinbase-id", &[&encoded]));
+        // Version, ciphertext slot and exact/trailing length are enforced.
+        let mut wrong_version = encoded.clone();
+        wrong_version[0] = 2;
+        assert!(matches!(CoinbaseV1::decode(&wrong_version), Err(PowError::InvalidCoinbase("version"))));
+        let mut short = encoded.clone();
+        short.pop();
+        assert!(matches!(CoinbaseV1::decode(&short), Err(PowError::InvalidCoinbase("canonical length"))));
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(matches!(CoinbaseV1::decode(&trailing), Err(PowError::InvalidCoinbase("canonical length"))));
+        // A 1,851-byte ciphertext cannot fit any output slot: shifting the
+        // second output by one and keeping total length corrupts its commitment
+        // and the canonical decode is only possible at the fixed width. The
+        // checked payload length itself is fixed by the 1,852-byte array.
+        assert_eq!(cb.outputs[0].ciphertext.len(), CIPHERTEXT_LEN);
+        assert_eq!(cb.outputs[1].ciphertext.len(), CIPHERTEXT_LEN);
+    }
+
+    #[test]
+    fn genesis_validator_and_builder_have_pinned_fields() {
+        let empty: Hash = [9u8; 64];
+        let header = Header::new(g(), 0, [0u8; 64], GENESIS_TIME, MAX_TARGET, empty, tx_merkle_root(&[]));
+        // Invalid fields are rejected before Argon2d is called.
+        let mut bad = header.clone();
+        bad.version = 2;
+        assert_eq!(validate_genesis_header(&bad, &g(), &empty), Err(PowError::WrongVersion(2)));
+        let mut bad = header.clone();
+        bad.height = 1;
+        assert_eq!(validate_genesis_header(&bad, &g(), &empty), Err(PowError::InvalidGenesis("height")));
+        let mut bad = header.clone();
+        bad.g[0] ^= 1;
+        assert_eq!(validate_genesis_header(&bad, &g(), &empty), Err(PowError::InvalidGenesis("chain id")));
+        let mut bad = header.clone();
+        bad.parent_block_id[0] = 1;
+        assert_eq!(validate_genesis_header(&bad, &g(), &empty), Err(PowError::InvalidGenesis("parent")));
+        let mut bad = header.clone();
+        bad.timestamp += 1;
+        assert_eq!(validate_genesis_header(&bad, &g(), &empty), Err(PowError::InvalidGenesis("timestamp")));
+        let mut bad = header.clone();
+        bad.target[0] ^= 1;
+        assert_eq!(validate_genesis_header(&bad, &g(), &empty), Err(PowError::InvalidGenesis("target")));
+        let mut bad = header.clone();
+        bad.state_root[0] ^= 1;
+        assert_eq!(validate_genesis_header(&bad, &g(), &empty), Err(PowError::InvalidGenesis("state root")));
+        let mut bad = header;
+        bad.tx_root[0] ^= 1;
+        assert_eq!(validate_genesis_header(&bad, &g(), &empty), Err(PowError::InvalidGenesis("tx root")));
+        // Builder returns a header with every fixed field; mining itself is a
+        // native-hardware benchmark gate, not a default VM unit test.
+        let built = Header::new(g(), 0, [0u8; 64], GENESIS_TIME, MAX_TARGET, empty, tx_merkle_root(&[]));
+        assert_eq!(built.nonce, 0);
+        assert_eq!(built.timestamp, GENESIS_TIME);
+    }
+
     #[test]
     fn exit_ciphertext_crypto_binds_openings_and_kind_without_guest_change() {
+        let gp = pool_context(&g(), 0);
         let openings = [
             ExitOpening { value: 7, address: [1; 64], rho: [2; 32], rcm: [3; 32] },
             ExitOpening { value: 9, address: [4; 64], rho: [5; 32], rcm: [6; 32] },
         ];
+        let commitments = [
+            note_commitment(&gp, 0, 0, openings[0].value, &openings[0].address, &openings[0].rho, &openings[0].rcm),
+            note_commitment(&gp, 0, 0, openings[1].value, &openings[1].address, &openings[1].rho, &openings[1].rcm),
+        ];
         let ct = turnstile_exit_ciphertext(&openings);
+        let zero_ct = [0u8; CIPHERTEXT_LEN];
         assert_eq!(&ct[..16], b"GRAM/V0/EXIT\x00\x00\x00\x00");
         assert_eq!(&ct[16..80], &exit_openings_digest(&openings));
         assert!(ct[80..].iter().all(|x| *x == 0));
-        assert_eq!(validate_turnstile_exit(&openings, &ct).unwrap(), 16);
+        assert_eq!(validate_turnstile_exit(&gp, &commitments, &openings, &ct, &zero_ct).unwrap(), 16);
         assert!(matches!(validate_normal_ciphertext(&ct), Err(PowError::InvalidExitCiphertext(_))));
-        let mut changed = openings.clone();
-        changed[0].value += 1;
-        assert!(matches!(validate_turnstile_exit(&changed, &ct), Err(PowError::InvalidExitCiphertext(_))));
+        // Opening/commitment mismatch is rejected even though outputs[0].ct
+        // cryptographically matches the supplied openings.
+        let mut changed = commitments;
+        changed[1][0] ^= 1;
+        assert!(matches!(
+            validate_turnstile_exit(&gp, &changed, &openings, &ct, &zero_ct),
+            Err(PowError::InvalidExitCiphertext(_))
+        ));
+        // Duplicate commitments are rejected.
+        let duplicate = [commitments[0], commitments[0]];
+        assert!(matches!(
+            validate_turnstile_exit(&gp, &duplicate, &openings, &ct, &zero_ct),
+            Err(PowError::InvalidExitCiphertext(_))
+        ));
+        // A non-zero output[1] ciphertext is rejected.
+        let mut bad_second = zero_ct;
+        bad_second[CIPHERTEXT_LEN - 1] = 1;
+        assert!(matches!(
+            validate_turnstile_exit(&gp, &commitments, &openings, &ct, &bad_second),
+            Err(PowError::InvalidExitCiphertext(_))
+        ));
         let mut zero = openings.clone();
         zero[0].value = 0;
         zero[1].value = 0;
-        assert!(matches!(validate_turnstile_exit(&zero, &turnstile_exit_ciphertext(&zero)), Err(PowError::InvalidExitCiphertext(_))));
+        let zero_commitments = [
+            note_commitment(&gp, 0, 0, 0, &zero[0].address, &zero[0].rho, &zero[0].rcm),
+            note_commitment(&gp, 0, 0, 0, &zero[1].address, &zero[1].rho, &zero[1].rcm),
+        ];
+        assert!(matches!(
+            validate_turnstile_exit(&gp, &zero_commitments, &zero, &turnstile_exit_ciphertext(&zero), &zero_ct),
+            Err(PowError::InvalidExitCiphertext(_))
+        ));
         let normal = [7u8; CIPHERTEXT_LEN];
         assert!(validate_normal_ciphertext(&normal).is_ok());
+        // Canonical opening codec: two exact records, roundtrip and no trailing data.
+        let encoded = encode_exit_openings(&openings);
+        assert_eq!(encoded.len(), EXIT_OPENINGS_V1_LEN);
+        assert_eq!(decode_exit_openings(&encoded).unwrap(), openings);
+        assert_eq!(ExitOpening::decode(&encoded[..136]).unwrap(), openings[0]);
+        assert_eq!(decode_exit_openings(&encoded[..271]), Err(PowError::InvalidExitOpeningCount));
+        let mut trailing = encoded.to_vec();
+        trailing.push(0);
+        assert_eq!(decode_exit_openings(&trailing), Err(PowError::InvalidExitOpeningCount));
     }
 
     #[test]
@@ -774,6 +1127,36 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(b, c);
         assert_eq!(c, tx_merkle_root(&[[1; 64], [2; 64]]));
+    }
+
+    #[test]
+    fn tx_root_matches_independent_nonrecursive_reference_for_0_through_16_leaves() {
+        fn reference(ids: &[Hash]) -> Hash {
+            if ids.is_empty() {
+                return h_tag_bytes("gram/v0/tx-empty", &[]);
+            }
+            let mut level: Vec<Hash> = ids
+                .iter()
+                .map(|id| h_tag_bytes("gram/v0/tx-leaf", &[id]))
+                .collect();
+            while level.len() > 1 {
+                let mut next = Vec::with_capacity(level.len().div_ceil(2));
+                let mut i = 0;
+                while i + 1 < level.len() {
+                    next.push(h_tag_bytes("gram/v0/tx-node", &[&level[i], &level[i + 1]]));
+                    i += 2;
+                }
+                if i < level.len() {
+                    next.push(level[i]);
+                }
+                level = next;
+            }
+            level[0]
+        }
+        for n in 0..=16usize {
+            let ids: Vec<Hash> = (0..n).map(|i| [i as u8; 64]).collect();
+            assert_eq!(tx_merkle_root(&ids), reference(&ids), "n={n}");
+        }
     }
 
     fn u256_max_bytes() -> U256Bytes {

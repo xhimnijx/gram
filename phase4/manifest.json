@@ -2,11 +2,11 @@
   "phase": 4,
   "branch": "phase4-consensus",
   "guest_profile": "Tier-T Poseidon2 BabyBear v3.2.0, Rev 3.1 constants",
-  "guest_image_id_words": [75617927, 2285394564, 3622579458, 4176636290, 3343021649, 3292175956, 635469714, 2638468755],
-  "guest_image_id_hex_le": "87d68104845a3888022decd78269f2f8517642c7549e3ac4927fe02593d6439d",
-  "guest_elf_sha256": "20bde83f616fe7aaa9c619f5ca8e6232cff8747e2cf4262667bf3db15fd49fc0",
+  "guest_image_id_words": [1959567955, 2587277637, 2110549540, 1527498470, 508699292, 1731456382, 3352463741, 1645606516],
+  "guest_image_id_hex_le": "53a2cc7445b9369a246ecc7de6c60b5b9c22521e7eed33677d89d2c774f61562",
+  "guest_elf_sha256": "e0cb4a4bbb6a012b133f949023888d9ec26fb58f1b98beb14e8c21ce4f2e55e2",
   "statement": {"length": 547, "domain": "gram/v0/statement", "journal_commit": "env::commit_slice(&statement), exact raw 547 bytes"},
   "canonical_proof_bytes": 223007,
-  "executor_cycles": {"two_real": 4211755, "real_plus_dummy": 4211755, "segments": 5, "equal": true},
+  "executor_cycles": {"real_indices_0_1": 4273422, "mixed_indices_0_1": 4273422, "mixed_indices_0_0": 4273422, "mixed_indices_0_AAAA5555": 4273422, "segments": 5, "equal": true},
   "note": "Executor-mode only. No r0vm proving inside the 7.8 GiB VM. Native proof benchmark is scripts/benchmark-native.sh."
 }

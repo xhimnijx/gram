@@ -82,6 +82,8 @@ pub enum VerifierError {
     NonCanonicalControlProofDepth { expected: usize, found: usize },
     /// The control-inclusion leaf index uses bits outside the fixed-depth path.
     ControlProofIndexOutOfRange { index: u32, depth: usize },
+    /// A Poseidon2/BabyBear digest word is not a reduced field element.
+    NonCanonicalFieldElement { digest: &'static str, word_index: usize },
     /// The authenticated claim digest does not equal the exact successful
     /// claim for the trusted image ID and canonical statement bytes.
     ClaimDigestMismatch { expected: Digest, received: Digest },
@@ -126,6 +128,10 @@ impl core::fmt::Display for VerifierError {
             Self::ControlProofIndexOutOfRange { index, depth } => write!(
                 f,
                 "control inclusion index {index} is outside the fixed depth-{depth} tree"
+            ),
+            Self::NonCanonicalFieldElement { digest, word_index } => write!(
+                f,
+                "{digest} word {word_index} is not a reduced BabyBear field element"
             ),
             Self::ClaimDigestMismatch { expected, received } => write!(
                 f,
@@ -180,6 +186,10 @@ impl CanonicalProof {
                 index: self.control_inclusion_proof.index,
                 depth: ALLOWED_CODE_MERKLE_DEPTH,
             });
+        }
+        validate_field_digest("control_id", &self.control_id)?;
+        for digest in &self.control_inclusion_proof.digests {
+            validate_field_digest("control proof digest", digest)?;
         }
         Ok(())
     }
@@ -256,6 +266,7 @@ impl CanonicalProof {
         }
 
         let control_id = reader.digest()?;
+        validate_field_digest("control_id", &control_id)?;
         let claim_digest = reader.digest()?;
         let index = reader.u32()?;
         let depth = reader.u8()? as usize;
@@ -267,7 +278,9 @@ impl CanonicalProof {
         }
         let mut digests = Vec::with_capacity(ALLOWED_CODE_MERKLE_DEPTH);
         for _ in 0..ALLOWED_CODE_MERKLE_DEPTH {
-            digests.push(reader.digest()?);
+            let digest = reader.digest()?;
+            validate_field_digest("control proof digest", &digest)?;
+            digests.push(digest);
         }
 
         if reader.remaining() != 0 {
@@ -313,6 +326,18 @@ impl CanonicalProof {
         )?;
         Ok(())
     }
+}
+
+fn validate_field_digest(kind: &'static str, digest: &Digest) -> Result<(), VerifierError> {
+    for (word_index, word) in digest.as_words().iter().enumerate() {
+        if *word >= 0x7800_0001 {
+            return Err(VerifierError::NonCanonicalFieldElement {
+                digest: kind,
+                word_index,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// ProofVerifier-boundary adapter for Track A.
@@ -406,5 +431,51 @@ mod tests {
                 actual: 0
             })
         ));
+    }
+
+    fn proof_shell() -> Vec<u8> {
+        let mut bytes = vec![0u8; CANONICAL_PROOF_BYTES];
+        bytes[..8].copy_from_slice(&CANONICAL_PROOF_MAGIC);
+        bytes[8] = CANONICAL_FORMAT_VERSION;
+        bytes[9] = HASH_PROFILE_POSEIDON2_BABYBEAR_V320;
+        bytes[10..14].copy_from_slice(&(EXPECTED_SEAL_WORDS as u32).to_le_bytes());
+        let proof_offset = 14 + EXPECTED_SEAL_WORDS * 4;
+        bytes[proof_offset + 64 + 4] = ALLOWED_CODE_MERKLE_DEPTH as u8;
+        bytes
+    }
+
+    #[test]
+    fn unreduced_control_id_and_siblings_are_rejected_before_stark_verify() {
+        let proof_offset = 14 + EXPECTED_SEAL_WORDS * 4;
+        let mut bytes = proof_shell();
+        bytes[proof_offset..proof_offset + 4].copy_from_slice(&0x7800_0001u32.to_le_bytes());
+        assert!(matches!(
+            CanonicalProof::decode(&bytes),
+            Err(VerifierError::NonCanonicalFieldElement { digest: "control_id", .. })
+        ));
+
+        let digest_offset = proof_offset + 64 + 4 + 1;
+        let mut bytes = proof_shell();
+        bytes[digest_offset..digest_offset + 4].copy_from_slice(&0x7800_0001u32.to_le_bytes());
+        assert!(matches!(
+            CanonicalProof::decode(&bytes),
+            Err(VerifierError::NonCanonicalFieldElement { digest: "control proof digest", .. })
+        ));
+    }
+
+    #[test]
+    fn in_memory_unreduced_fields_are_rejected_by_validate_shape() {
+        let bad = Digest::new([0x7800_0001, 0, 0, 0, 0, 0, 0, 0]);
+        let good = Digest::new([0; 8]);
+        let proof = CanonicalProof {
+            seal: vec![0u32; EXPECTED_SEAL_WORDS].into_boxed_slice(),
+            control_id: bad,
+            claim_digest: good,
+            control_inclusion_proof: MerkleProof {
+                index: 0,
+                digests: vec![good; ALLOWED_CODE_MERKLE_DEPTH],
+            },
+        };
+        assert!(matches!(proof.validate_shape(), Err(VerifierError::NonCanonicalFieldElement { .. })));
     }
 }

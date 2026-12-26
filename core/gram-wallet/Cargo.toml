@@ -11,3 +11,5 @@ gram-tx = { path = "../gram-tx" }
 gram-types = { path = "../gram-types" }
 gram-codec = { path = "../gram-codec" }
 getrandom = "=0.3.4"
+subtle = { version = "=2.6.1", features = ["const-generics"] }
+zeroize = { version = "=1.9.2", features = ["derive"] }

@@ -19,7 +19,7 @@ cargo build --release -j 4
 # The prover binary's converter has already checked each canonical 223,007-byte
 # proof through gram-zk-verifier. Re-run the standalone hardened verifier as
 # the final end-to-end native gate.
-IMAGE_ID=87d68104845a3888022decd78269f2f8517642c7549e3ac4927fe02593d6439d
+IMAGE_ID=53a2cc7445b9369a246ecc7de6c60b5b9c22521e7eed33677d89d2c774f61562
 for name in real dummy; do
   cargo run -j 4 -p gram-zk-verifier -- \
     verify "artifacts/canonical-${name}.bin" \

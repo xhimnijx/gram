@@ -45,8 +45,39 @@ impl MerkleProof {
     /// Unlike the upstream helper, this hardened verifier also rejects indices
     /// with bits outside the fixed-depth path.
     pub fn verify(&self, leaf: &Digest, root: &Digest, suite: &HashSuite<BabyBear>) -> bool {
+        let field_ok = |digest: &Digest| {
+            digest
+                .as_words()
+                .iter()
+                .all(|word| *word < 0x7800_0001)
+        };
         self.digests.len() == ALLOWED_CODE_MERKLE_DEPTH
             && self.index < (1u32 << ALLOWED_CODE_MERKLE_DEPTH)
+            && field_ok(leaf)
+            && self.digests.iter().all(field_ok)
+            && field_ok(root)
             && self.root(leaf, suite.hashfn.as_ref()) == *root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use risc0_zkp::core::hash::poseidon2::Poseidon2HashSuite;
+
+    #[test]
+    fn unreduced_leaf_or_sibling_never_reaches_hash_pair() {
+        let suite = Poseidon2HashSuite::new_suite();
+        let good = Digest::new([0; 8]);
+        let bad = Digest::new([0x7800_0001, 0, 0, 0, 0, 0, 0, 0]);
+        let proof = MerkleProof {
+            index: 0,
+            digests: vec![good; ALLOWED_CODE_MERKLE_DEPTH],
+        };
+        assert!(!proof.verify(&bad, &good, &suite));
+        let mut bad_siblings = proof.clone();
+        bad_siblings.digests[3] = bad;
+        assert!(!bad_siblings.verify(&good, &good, &suite));
+        assert!(!proof.verify(&good, &bad, &suite));
     }
 }

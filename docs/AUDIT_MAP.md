@@ -70,6 +70,8 @@ phase2/, phase3/, phase4/           test logs, KAT evidence, dependency trees, m
 
 ## 3. Frozen invariants to attack
 
+**Pinned Tier-T guest image ID:** `[1959567955, 2587277637, 2110549540, 1527498470, 508699292, 1731456382, 3352463741, 1645606516]` (little-endian word hex `53a2cc7445b9369a246ecc7de6c60b5b9c22521e7eed33677d89d2c774f61562`). Guest ELF SHA-256: `e0cb4a4bbb6a012b133f949023888d9ec26fb58f1b98beb14e8c21ce4f2e55e2`. Executor-only varied-index cycles are 4,273,422 in five segments for indices 0, 1 and 0xAAAA_5555.
+
 1. **Statement:** exactly **547 bytes**, tag `gram/v0/statement`, NUL, then `g || version || anchor || valid_until || fee || nf1 || nf2 || C1 || Hct1 || C2 || Hct2`. Any alternate length/order/encoding must fail.
 2. **Canonical proof:** exactly **223,007 bytes**, magic `GRAMZKP\0`, v1 Poseidon2 BabyBear profile. No alternate receipt codec, CBOR/fixture metadata, truncated/trailing bytes, modified seal/control proof, or caller-selected image ID/hash suite.
 3. **Ciphertext:** each of exactly two outputs has a fixed **1,852-byte** ciphertext: 1,568 ML-KEM + 12 nonce + 256 padded plaintext + 16 tag.

@@ -22,6 +22,8 @@ use serde_json::{json, Value};
 
 type CliResult<T> = Result<T, Box<dyn Error>>;
 
+const MAX_WALLET_ADDRESSES: u32 = 64;
+
 fn invalid(message: impl Into<String>) -> Box<dyn Error> {
     Box::new(io::Error::new(io::ErrorKind::InvalidInput, message.into()))
 }
@@ -130,6 +132,19 @@ fn optional_u32(
     }
 }
 
+fn address_count_for_index(index: u32) -> CliResult<u32> {
+    let count = index
+        .checked_add(1)
+        .ok_or_else(|| invalid("--index is too large"))?;
+    if count > MAX_WALLET_ADDRESSES {
+        return Err(invalid(format!(
+            "--index must be in 0..={}",
+            MAX_WALLET_ADDRESSES - 1
+        )));
+    }
+    Ok(count)
+}
+
 fn hex_fixed<const N: usize>(value: &str, label: &str) -> CliResult<[u8; N]> {
     let decoded = hex::decode(value)
         .map_err(|_| invalid(format!("{label} must be valid hexadecimal")))?;
@@ -198,8 +213,10 @@ fn wallet_json(flags: &BTreeMap<String, String>) -> CliResult<Value> {
     let seed = seed_from_flags(flags)?;
     let account = optional_u32(flags, "account", 0)?;
     let count = optional_u32(flags, "count", 1)?;
-    if count == 0 || count > 64 {
-        return Err(invalid("--count must be in 1..=64"));
+    if count == 0 || count > MAX_WALLET_ADDRESSES {
+        return Err(invalid(format!(
+            "--count must be in 1..={MAX_WALLET_ADDRESSES}"
+        )));
     }
     let wallet = WalletKeys::from_seed(g, &seed, account, count)?;
     let mut addresses = Vec::with_capacity(count as usize);
@@ -229,7 +246,8 @@ fn view_json(flags: &BTreeMap<String, String>) -> CliResult<Value> {
     let seed = seed_from_flags(flags)?;
     let account = optional_u32(flags, "account", 0)?;
     let index = optional_u32(flags, "index", 0)?;
-    let wallet = WalletKeys::from_seed(g, &seed, account, index + 1)?;
+    let address_count = address_count_for_index(index)?;
+    let wallet = WalletKeys::from_seed(g, &seed, account, address_count)?;
     let view = wallet.export_view_key(index)?;
     let address = view.address(&g);
     Ok(json!({
@@ -251,12 +269,13 @@ fn scan_json(flags: &BTreeMap<String, String>) -> CliResult<Value> {
     let seed = seed_from_flags(flags)?;
     let account = optional_u32(flags, "account", 0)?;
     let index = optional_u32(flags, "index", 0)?;
+    let address_count = address_count_for_index(index)?;
     let output_index = u8::try_from(optional_u32(flags, "output-index", 0)?)
         .map_err(|_| invalid("--output-index must fit a byte"))?;
     let commitment: Hash = hex_fixed::<64>(required(flags, "commitment")?, "--commitment")?;
     let ciphertext = hex::decode(required(flags, "ciphertext")?)
         .map_err(|_| invalid("--ciphertext must be valid hexadecimal"))?;
-    let wallet = WalletKeys::from_seed(g, &seed, account, index + 1)?;
+    let wallet = WalletKeys::from_seed(g, &seed, account, address_count)?;
     match wallet.scan(output_index, &commitment, &ciphertext) {
         Ok(scanned) => Ok(json!({
             "result": "note",
@@ -368,6 +387,26 @@ mod tests {
         flags.insert("seed".to_string(), hex::encode([0x6Bu8; 32]));
         let other = scan_json(&flags).unwrap();
         assert_eq!(other["result"], "not_mine");
+    }
+
+    #[test]
+    fn view_and_scan_index_arithmetic_is_checked_and_bounded_to_64_addresses() {
+        assert_eq!(address_count_for_index(0).unwrap(), 1);
+        assert_eq!(address_count_for_index(63).unwrap(), 64);
+        assert!(address_count_for_index(64).is_err());
+        assert!(address_count_for_index(1_000_000_000).is_err());
+        assert!(address_count_for_index(u32::MAX).is_err());
+
+        let genesis = genesis_json("cli-unit", 7).unwrap();
+        let chain = genesis["chain_id"].as_str().unwrap().to_string();
+        let mut flags = BTreeMap::new();
+        flags.insert("chain-id".to_string(), chain);
+        flags.insert("seed".to_string(), hex::encode([0x5Au8; 32]));
+        for index in [64u32, 1_000_000_000, u32::MAX] {
+            flags.insert("index".to_string(), index.to_string());
+            assert!(view_json(&flags).is_err(), "view accepted --index {index}");
+            assert!(scan_json(&flags).is_err(), "scan accepted --index {index}");
+        }
     }
 
     #[test]

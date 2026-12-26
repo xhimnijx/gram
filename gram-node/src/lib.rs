@@ -32,14 +32,14 @@ use gram_zk_verifier::verify_canonical;
 
 /// Pinned RISC Zero guest image ID for the Phase 4 Tier-T research profile.
 pub const PINNED_GUEST_IMAGE_ID: [u32; 8] = [
-    75617927,
-    2285394564,
-    3622579458,
-    4176636290,
-    3343021649,
-    3292175956,
-    635469714,
-    2638468755,
+    1959567955,
+    2587277637,
+    2110549540,
+    1527498470,
+    508699292,
+    1731456382,
+    3352463741,
+    1645606516,
 ];
 /// Exact canonical v1 proof wire size. Defined locally until the core constant
 /// is finalized; `gram-mempool` independently enforces the same number.
@@ -360,7 +360,9 @@ impl<V: ProofVerifier> Node<V> {
     /// Creates and signs a proposal iff this node is the deterministic proposer
     /// for the current height/round. Candidate selection is bounded by eight
     /// transactions and the 8 MiB block cap. The proposal and this node's
-    /// prevote are appended to the outbox.
+    /// prevote are appended to the outbox. If the consensus instance holds a
+    /// locked or valid block, that exact block is re-proposed with
+    /// `valid_round` instead of selecting fresh mempool candidates.
     pub fn create_proposal(&mut self) -> Result<bool, NodeError> {
         let height = self
             .state
@@ -372,6 +374,30 @@ impl<V: ProofVerifier> Node<V> {
             || !self.consensus.is_proposer()
         {
             return Ok(false);
+        }
+        // Standard Tendermint re-proposal: once this validator has a locked or
+        // valid block, its proposal must be that exact block carrying
+        // valid_round, never a fresh conflicting block from the mempool.
+        if let Some(valid) = self
+            .consensus
+            .valid_block()
+            .or_else(|| self.consensus.locked_block())
+            .cloned()
+        {
+            let hash = valid.hash();
+            let post_state = match self.pending_states.get(&hash) {
+                Some(state) => state.clone(),
+                // The block was validated before it became valid; this is only
+                // a defensive fallback if the cached post-state was dropped.
+                None => self.validate_block(&valid)?,
+            };
+            let actions = self
+                .consensus
+                .propose(valid)
+                .map_err(NodeError::Consensus)?;
+            self.pending_states.insert(hash, post_state);
+            self.handle_actions(actions)?;
+            return Ok(true);
         }
         let selected = self
             .mempool
@@ -443,15 +469,24 @@ impl<V: ProofVerifier> Node<V> {
             if existing != hash {
                 return Err(NodeError::Consensus(ConsensusError::ConflictingProposal));
             }
+            // Exact (height, round, block_hash) duplicate of a proposal that
+            // was already signature-checked and state/proof-validated for this
+            // round. Return before cloning State or running the verifier again.
+            return Ok(());
         }
-        let work = match self.validate_block(&proposal.block) {
-            Ok(work) => work,
-            Err(error) => {
-                self.invalid_proposal_attempts = self.invalid_proposal_attempts.saturating_add(1);
-                return Err(error);
-            }
-        };
-        self.pending_states.insert(hash, work);
+        // A block validated earlier at this height (e.g. re-proposed in a later
+        // round with valid_round) keeps its already computed post-state. The
+        // state only changes on commit, which clears pending_states.
+        if !self.pending_states.contains_key(&hash) {
+            let work = match self.validate_block(&proposal.block) {
+                Ok(work) => work,
+                Err(error) => {
+                    self.invalid_proposal_attempts = self.invalid_proposal_attempts.saturating_add(1);
+                    return Err(error);
+                }
+            };
+            self.pending_states.insert(hash, work);
+        }
         let actions = self
             .consensus
             .receive_proposal(signed, true)
@@ -714,8 +749,8 @@ mod tests {
         assert_eq!(
             PINNED_GUEST_IMAGE_ID,
             [
-                75617927, 2285394564, 3622579458, 4176636290, 3343021649, 3292175956,
-                635469714, 2638468755
+                1959567955, 2587277637, 2110549540, 1527498470, 508699292, 1731456382,
+                3352463741, 1645606516
             ]
         );
         let proof = vec![0xAB; CANONICAL_PROOF_BYTES];

@@ -2,18 +2,21 @@
 
 //! Bounded Phase 4 mempool admission and proof-verification boundary.
 //!
-//! Structural checks, effect-ID deduplication, nullifier/commitment conflicts,
-//! quotas and memory caps are enforced before any proof work is queued. Proof
-//! verification is delegated to a caller-supplied `gram-tx::ProofVerifier`
-//! (in production, the node's verifier wrapping `gram-zk-verifier`). Only a
-//! fully verified transaction becomes a block candidate or is eligible for
-//! gossip. This crate does not link any proving/verification backend itself.
+//! Structural checks, effect-ID deduplication, and the bounded proof-work queue
+//! are kept separate from the verified `Accepted` pool. An unverified entry
+//! never reserves a nullifier/commitment and can never displace an accepted
+//! transaction. Proof verification is delegated to a caller-supplied
+//! `gram-tx::ProofVerifier` (in production, the node's verifier wrapping
+//! `gram-zk-verifier`). Only after full verification may an entry compete for
+//! accepted-pool capacity, reserve effects, become a block candidate, or be
+//! eligible for gossip. This crate does not link any proving/verification
+//! backend itself.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use gram_state::{State, StateError};
-use gram_tx::{ProofVerifyError, ProofVerifier, Transaction, TxDecodeError, TxError};
+use gram_tx::{ProofVerifier, ProofVerifyError, Transaction, TxDecodeError, TxError};
 use gram_types::{Hash, STATEMENT_LEN};
 
 mod rate;
@@ -25,8 +28,7 @@ pub use rate::{RateKey, RateLimitConfig, RateLimiter};
 /// enforces the same value.
 pub const CANONICAL_PROOF_BYTES: usize = 223_007;
 /// A structurally admitted transaction is at most fixed overhead + proof.
-pub const MAX_MEMPOOL_TX_BYTES: usize =
-    gram_tx::TX_FIXED_OVERHEAD + 4 + CANONICAL_PROOF_BYTES;
+pub const MAX_MEMPOOL_TX_BYTES: usize = gram_tx::TX_FIXED_OVERHEAD + 4 + CANONICAL_PROOF_BYTES;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MempoolError {
@@ -107,9 +109,12 @@ pub struct VerifyJob {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MempoolConfig {
+    /// Maximum verified transactions in the accepted pool.
     pub max_transactions: usize,
+    /// Maximum encoded bytes in the verified accepted pool.
     pub max_bytes: usize,
-    /// Bound on queued + in-flight proof jobs, not on verified transactions.
+    /// Independent bound on queued + in-flight proof jobs. Unverified work is
+    /// not counted against the accepted pool's count or byte limits.
     pub max_verify_queue: usize,
     pub max_tracked_sources: usize,
     pub rate_capacity: u32,
@@ -148,23 +153,36 @@ struct Entry {
 
 /// Deterministic, bounded mempool. There are no timestamps, random eviction or
 /// identity fields. Time advances only through caller-supplied rate ticks.
+///
+/// The unverified verification queue (`pending` plus `queue`) and the verified
+/// accepted pool (`accepted` plus its effect-owner maps) are disjoint. Effects
+/// are reserved only when an in-flight job is promoted into `accepted`.
 #[derive(Clone)]
 pub struct Mempool {
     config: MempoolConfig,
     rate: RateLimiter,
-    entries: BTreeMap<Hash, Entry>,
+    /// Structurally admitted entries whose proof is queued or in flight.
+    pending: BTreeMap<Hash, Entry>,
+    /// Fully verified entries eligible for gossip/block selection. This is the
+    /// only pool from which capacity eviction may remove entries.
+    accepted: BTreeMap<Hash, Entry>,
+    /// Exact FIFO of `Queued` entries. No accepted, rejected or removed txid
+    /// may remain here.
     queue: VecDeque<Hash>,
+    /// Accepted-pool effect ownership only. Pending work never appears here.
     nullifier_owner: BTreeMap<Hash, Hash>,
     commitment_owner: BTreeMap<Hash, Hash>,
-    total_bytes: usize,
+    pending_bytes: usize,
+    accepted_bytes: usize,
 }
 
 impl fmt::Debug for Mempool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Mempool")
-            .field("len", &self.entries.len())
-            .field("total_bytes", &self.total_bytes)
+            .field("len", &self.len())
+            .field("total_bytes", &self.total_bytes())
             .field("queued", &self.queued_count())
+            .field("pending", &self.pending_count())
             .field("accepted", &self.accepted_count())
             .finish()
     }
@@ -180,11 +198,13 @@ impl Mempool {
         Self {
             config,
             rate,
-            entries: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            accepted: BTreeMap::new(),
             queue: VecDeque::new(),
             nullifier_owner: BTreeMap::new(),
             commitment_owner: BTreeMap::new(),
-            total_bytes: 0,
+            pending_bytes: 0,
+            accepted_bytes: 0,
         }
     }
 
@@ -193,15 +213,25 @@ impl Mempool {
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.pending.len().saturating_add(self.accepted.len())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.pending.is_empty() && self.accepted.is_empty()
     }
 
     pub fn total_bytes(&self) -> usize {
-        self.total_bytes
+        self.pending_bytes.saturating_add(self.accepted_bytes)
+    }
+
+    /// Encoded bytes currently held in the unverified verification queue.
+    pub fn pending_bytes(&self) -> usize {
+        self.pending_bytes
+    }
+
+    /// Encoded bytes currently held in the verified accepted pool.
+    pub fn accepted_bytes(&self) -> usize {
+        self.accepted_bytes
     }
 
     pub fn tracked_sources(&self) -> usize {
@@ -209,35 +239,29 @@ impl Mempool {
     }
 
     pub fn accepted_count(&self) -> usize {
-        self.entries
-            .values()
-            .filter(|entry| entry.status == EntryStatus::Accepted)
-            .count()
+        self.accepted.len()
     }
 
     pub fn queued_count(&self) -> usize {
-        self.entries
+        self.pending
             .values()
             .filter(|entry| entry.status == EntryStatus::Queued)
             .count()
     }
 
     pub fn pending_count(&self) -> usize {
-        self.entries
-            .values()
-            .filter(|entry| entry.status != EntryStatus::Accepted)
-            .count()
+        self.pending.len()
     }
 
     pub fn is_accepted(&self, txid: &Hash) -> bool {
-        self.entries
-            .get(txid)
-            .map(|entry| entry.status == EntryStatus::Accepted)
-            .unwrap_or(false)
+        self.accepted.contains_key(txid)
     }
 
     pub fn get(&self, txid: &Hash) -> Option<&Transaction> {
-        self.entries.get(txid).map(|entry| &entry.tx)
+        self.accepted
+            .get(txid)
+            .or_else(|| self.pending.get(txid))
+            .map(|entry| &entry.tx)
     }
 
     /// Cheap structural admission; consumes one rate token before any decoding
@@ -274,13 +298,9 @@ impl Mempool {
         self.admit_decoded(tx, state)
     }
 
-    fn admit_decoded(
-        &mut self,
-        tx: Transaction,
-        state: &State,
-    ) -> Result<Admission, MempoolError> {
+    fn admit_decoded(&mut self, tx: Transaction, state: &State) -> Result<Admission, MempoolError> {
         let txid = tx.txid();
-        if self.entries.contains_key(&txid) {
+        if self.accepted.contains_key(&txid) || self.pending.contains_key(&txid) {
             return Ok(Admission::Duplicate { txid });
         }
         self.validate_fields(&tx, state)?;
@@ -293,17 +313,13 @@ impl Mempool {
                 maximum: MAX_MEMPOOL_TX_BYTES,
             });
         }
-        if self.pending_count() >= self.config.max_verify_queue {
+        if self.pending.len() >= self.config.max_verify_queue {
             return Err(MempoolError::VerifyQueueFull);
         }
-        self.ensure_capacity(&tx, &txid, encoded_len)?;
 
-        self.nullifier_owner.insert(tx.nullifiers[0], txid);
-        self.nullifier_owner.insert(tx.nullifiers[1], txid);
-        for output in &tx.outputs {
-            self.commitment_owner.insert(output.commitment, txid);
-        }
-        self.entries.insert(
+        // Queue admission is effect-free: no nullifier/commitment reservation,
+        // no accepted-pool capacity check and no eviction happens here.
+        self.pending.insert(
             txid,
             Entry {
                 tx,
@@ -313,7 +329,7 @@ impl Mempool {
             },
         );
         self.queue.push_back(txid);
-        self.total_bytes = self.total_bytes.saturating_add(encoded_len);
+        self.pending_bytes = self.pending_bytes.saturating_add(encoded_len);
         Ok(Admission::Queued { txid })
     }
 
@@ -367,6 +383,7 @@ impl Mempool {
     }
 
     fn validate_owner_conflicts(&self, tx: &Transaction) -> Result<(), MempoolError> {
+        // These maps are maintained for the verified Accepted pool only.
         for nf in &tx.nullifiers {
             if self.nullifier_owner.contains_key(nf) {
                 return Err(MempoolError::NullifierConflict(*nf));
@@ -380,98 +397,99 @@ impl Mempool {
         Ok(())
     }
 
-    fn is_better_than(&self, tx: &Transaction, txid: &Hash, candidate: &Entry) -> bool {
-        tx.fee > candidate.tx.fee || (tx.fee == candidate.tx.fee && txid < &candidate.txid)
+    /// Computes the accepted-pool victims needed for a *verified* candidate
+    /// without mutating any state. Victims are deterministic (lowest fee, then
+    /// largest txid) and every victim must have a strictly lower fee than the
+    /// candidate. Equal-fee replacements are therefore never allowed.
+    fn eviction_plan(
+        &self,
+        tx: &Transaction,
+        encoded_len: usize,
+    ) -> Result<Vec<Hash>, MempoolError> {
+        let mut projected_count = self.accepted.len();
+        let mut projected_bytes = self.accepted_bytes;
+        let mut victims = Vec::new();
+        let mut candidates: Vec<&Entry> = self.accepted.values().collect();
+        candidates.sort_by(|a, b| a.tx.fee.cmp(&b.tx.fee).then_with(|| b.txid.cmp(&a.txid)));
+        let mut index = 0usize;
+        while projected_count.saturating_add(1) > self.config.max_transactions
+            || projected_bytes
+                .checked_add(encoded_len)
+                .map(|total| total > self.config.max_bytes)
+                .unwrap_or(true)
+        {
+            let Some(victim) = candidates.get(index) else {
+                return Err(MempoolError::MempoolFull);
+            };
+            if tx.fee <= victim.tx.fee {
+                return Err(MempoolError::MempoolFull);
+            }
+            victims.push(victim.txid);
+            projected_count = projected_count.saturating_sub(1);
+            projected_bytes = projected_bytes.saturating_sub(victim.encoded_len);
+            index += 1;
+        }
+        Ok(victims)
     }
 
-    /// Evicts only a strictly lower-priority *verified* transaction. Pending
-    /// proof work is never silently discarded by a newcomer. Eviction order is
-    /// deterministic by (fee, txid), not arrival time or wall clock.
-    fn ensure_capacity(
-        &mut self,
-        tx: &Transaction,
-        txid: &Hash,
-        encoded_len: usize,
-    ) -> Result<(), MempoolError> {
-        loop {
-            let fits_count = self.entries.len().saturating_add(1) <= self.config.max_transactions;
-            let fits_bytes = self
-                .total_bytes
-                .checked_add(encoded_len)
-                .map(|total| total <= self.config.max_bytes)
-                .unwrap_or(false);
-            if fits_count && fits_bytes {
-                return Ok(());
-            }
-            let candidate = self
-                .entries
-                .values()
-                .filter(|entry| entry.status == EntryStatus::Accepted)
-                .fold(None::<&Entry>, |worst, entry| match worst {
-                    None => Some(entry),
-                    Some(current) => {
-                        let is_worse = entry.tx.fee < current.tx.fee
-                            || (entry.tx.fee == current.tx.fee && entry.txid > current.txid);
-                        if is_worse {
-                            Some(entry)
-                        } else {
-                            Some(current)
-                        }
-                    }
-                });
-            match candidate {
-                Some(candidate) if self.is_better_than(tx, txid, candidate) => {
-                    let evicted = candidate.txid;
-                    self.remove_entry(&evicted);
-                }
-                _ => return Err(MempoolError::MempoolFull),
-            }
-        }
+    fn remove_from_queue(&mut self, txid: &Hash) {
+        self.queue.retain(|queued| queued != txid);
     }
 
     fn remove_entry(&mut self, txid: &Hash) -> Option<Entry> {
-        let entry = self.entries.remove(txid)?;
-        self.total_bytes = self.total_bytes.saturating_sub(entry.encoded_len);
+        self.remove_from_queue(txid);
+        if let Some(entry) = self.pending.remove(txid) {
+            self.pending_bytes = self.pending_bytes.saturating_sub(entry.encoded_len);
+            return Some(entry);
+        }
+        let entry = self.accepted.remove(txid)?;
+        self.accepted_bytes = self.accepted_bytes.saturating_sub(entry.encoded_len);
+        self.release_effects(&entry);
+        Some(entry)
+    }
+
+    fn release_effects(&mut self, entry: &Entry) {
         for nf in &entry.tx.nullifiers {
-            if self.nullifier_owner.get(nf) == Some(txid) {
+            if self.nullifier_owner.get(nf) == Some(&entry.txid) {
                 self.nullifier_owner.remove(nf);
             }
         }
         for output in &entry.tx.outputs {
-            if self.commitment_owner.get(&output.commitment) == Some(txid) {
+            if self.commitment_owner.get(&output.commitment) == Some(&entry.txid) {
                 self.commitment_owner.remove(&output.commitment);
             }
         }
-        Some(entry)
     }
 
     /// Dequeues the next structurally admitted, not yet started proof job.
-    /// The returned job is marked in-flight; the caller MUST eventually pass a
-    /// result to `finish_job` or the reservation remains bounded in memory.
+    /// The returned job is marked in-flight and removed from the pending FIFO;
+    /// the caller MUST eventually pass a result to `finish_job` or the job
+    /// remains bounded in memory.
     pub fn next_job(&mut self) -> Option<VerifyJob> {
         while let Some(txid) = self.queue.pop_front() {
-            let status = self.entries.get(&txid).map(|entry| entry.status);
-            if status != Some(EntryStatus::Queued) {
-                continue;
+            if let Some(job) = self.begin_job(&txid) {
+                return Some(job);
             }
-            if let Some(entry) = self.entries.get_mut(&txid) {
-                entry.status = EntryStatus::InFlight;
-            }
-            return self.job_for(&txid).ok();
         }
         None
     }
 
-    fn job_for(&self, txid: &Hash) -> Result<VerifyJob, MempoolError> {
-        let entry = self
-            .entries
-            .get(txid)
-            .ok_or(MempoolError::UnknownJob(*txid))?;
-        Ok(VerifyJob {
+    /// Transitions one queued entry to in-flight and scrubs it from the FIFO.
+    /// Both the worker path and synchronous convenience paths use this so a
+    /// started job can never be dispatched twice or left as a queue orphan.
+    fn begin_job(&mut self, txid: &Hash) -> Option<VerifyJob> {
+        let entry = self.pending.get_mut(txid)?;
+        if entry.status != EntryStatus::Queued {
+            return None;
+        }
+        entry.status = EntryStatus::InFlight;
+        let job = VerifyJob {
             txid: *txid,
             statement: entry.tx.statement(),
             proof: entry.tx.proof.clone(),
-        })
+        };
+        self.remove_from_queue(txid);
+        Some(job)
     }
 
     /// Completes one worker job. `Ok(())` means the supplied verifier accepted
@@ -482,15 +500,24 @@ impl Mempool {
         result: Result<(), ProofVerifyError>,
         state: &State,
     ) -> Result<Admission, MempoolError> {
-        let status = match self.entries.get(txid) {
-            None => return Err(MempoolError::UnknownJob(*txid)),
+        if self.accepted.contains_key(txid) {
+            self.remove_from_queue(txid);
+            return Ok(Admission::Accepted { txid: *txid });
+        }
+        let status = match self.pending.get(txid) {
+            None => {
+                // Unknown ids cannot legitimately be queued; scrub any stale
+                // occurrence so completion never leaves queue debris.
+                self.remove_from_queue(txid);
+                return Err(MempoolError::UnknownJob(*txid));
+            }
             Some(entry) => entry.status,
         };
-        match status {
-            EntryStatus::Accepted => return Ok(Admission::Accepted { txid: *txid }),
-            EntryStatus::Queued => return Err(MempoolError::InvalidJobState(*txid)),
-            EntryStatus::InFlight => {}
+        if status == EntryStatus::Queued {
+            return Err(MempoolError::InvalidJobState(*txid));
         }
+        // A started/finished job must never linger in the pending FIFO.
+        self.remove_from_queue(txid);
         match result {
             Err(error) => {
                 self.remove_entry(txid);
@@ -498,17 +525,54 @@ impl Mempool {
             }
             Ok(()) => {
                 let tx = self
-                    .entries
+                    .pending
                     .get(txid)
                     .map(|entry| entry.tx.clone())
+                    .ok_or(MempoolError::UnknownJob(*txid))?;
+                let encoded_len = self
+                    .pending
+                    .get(txid)
+                    .map(|entry| entry.encoded_len)
                     .ok_or(MempoolError::UnknownJob(*txid))?;
                 if let Err(error) = self.validate_fields(&tx, state) {
                     self.remove_entry(txid);
                     return Err(error);
                 }
-                if let Some(entry) = self.entries.get_mut(txid) {
-                    entry.status = EntryStatus::Accepted;
+                // A different verified transaction may have won the same
+                // nullifier/commitment race while this proof was in flight.
+                if let Err(error) = self.validate_owner_conflicts(&tx) {
+                    self.remove_entry(txid);
+                    return Err(error);
                 }
+                let victims = match self.eviction_plan(&tx, encoded_len) {
+                    Ok(victims) => victims,
+                    Err(error) => {
+                        self.remove_entry(txid);
+                        return Err(error);
+                    }
+                };
+
+                // All checks passed. Commit victims, effect reservation and
+                // acceptance together; there are no fallible steps below.
+                self.remove_from_queue(txid);
+                let Some(mut entry) = self.pending.remove(txid) else {
+                    return Err(MempoolError::UnknownJob(*txid));
+                };
+                self.pending_bytes = self.pending_bytes.saturating_sub(entry.encoded_len);
+                for victim in victims {
+                    let _ = self.remove_entry(&victim);
+                }
+                entry.status = EntryStatus::Accepted;
+                self.accepted_bytes = self.accepted_bytes.saturating_add(entry.encoded_len);
+                for nf in &entry.tx.nullifiers {
+                    let previous = self.nullifier_owner.insert(*nf, *txid);
+                    debug_assert!(previous.is_none());
+                }
+                for output in &entry.tx.outputs {
+                    let previous = self.commitment_owner.insert(output.commitment, *txid);
+                    debug_assert!(previous.is_none());
+                }
+                self.accepted.insert(*txid, entry);
                 Ok(Admission::Accepted { txid: *txid })
             }
         }
@@ -529,10 +593,9 @@ impl Mempool {
             Admission::Queued { txid } => txid,
             other => return Ok(other),
         };
-        if let Some(entry) = self.entries.get_mut(&txid) {
-            entry.status = EntryStatus::InFlight;
-        }
-        let job = self.job_for(&txid)?;
+        let job = self
+            .begin_job(&txid)
+            .ok_or(MempoolError::UnknownJob(txid))?;
         let result = verifier.verify(&job.statement, &job.proof);
         self.finish_job(&txid, result, state)
     }
@@ -552,10 +615,9 @@ impl Mempool {
             Admission::Queued { txid } => txid,
             other => return Ok(other),
         };
-        if let Some(entry) = self.entries.get_mut(&txid) {
-            entry.status = EntryStatus::InFlight;
-        }
-        let job = self.job_for(&txid)?;
+        let job = self
+            .begin_job(&txid)
+            .ok_or(MempoolError::UnknownJob(txid))?;
         let result = verifier.verify(&job.statement, &job.proof);
         self.finish_job(&txid, result, state)
     }
@@ -563,16 +625,8 @@ impl Mempool {
     /// Deterministic block-candidate ordering: higher fee first, then smaller
     /// effect ID. Only fully verified entries are returned.
     pub fn select_for_block(&self, max_txs: usize, max_bytes: usize) -> Vec<Transaction> {
-        let mut candidates: Vec<&Entry> = self
-            .entries
-            .values()
-            .filter(|entry| entry.status == EntryStatus::Accepted)
-            .collect();
-        candidates.sort_by(|a, b| {
-            b.tx.fee
-                .cmp(&a.tx.fee)
-                .then_with(|| a.txid.cmp(&b.txid))
-        });
+        let mut candidates: Vec<&Entry> = self.accepted.values().collect();
+        candidates.sort_by(|a, b| b.tx.fee.cmp(&a.tx.fee).then_with(|| a.txid.cmp(&b.txid)));
         let mut selected = Vec::new();
         let mut used = 0usize;
         for entry in candidates {
@@ -593,12 +647,13 @@ impl Mempool {
     pub fn prune_after_block(&mut self, state: &State, committed: &[Transaction]) {
         let committed_ids: BTreeSet<Hash> = committed.iter().map(Transaction::txid).collect();
         let mut remove: Vec<Hash> = self
-            .entries
+            .pending
             .keys()
+            .chain(self.accepted.keys())
             .filter(|txid| committed_ids.contains(*txid))
             .copied()
             .collect();
-        for entry in self.entries.values() {
+        for entry in self.pending.values().chain(self.accepted.values()) {
             if self.validate_fields(&entry.tx, state).is_err() {
                 remove.push(entry.txid);
             }
@@ -616,9 +671,7 @@ mod tests {
     use super::*;
     use gram_state::{GenesisAllocation, GenesisConfig};
     use gram_tx::{Ciphertext, TxOutput};
-    use gram_types::{
-        CIPHERTEXT_LEN, ML_DSA_87_PUBLIC_KEY_LEN, TRANSACTION_VERSION,
-    };
+    use gram_types::{CIPHERTEXT_LEN, ML_DSA_87_PUBLIC_KEY_LEN, TRANSACTION_VERSION};
 
     struct AcceptAll;
     impl ProofVerifier for AcceptAll {
@@ -635,13 +688,18 @@ mod tests {
         }
     }
 
+    struct RejectAll;
+    impl ProofVerifier for RejectAll {
+        fn verify(&self, _: &[u8], _: &[u8]) -> Result<(), ProofVerifyError> {
+            Err(ProofVerifyError::Rejected)
+        }
+    }
+
     fn genesis() -> GenesisConfig {
         GenesisConfig {
             protocol_version: 0,
             network_label: b"gram-mempool-unit".to_vec(),
-            genesis_validator_pubkeys: (1u8..=4)
-                .map(|b| [b; ML_DSA_87_PUBLIC_KEY_LEN])
-                .collect(),
+            genesis_validator_pubkeys: (1u8..=4).map(|b| [b; ML_DSA_87_PUBLIC_KEY_LEN]).collect(),
             genesis_nonce: 9,
         }
     }
@@ -707,6 +765,13 @@ mod tests {
                 .unwrap(),
             Admission::Queued { txid }
         );
+        assert_eq!(mempool.queue.len(), 1);
+        assert!(mempool.queue.contains(&txid));
+        assert_eq!(mempool.pending_bytes(), mempool.total_bytes());
+        assert!(!mempool.nullifier_owner.contains_key(&tx.nullifiers[0]));
+        assert!(!mempool
+            .commitment_owner
+            .contains_key(&tx.outputs[0].commitment));
         assert_eq!(
             mempool
                 .admit_structural(tx.clone(), &state, RateKey::anonymous(), 0)
@@ -723,6 +788,8 @@ mod tests {
             mempool.finish_job(&txid, Ok(()), &state).unwrap(),
             Admission::Accepted { txid }
         );
+        assert!(mempool.queue.is_empty());
+        assert_eq!(mempool.pending_count(), 0);
         assert_eq!(mempool.accepted_count(), 1);
         assert_eq!(mempool.select_for_block(8, usize::MAX), vec![tx]);
         // Finishing an already accepted job is idempotent.
@@ -733,7 +800,7 @@ mod tests {
     }
 
     #[test]
-    fn rejected_proof_is_removed_and_releases_reservations() {
+    fn rejected_proof_is_removed_without_reservations_or_queue_orphans() {
         let state = state();
         let mut mempool = Mempool::new(cfg());
         let tx = tx(&state, 2, 10);
@@ -747,8 +814,11 @@ mod tests {
             Err(MempoolError::ProofRejected(ProofVerifyError::Rejected))
         );
         assert!(mempool.is_empty());
+        assert!(mempool.queue.is_empty());
+        assert!(mempool.nullifier_owner.is_empty());
+        assert!(mempool.commitment_owner.is_empty());
         assert_eq!(mempool.total_bytes(), 0);
-        // The nullifier/commitment reservations were released, so the same
+        // Nothing was reserved for the unverified entry, so the same
         // structurally valid effect can be retried after a transient failure.
         assert!(matches!(
             mempool
@@ -759,32 +829,115 @@ mod tests {
     }
 
     #[test]
-    fn effect_id_duplicate_and_nullifier_and_commitment_conflicts_reject() {
+    fn unverified_conflicts_are_not_reserved_until_atomic_verified_promotion() {
         let state = state();
         let mut mempool = Mempool::new(cfg());
-        let tx = tx(&state, 3, 10);
+        let a = tx(&state, 3, 10);
+        let mut b = tx_with_tag(&state, 4, 10);
+        b.nullifiers[0] = a.nullifiers[0];
+        let mut c = tx_with_tag(&state, 5, 10);
+        c.outputs[0].commitment = a.outputs[0].commitment;
+        let (aid, bid, cid) = (a.txid(), b.txid(), c.txid());
+
+        // B and C conflict with A, but A is still unverified. No effect is
+        // reserved and the bounded verification queue accepts all three.
+        for item in [&a, &b, &c] {
+            assert_eq!(
+                mempool
+                    .admit_structural(item.clone(), &state, RateKey::anonymous(), 0)
+                    .unwrap(),
+                Admission::Queued { txid: item.txid() }
+            );
+        }
+        assert_eq!(mempool.pending_count(), 3);
+        assert_eq!(mempool.queued_count(), 3);
+        assert_eq!(mempool.accepted_count(), 0);
+        assert!(mempool.nullifier_owner.is_empty());
+        assert!(mempool.commitment_owner.is_empty());
+
+        // A wins verification and atomically reserves both nullifiers and both
+        // commitments on promotion.
+        assert_eq!(mempool.next_job().unwrap().txid, aid);
+        assert_eq!(
+            mempool.finish_job(&aid, Ok(()), &state).unwrap(),
+            Admission::Accepted { txid: aid }
+        );
+        for nf in &a.nullifiers {
+            assert_eq!(mempool.nullifier_owner.get(nf), Some(&aid));
+        }
+        for output in &a.outputs {
+            assert_eq!(mempool.commitment_owner.get(&output.commitment), Some(&aid));
+        }
+
+        // B and C each pass proof verification, then lose the accepted-effect
+        // race. They are removed without partial reservations or queue debris.
+        assert_eq!(mempool.next_job().unwrap().txid, bid);
+        assert_eq!(
+            mempool.finish_job(&bid, Ok(()), &state),
+            Err(MempoolError::NullifierConflict(a.nullifiers[0]))
+        );
+        assert_eq!(mempool.next_job().unwrap().txid, cid);
+        assert_eq!(
+            mempool.finish_job(&cid, Ok(()), &state),
+            Err(MempoolError::CommitmentConflict(a.outputs[0].commitment))
+        );
+        assert_eq!(mempool.accepted_count(), 1);
+        assert_eq!(mempool.pending_count(), 0);
+        assert!(mempool.queue.is_empty());
+
+        // B's second nullifier and first commitment were never reserved, even
+        // though B failed only on its first nullifier. A fresh transaction can
+        // claim those effects and be accepted.
+        let mut reuse = tx_with_tag(&state, 6, 10);
+        reuse.nullifiers[0] = b.nullifiers[1];
+        reuse.outputs[0].commitment = b.outputs[0].commitment;
+        let rid = reuse.txid();
+        assert_eq!(
+            mempool
+                .admit_and_verify(reuse, &state, RateKey::anonymous(), 0, &AcceptAll)
+                .unwrap(),
+            Admission::Accepted { txid: rid }
+        );
+        assert_eq!(mempool.nullifier_owner.get(&b.nullifiers[1]), Some(&rid));
+        assert_eq!(
+            mempool.commitment_owner.get(&b.outputs[0].commitment),
+            Some(&rid)
+        );
+        assert_eq!(mempool.nullifier_owner.get(&a.nullifiers[0]), Some(&aid));
+    }
+
+    #[test]
+    fn accepted_effect_conflicts_are_rejected_before_queueing() {
+        let state = state();
+        let mut mempool = Mempool::new(cfg());
+        let accepted = tx(&state, 7, 10);
         mempool
-            .admit_structural(tx.clone(), &state, RateKey::anonymous(), 0)
+            .admit_and_verify(
+                accepted.clone(),
+                &state,
+                RateKey::anonymous(),
+                0,
+                &AcceptAll,
+            )
             .unwrap();
-        let mut same_nf = tx_with_tag(&state, 4, 10);
-        same_nf.nullifiers[0] = tx.nullifiers[0];
+
+        let mut same_nf = tx_with_tag(&state, 8, 10);
+        same_nf.nullifiers[0] = accepted.nullifiers[0];
         assert_eq!(
             mempool.admit_structural(same_nf, &state, RateKey::anonymous(), 0),
-            Err(MempoolError::NullifierConflict(tx.nullifiers[0]))
+            Err(MempoolError::NullifierConflict(accepted.nullifiers[0]))
         );
-        let mut same_commit = tx_with_tag(&state, 5, 10);
-        same_commit.outputs[1].commitment = tx.outputs[0].commitment;
+        let mut same_commit = tx_with_tag(&state, 9, 10);
+        same_commit.outputs[1].commitment = accepted.outputs[0].commitment;
         assert_eq!(
             mempool.admit_structural(same_commit, &state, RateKey::anonymous(), 0),
-            Err(MempoolError::CommitmentConflict(tx.outputs[0].commitment))
+            Err(MempoolError::CommitmentConflict(
+                accepted.outputs[0].commitment
+            ))
         );
-        // A structurally valid non-conflicting effect is still accepted.
-        assert!(matches!(
-            mempool
-                .admit_structural(tx_with_tag(&state, 6, 10), &state, RateKey::anonymous(), 0)
-                .unwrap(),
-            Admission::Queued { .. }
-        ));
+        assert_eq!(mempool.accepted_count(), 1);
+        assert_eq!(mempool.pending_count(), 0);
+        assert!(mempool.queue.is_empty());
     }
 
     // Distinct tags outside the conflicting field keep both nullifiers and
@@ -814,7 +967,10 @@ mod tests {
         short_proof.proof.pop();
         assert_eq!(
             mempool.admit_structural(short_proof, &state, RateKey::anonymous(), 0),
-            Err(MempoolError::ProofWireLength { expected: CANONICAL_PROOF_BYTES, actual: CANONICAL_PROOF_BYTES - 1 })
+            Err(MempoolError::ProofWireLength {
+                expected: CANONICAL_PROOF_BYTES,
+                actual: CANONICAL_PROOF_BYTES - 1
+            })
         );
         let mut expired = base.clone();
         expired.valid_until = state.height();
@@ -832,7 +988,8 @@ mod tests {
         // transaction that reuses one of its nullifiers.
         let included = tx(&state, 11, 1);
         let mut next = state.clone();
-        next.apply_block(1, &[included.clone()], &AcceptAll).unwrap();
+        next.apply_block(1, &[included.clone()], &AcceptAll)
+            .unwrap();
         state = next;
         assert_eq!(
             mempool.admit_structural(included, &state, RateKey::anonymous(), 0),
@@ -889,7 +1046,94 @@ mod tests {
     }
 
     #[test]
-    fn deterministic_eviction_replaces_only_lower_priority_verified_entries() {
+    fn unverified_queue_never_evicts_or_reserves_the_accepted_pool() {
+        let state = state();
+        let low = tx(&state, 30, 2);
+        let high = tx(&state, 32, 100);
+        let mut config = cfg();
+        config.max_transactions = 1;
+        config.max_verify_queue = 4;
+        // The accepted pool can hold exactly one transaction. The independent
+        // verification queue may temporarily hold more bytes than this.
+        config.max_bytes = low.encode().len();
+        config.rate_capacity = 100;
+        let mut mempool = Mempool::new(config);
+        mempool
+            .admit_and_verify(low.clone(), &state, RateKey::anonymous(), 0, &AcceptAll)
+            .unwrap();
+        assert_eq!(mempool.accepted_count(), 1);
+        assert_eq!(mempool.accepted_bytes(), low.encode().len());
+
+        // A much higher-fee but unverified transaction is only queued. It does
+        // not evict low, consume accepted bytes, or reserve its effects.
+        assert_eq!(
+            mempool
+                .admit_structural(high.clone(), &state, RateKey::anonymous(), 0)
+                .unwrap(),
+            Admission::Queued { txid: high.txid() }
+        );
+        assert!(mempool.is_accepted(&low.txid()));
+        assert!(!mempool.is_accepted(&high.txid()));
+        assert_eq!(mempool.accepted_count(), 1);
+        assert_eq!(mempool.pending_count(), 1);
+        assert_eq!(mempool.select_for_block(8, usize::MAX), vec![low.clone()]);
+        assert_eq!(mempool.accepted_bytes(), low.encode().len());
+        assert_eq!(mempool.pending_bytes(), high.encode().len());
+        assert!(mempool.total_bytes() > mempool.config().max_bytes);
+        assert!(!mempool.nullifier_owner.contains_key(&high.nullifiers[0]));
+        assert!(!mempool
+            .commitment_owner
+            .contains_key(&high.outputs[0].commitment));
+
+        // Rejecting the high-fee proof leaves the accepted pool untouched.
+        let job = mempool.next_job().unwrap();
+        assert_eq!(job.txid, high.txid());
+        assert_eq!(
+            mempool.finish_job(&high.txid(), Err(ProofVerifyError::Rejected), &state),
+            Err(MempoolError::ProofRejected(ProofVerifyError::Rejected))
+        );
+        assert!(mempool.is_accepted(&low.txid()));
+        assert_eq!(mempool.accepted_count(), 1);
+        assert_eq!(mempool.pending_count(), 0);
+        assert!(mempool.queue.is_empty());
+        assert_eq!(mempool.nullifier_owner.len(), 2);
+        assert_eq!(mempool.commitment_owner.len(), 2);
+
+        // Once (and only once) verification succeeds, the strictly higher-fee
+        // candidate may replace low inside the verified accepted pool.
+        assert_eq!(
+            mempool
+                .admit_structural(high.clone(), &state, RateKey::anonymous(), 0)
+                .unwrap(),
+            Admission::Queued { txid: high.txid() }
+        );
+        assert!(mempool.is_accepted(&low.txid()));
+        let job = mempool.next_job().unwrap();
+        assert_eq!(job.txid, high.txid());
+        assert_eq!(
+            mempool.finish_job(&high.txid(), Ok(()), &state).unwrap(),
+            Admission::Accepted { txid: high.txid() }
+        );
+        assert!(!mempool.is_accepted(&low.txid()));
+        assert!(mempool.is_accepted(&high.txid()));
+        assert_eq!(mempool.len(), 1);
+        assert_eq!(mempool.accepted_count(), 1);
+        assert_eq!(mempool.pending_count(), 0);
+        assert!(mempool.queue.is_empty());
+        assert_eq!(mempool.accepted_bytes(), high.encode().len());
+        assert_eq!(
+            mempool.nullifier_owner.get(&high.nullifiers[0]),
+            Some(&high.txid())
+        );
+        assert_eq!(
+            mempool.commitment_owner.get(&high.outputs[0].commitment),
+            Some(&high.txid())
+        );
+        assert!(!mempool.nullifier_owner.contains_key(&low.nullifiers[0]));
+    }
+
+    #[test]
+    fn verified_eviction_requires_a_strictly_higher_fee() {
         let state = state();
         let mut config = cfg();
         config.max_transactions = 1;
@@ -897,42 +1141,247 @@ mod tests {
         config.max_bytes = 10 * 1024 * 1024;
         config.rate_capacity = 100;
         let mut mempool = Mempool::new(config);
-        let low = tx(&state, 30, 2);
+        let original = tx(&state, 70, 10);
+        // Choose an equal-fee candidate with the smaller txid. The old
+        // (fee, txid) tie-break would have replaced original before proof
+        // verification; strict fee priority must not.
+        let equal_fee = (71u64..10_000)
+            .map(|tag| tx(&state, tag, 10))
+            .find(|candidate| candidate.txid() < original.txid())
+            .expect("a smaller equal-fee txid exists in the search range");
         mempool
-            .admit_and_verify(low.clone(), &state, RateKey::anonymous(), 0, &AcceptAll)
+            .admit_and_verify(
+                original.clone(),
+                &state,
+                RateKey::anonymous(),
+                0,
+                &AcceptAll,
+            )
             .unwrap();
-        let high = tx(&state, 32, 20);
-        mempool
-            .admit_and_verify(high.clone(), &state, RateKey::anonymous(), 0, &AcceptAll)
-            .unwrap();
-        assert!(!mempool.is_accepted(&low.txid()));
-        assert!(mempool.is_accepted(&high.txid()));
-        assert_eq!(mempool.len(), 1);
-        // A lower-priority newcomer cannot evict the verified high-fee entry.
-        let lower = tx(&state, 33, 1);
         assert_eq!(
-            mempool.admit_structural(lower, &state, RateKey::anonymous(), 0),
+            mempool.admit_and_verify(
+                equal_fee.clone(),
+                &state,
+                RateKey::anonymous(),
+                0,
+                &AcceptAll,
+            ),
             Err(MempoolError::MempoolFull)
         );
-        assert!(mempool.is_accepted(&high.txid()));
-        assert!(mempool.total_bytes() <= mempool.config().max_bytes);
+        assert!(mempool.is_accepted(&original.txid()));
+        assert!(!mempool.is_accepted(&equal_fee.txid()));
+        assert!(mempool.get(&equal_fee.txid()).is_none());
+        assert_eq!(mempool.pending_count(), 0);
+        assert!(mempool.queue.is_empty());
+        assert_eq!(
+            mempool.nullifier_owner.get(&original.nullifiers[0]),
+            Some(&original.txid())
+        );
+
+        let higher = tx(&state, 72, 11);
+        assert_eq!(
+            mempool
+                .admit_and_verify(higher.clone(), &state, RateKey::anonymous(), 0, &AcceptAll,)
+                .unwrap(),
+            Admission::Accepted {
+                txid: higher.txid()
+            }
+        );
+        assert!(!mempool.is_accepted(&original.txid()));
+        assert!(mempool.is_accepted(&higher.txid()));
+        assert_eq!(mempool.len(), 1);
+        assert_eq!(mempool.accepted_bytes(), higher.encode().len());
+        assert_eq!(mempool.pending_count(), 0);
+        assert!(mempool.queue.is_empty());
+        assert!(!mempool
+            .nullifier_owner
+            .contains_key(&original.nullifiers[0]));
+        assert_eq!(
+            mempool.nullifier_owner.get(&higher.nullifiers[0]),
+            Some(&higher.txid())
+        );
     }
 
     #[test]
-    fn prune_after_block_removes_committed_and_expired_entries() {
+    fn synchronous_and_raw_verify_paths_leave_no_queue_orphans() {
+        let state = state();
+        let mut mempool = Mempool::new(cfg());
+        let accepted = tx(&state, 80, 10);
+        assert_eq!(
+            mempool
+                .admit_and_verify(
+                    accepted.clone(),
+                    &state,
+                    RateKey::anonymous(),
+                    0,
+                    &AcceptAll,
+                )
+                .unwrap(),
+            Admission::Accepted {
+                txid: accepted.txid()
+            }
+        );
+        assert!(mempool.queue.is_empty());
+        assert_eq!(mempool.pending_count(), 0);
+        assert_eq!(mempool.next_job(), None);
+
+        assert_eq!(
+            mempool
+                .admit_and_verify(
+                    accepted.clone(),
+                    &state,
+                    RateKey::anonymous(),
+                    0,
+                    &AcceptAll,
+                )
+                .unwrap(),
+            Admission::Duplicate {
+                txid: accepted.txid()
+            }
+        );
+        assert!(mempool.queue.is_empty());
+
+        let raw_accepted = tx(&state, 81, 10).encode();
+        assert!(matches!(
+            mempool
+                .admit_raw_and_verify(&raw_accepted, &state, RateKey::anonymous(), 0, &AcceptAll,)
+                .unwrap(),
+            Admission::Accepted { .. }
+        ));
+        assert!(mempool.queue.is_empty());
+        assert_eq!(mempool.pending_count(), 0);
+        assert_eq!(mempool.next_job(), None);
+
+        let rejected = tx(&state, 82, 10);
+        assert_eq!(
+            mempool.admit_and_verify(
+                rejected.clone(),
+                &state,
+                RateKey::anonymous(),
+                0,
+                &RejectAll,
+            ),
+            Err(MempoolError::ProofRejected(ProofVerifyError::Rejected))
+        );
+        assert!(mempool.queue.is_empty());
+        assert_eq!(mempool.pending_count(), 0);
+        assert!(mempool.get(&rejected.txid()).is_none());
+
+        let raw_rejected = tx(&state, 83, 10).encode();
+        assert_eq!(
+            mempool.admit_raw_and_verify(
+                &raw_rejected,
+                &state,
+                RateKey::anonymous(),
+                0,
+                &RejectAll,
+            ),
+            Err(MempoolError::ProofRejected(ProofVerifyError::Rejected))
+        );
+        assert!(mempool.queue.is_empty());
+        assert_eq!(mempool.pending_count(), 0);
+        assert_eq!(mempool.next_job(), None);
+    }
+
+    #[test]
+    fn remove_entry_and_finish_job_scrub_every_queue_occurrence() {
+        let state = state();
+        let mut mempool = Mempool::new(cfg());
+        let first = tx(&state, 90, 10);
+        let removed = tx(&state, 91, 10);
+        let last = tx(&state, 92, 10);
+        for item in [&first, &removed, &last] {
+            mempool
+                .admit_structural(item.clone(), &state, RateKey::anonymous(), 0)
+                .unwrap();
+        }
+        let queue_ids =
+            |mempool: &Mempool| -> Vec<Hash> { mempool.queue.iter().copied().collect() };
+        assert_eq!(
+            queue_ids(&mempool),
+            vec![first.txid(), removed.txid(), last.txid()]
+        );
+        assert!(mempool.remove_entry(&removed.txid()).is_some());
+        assert_eq!(queue_ids(&mempool), vec![first.txid(), last.txid()]);
+        assert_eq!(mempool.pending_count(), 2);
+
+        // Even if an in-flight transition left its id behind, finish_job
+        // scrubs it on completion.
+        mempool.pending.get_mut(&first.txid()).unwrap().status = EntryStatus::InFlight;
+        assert_eq!(
+            mempool.finish_job(&first.txid(), Ok(()), &state).unwrap(),
+            Admission::Accepted { txid: first.txid() }
+        );
+        assert_eq!(queue_ids(&mempool), vec![last.txid()]);
+        assert!(mempool.is_accepted(&first.txid()));
+
+        // An invalid-state finish must leave a still-queued job dispatchable.
+        assert_eq!(
+            mempool.finish_job(&last.txid(), Ok(()), &state),
+            Err(MempoolError::InvalidJobState(last.txid()))
+        );
+        assert_eq!(mempool.next_job().unwrap().txid, last.txid());
+        assert_eq!(
+            mempool.finish_job(&last.txid(), Ok(()), &state).unwrap(),
+            Admission::Accepted { txid: last.txid() }
+        );
+        assert!(mempool.queue.is_empty());
+        assert_eq!(mempool.pending_count(), 0);
+    }
+
+    #[test]
+    fn prune_after_block_removes_committed_and_expired_entries_and_scrubs_queue() {
         let state = state();
         let mut mempool = Mempool::new(cfg());
         let included = tx(&state, 40, 10);
         let mut expiring = tx(&state, 41, 10);
         expiring.valid_until = 1;
-        for item in [&included, &expiring] {
-            mempool
-                .admit_and_verify(item.clone(), &state, RateKey::anonymous(), 0, &AcceptAll)
-                .unwrap();
+        let survivor = tx(&state, 42, 10);
+        mempool
+            .admit_and_verify(
+                included.clone(),
+                &state,
+                RateKey::anonymous(),
+                0,
+                &AcceptAll,
+            )
+            .unwrap();
+        for item in [&expiring, &survivor] {
+            assert!(matches!(
+                mempool
+                    .admit_structural(item.clone(), &state, RateKey::anonymous(), 0)
+                    .unwrap(),
+                Admission::Queued { .. }
+            ));
         }
+        assert_eq!(
+            mempool.queue.iter().copied().collect::<Vec<_>>(),
+            vec![expiring.txid(), survivor.txid()]
+        );
         let mut next = state.clone();
-        next.apply_block(1, &[included.clone()], &AcceptAll).unwrap();
+        next.apply_block(1, &[included.clone()], &AcceptAll)
+            .unwrap();
         mempool.prune_after_block(&next, &[included.clone()]);
+        assert_eq!(mempool.accepted_count(), 0);
+        assert_eq!(mempool.pending_count(), 1);
+        assert!(mempool.get(&included.txid()).is_none());
+        assert!(mempool.get(&expiring.txid()).is_none());
+        assert_eq!(
+            mempool.queue.iter().copied().collect::<Vec<_>>(),
+            vec![survivor.txid()]
+        );
+        assert_eq!(mempool.accepted_bytes(), 0);
+        assert_eq!(mempool.pending_bytes(), survivor.encode().len());
+        assert_eq!(mempool.next_job().unwrap().txid, survivor.txid());
+        assert_eq!(
+            mempool.finish_job(&survivor.txid(), Ok(()), &next).unwrap(),
+            Admission::Accepted {
+                txid: survivor.txid()
+            }
+        );
+        assert!(mempool.queue.is_empty());
+        assert_eq!(mempool.pending_count(), 0);
+        assert!(mempool.remove_entry(&survivor.txid()).is_some());
         assert!(mempool.is_empty());
         assert_eq!(mempool.total_bytes(), 0);
     }
@@ -949,6 +1398,9 @@ mod tests {
                 .unwrap(),
             Admission::Accepted { .. }
         ));
+        assert!(mempool.queue.is_empty());
+        assert_eq!(mempool.pending_count(), 0);
+        assert_eq!(mempool.accepted_count(), 1);
         let mut other = Mempool::new(cfg());
         bytes.pop();
         assert!(matches!(

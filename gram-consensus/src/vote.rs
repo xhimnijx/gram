@@ -8,7 +8,7 @@ use gram_types::{hash_tagged, validator_id, Hash};
 use crate::{
     Block, ConsensusError, DOMAIN_PROPOSAL, DOMAIN_VOTE, MAX_BLOCK_BYTES,
     MAX_PROPOSAL_BYTES, MAX_SIGNED_PROPOSAL_BYTES, MAX_SIGNED_VOTE_BYTES, PROPOSAL_CONTEXT,
-    VALIDATOR_COUNT, VOTE_CONTEXT, WIRE_VERSION,
+    PROPOSAL_VERSION, VALIDATOR_COUNT, VOTE_CONTEXT, WIRE_VERSION,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -161,30 +161,41 @@ impl SignedVote {
 }
 
 /// A proposal carries the complete canonical block. It is signed under a
-/// distinct FIPS 204 context from votes and peer envelopes.
+/// distinct FIPS 204 context from votes and peer envelopes. `valid_round` is
+/// the round in which the proposer last observed a 2f+1 prevote quorum for
+/// `block` (`None` is Tendermint's `validRound = -1`): a correct proposer
+/// re-proposes its locked/valid block with this field set.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Proposal {
     pub chain_id: Hash,
     pub height: u64,
     pub round: u64,
     pub proposer: u8,
+    pub valid_round: Option<u64>,
     pub block: Block,
 }
 
 impl Proposal {
     fn write_fields(&self, e: &mut Encoder) {
-        e.put_u8(WIRE_VERSION);
+        e.put_u8(PROPOSAL_VERSION);
         e.put_fixed(&self.chain_id);
         e.put_u64(self.height);
         e.put_u64(self.round);
         e.put_u8(self.proposer);
+        match self.valid_round {
+            None => e.put_u8(0),
+            Some(round) => {
+                e.put_u8(1);
+                e.put_u64(round);
+            }
+        }
         let block_bytes = self.block.encode();
         e.put_bytes(&block_bytes);
     }
 
     fn read_fields(d: &mut Decoder<'_>) -> Result<Self, ConsensusError> {
         let version = d.u8()?;
-        if version != WIRE_VERSION {
+        if version != PROPOSAL_VERSION {
             return Err(ConsensusError::InvalidWireVersion {
                 what: "proposal",
                 got: version,
@@ -197,6 +208,11 @@ impl Proposal {
         if proposer as usize >= VALIDATOR_COUNT {
             return Err(ConsensusError::InvalidValidatorIndex { index: proposer });
         }
+        let valid_round = match d.u8()? {
+            0 => None,
+            1 => Some(d.u64()?),
+            other => return Err(ConsensusError::InvalidProposalValidRound(other)),
+        };
         let block_bytes = d.bytes(MAX_BLOCK_BYTES)?;
         let block = Block::decode(block_bytes)?;
         if block.chain_id != chain_id {
@@ -213,6 +229,7 @@ impl Proposal {
             height,
             round,
             proposer,
+            valid_round,
             block,
         })
     }
@@ -459,11 +476,37 @@ mod tests {
             height: 3,
             round: 1,
             proposer: 2,
+            valid_round: Some(0),
             block,
         };
         let signed = sign_proposal(&keys[2].signing_key, proposal.clone()).unwrap();
         validators.verify_proposal(&signed).unwrap();
         assert_eq!(SignedProposal::decode(&signed.encode()).unwrap(), signed);
+        assert_eq!(
+            SignedProposal::decode(&signed.encode())
+                .unwrap()
+                .proposal
+                .valid_round,
+            Some(0)
+        );
+        let mut fresh = proposal.clone();
+        fresh.valid_round = None;
+        assert_eq!(
+            Proposal::decode(&fresh.encode()).unwrap().valid_round,
+            None
+        );
+        // Proposal v1 is a distinct wire version from votes/certificates, and
+        // an unknown valid_round presence tag is rejected rather than treated
+        // as a valid proposal.
+        let mut bytes = proposal.encode();
+        assert_eq!(bytes[0], PROPOSAL_VERSION);
+        assert_ne!(PROPOSAL_VERSION, WIRE_VERSION);
+        let valid_tag_at = 1 + 64 + 8 + 8 + 1;
+        bytes[valid_tag_at] = 2;
+        assert!(matches!(
+            Proposal::decode(&bytes),
+            Err(ConsensusError::InvalidProposalValidRound(2))
+        ));
         assert_ne!(PROPOSAL_CONTEXT, VOTE_CONTEXT);
         // Signing the same digest under the vote context does not verify as a
         // proposal, and vice versa.

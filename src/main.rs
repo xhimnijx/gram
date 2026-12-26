@@ -353,18 +353,16 @@ fn run_selftest() -> Result<(), String> {
     bad.inputs[1] = bad.inputs[0];
     bad.outputs[0].value = 160;
     bad.outputs[1].value = 35;
-    let bad_vec = evaluate_witness(&bad).unwrap();
     assert_eq!(
-        check_node_uniqueness(&bad_vec).unwrap_err(),
+        evaluate_witness(&bad).unwrap_err(),
         RelationError::DuplicateNullifier
     );
     let mut bad = real.clone();
     bad.fee = 4;
     bad.outputs[0].value = 68;
     bad.outputs[1] = bad.outputs[0];
-    let bad_vec = evaluate_witness(&bad).unwrap();
     assert_eq!(
-        check_node_uniqueness(&bad_vec).unwrap_err(),
+        evaluate_witness(&bad).unwrap_err(),
         RelationError::DuplicateCommitment
     );
 
@@ -405,8 +403,18 @@ fn run_selftest() -> Result<(), String> {
 
 fn run_cycles() -> Result<(), String> {
     let mut counts = Vec::new();
-    for (name, scenario) in [("real", Scenario::Real), ("dummy", Scenario::Dummy)] {
-        let witness = build_witness(scenario);
+    let real = build_witness(Scenario::Real);
+    let mixed_one = build_witness(Scenario::Dummy);
+    let mut mixed_zero = mixed_one.clone();
+    mixed_zero.inputs[1].index = 0;
+    let mut mixed_alt = mixed_one.clone();
+    mixed_alt.inputs[1].index = 0xAAAA_5555;
+    for (name, witness) in [
+        ("real_indices_0_1", real),
+        ("mixed_indices_0_1", mixed_one),
+        ("mixed_indices_0_0", mixed_zero),
+        ("mixed_indices_0_AAAA5555", mixed_alt),
+    ] {
         let expected = evaluate_witness(&witness).map_err(|e| format!("relation: {e:?}"))?;
         let wire = encode(&witness);
         let env = ExecutorEnv::builder()
@@ -422,18 +430,21 @@ fn run_cycles() -> Result<(), String> {
         counts.push((name, cycles));
         println!("scenario={name} guard_cycles={cycles} segments={} journal_matches={}", info.segments.len(), journal == expected.statement);
     }
-    if counts[0].1 != counts[1].1 {
+    if counts.iter().any(|(_, cycles)| *cycles != counts[0].1) {
         return Err(format!(
-            "real/dummy RISC-V cycle counts differ: {} vs {}",
-            counts[0].1, counts[1].1
+            "varied-index RISC-V cycle counts differ: {counts:?}"
         ));
     }
     fs::create_dir_all("artifacts").map_err(|e| format!("mkdir artifacts: {e}"))?;
     fs::write(
         "artifacts/cycle-comparison.txt",
         format!(
-            "real_cycles={}\ndummy_cycles={}\nequal=true\n",
-            counts[0].1, counts[1].1
+            "{}\nequal=true\n",
+            counts
+                .iter()
+                .map(|(name, cycles)| format!("{name}={cycles}"))
+                .collect::<Vec<_>>()
+                .join("\n")
         ),
     )
     .map_err(|e| format!("write cycle comparison: {e}"))?;

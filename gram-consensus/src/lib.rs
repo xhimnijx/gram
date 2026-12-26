@@ -36,6 +36,18 @@ pub use vote::{
 pub const VALIDATOR_COUNT: usize = 4;
 /// Quorum for prevotes, precommits and finality certificates.
 pub const QUORUM: usize = 3;
+/// `f + 1` for the fixed four-validator set (`f = 1`). Two distinct validators
+/// with verified votes from the same future round let a lagging node skip to
+/// that round, as in standard Tendermint.
+pub const ROUND_SKIP_QUORUM: usize = 2;
+/// Bounded look-ahead for buffered verified future-round votes. A vote more
+/// than this many rounds ahead of the current round is ignored after signature
+/// verification and never stored.
+pub const MAX_FUTURE_ROUNDS: u64 = 32;
+/// Bounded look-back for round votes kept for `valid_round` polka checks and
+/// late finality certificates. Votes older than `round - MAX_PAST_ROUNDS`
+/// are pruned when the round advances.
+pub const MAX_PAST_ROUNDS: u64 = 64;
 /// The only block wire version implemented in Phase 4.
 pub const BLOCK_VERSION: u8 = 0;
 /// Hard block byte cap (8 MiB). The cap takes precedence over the count cap.
@@ -57,6 +69,10 @@ pub const MAX_CERTIFICATE_BYTES: usize = 64 * 1024;
 pub const MAX_CONSENSUS_MESSAGE_BYTES: usize = 1 + 4 + MAX_SIGNED_PROPOSAL_BYTES;
 
 pub const WIRE_VERSION: u8 = 0;
+/// Proposal wire version. v1 adds the signed `valid_round` field used by the
+/// Tendermint valid-value re-proposal rule. Votes and certificates stay on
+/// `WIRE_VERSION`; only the proposal encoding and its digest change.
+pub const PROPOSAL_VERSION: u8 = 1;
 
 // Domain tags for hashes and FIPS 204 signing contexts. Vote and proposal
 // digests are domain-separated; the FIPS contexts are a second, independent
@@ -90,6 +106,7 @@ pub enum ConsensusError {
     InvalidWireVersion { what: &'static str, got: u8 },
     InvalidVoteKind(u8),
     InvalidVoteValue(u8),
+    InvalidProposalValidRound(u8),
     InvalidMessageTag(u8),
     BlockTooLarge { actual: usize, max: usize },
     TooManyTransactions { actual: usize, max: usize },
@@ -100,6 +117,7 @@ pub enum ConsensusError {
     InvalidBlock,
     CannotProposeInStep(Step),
     ConflictingProposal,
+    MustReproposeValidBlock,
     Equivocation { validator: u8 },
     InsufficientVotes { got: usize, need: usize },
     CertificateNotIncreasing { validator: u8 },

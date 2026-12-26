@@ -10,15 +10,17 @@ Track B's `gram-zk-verifier` and `docs/TIER_T_POSEIDON2_MANIFEST.md` / `docs/GRA
 
 The guest relation now uses the finalized `gram/v0/*` domains, `gram/v0/empty-leaf`, the 547-byte `gram/v0/statement`, and the pre-state chain ID derived from raw ML-DSA-87 validator keys. It calls `env::commit_slice(&statement)`, so the journal is the raw 547 bytes with no serde length prefix. The host harness reads `receipt.journal.bytes` directly.
 
-**Final guest ID words:** `[75617927, 2285394564, 3622579458, 4176636290, 3343021649, 3292175956, 635469714, 2638468755]`  
-**Guest ID hex (little-endian words):** `87d68104845a3888022decd78269f2f8517642c7549e3ac4927fe02593d6439d`  
-**Guest ELF SHA-256:** `20bde83f616fe7aaa9c619f5ca8e6232cff8747e2cf4262667bf3db15fd49fc0`
+**Final guest ID words:** `[1959567955, 2587277637, 2110549540, 1527498470, 508699292, 1731456382, 3352463741, 1645606516]`  
+**Guest ID hex (little-endian words):** `53a2cc7445b9369a246ecc7de6c60b5b9c22521e7eed33677d89d2c774f61562`  
+**Guest ELF SHA-256:** `e0cb4a4bbb6a012b133f949023888d9ec26fb58f1b98beb14e8c21ce4f2e55e2`
 
 Executor-mode IPC via prebuilt `r0vm` reports:
 
 ```text
-scenario=real  guard_cycles=4211755 segments=5 journal_matches=true
-scenario=dummy guard_cycles=4211755 segments=5 journal_matches=true
+scenario=real_indices_0_1 guard_cycles=4273422 segments=5 journal_matches=true
+scenario=mixed_indices_0_1 guard_cycles=4273422 segments=5 journal_matches=true
+scenario=mixed_indices_0_0 guard_cycles=4273422 segments=5 journal_matches=true
+scenario=mixed_indices_0_AAAA5555 guard_cycles=4273422 segments=5 journal_matches=true
 cycle_counts_equal=true
 ```
 

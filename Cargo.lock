@@ -1186,6 +1186,7 @@ dependencies = [
  "libcrux-ml-kem",
  "serde_json",
  "sha2",
+ "zeroize",
 ]
 
 [[package]]
@@ -1318,6 +1319,8 @@ dependencies = [
  "gram-note",
  "gram-tx",
  "gram-types",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]

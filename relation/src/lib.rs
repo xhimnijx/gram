@@ -162,14 +162,14 @@ pub fn empty_roots(g: &Hash) -> [Hash; DEPTH + 1] {
 pub fn path_root(g: &Hash, commitment: &Hash, index: u32, path: &Path) -> Hash {
     let mut current = h_leaf(g, commitment);
     for (level, sibling) in path.iter().enumerate() {
-        let left;
-        let right;
-        if ((index >> level) & 1) == 0 {
-            left = current;
-            right = *sibling;
-        } else {
-            left = *sibling;
-            right = current;
+        // Branchless conditional swap. The bit selects which child is left;
+        // no index-dependent control flow reaches the hash or prover trace.
+        let mask = 0u8.wrapping_sub(((index >> level) & 1) as u8);
+        let mut left = [0u8; 64];
+        let mut right = [0u8; 64];
+        for byte in 0..64 {
+            left[byte] = (current[byte] & !mask) | (sibling[byte] & mask);
+            right[byte] = (sibling[byte] & !mask) | (current[byte] & mask);
         }
         current = h_node(g, level as u8, &left, &right);
     }
@@ -262,6 +262,12 @@ pub fn evaluate_witness(witness: &Witness) -> Result<Vector, RelationError> {
         .ok_or(RelationError::Arithmetic)?;
     if sum_in != rhs {
         return Err(RelationError::Conservation);
+    }
+    if nullifiers[0] == nullifiers[1] {
+        return Err(RelationError::DuplicateNullifier);
+    }
+    if output_commitments[0] == output_commitments[1] {
+        return Err(RelationError::DuplicateCommitment);
     }
 
     let mut statement = Vec::with_capacity(STATEMENT_TAG.len() + 1 + 64 + 1 + 64 + 8 + 8 + 6 * 64);

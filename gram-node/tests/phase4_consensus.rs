@@ -8,6 +8,8 @@
 
 use std::collections::BTreeSet;
 use std::error::Error;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use gram_consensus::{
     proposer_for, sign_proposal, sign_vote, Block, ConsensusMessage, Proposal, Step, Vote, VoteKind,
@@ -15,8 +17,8 @@ use gram_consensus::{
 use gram_crypto::ml_dsa_validator_only::{generate_key_pair, MlDsaKeyPair};
 use gram_mempool::{Admission, MempoolConfig, MempoolError, RateKey, CANONICAL_PROOF_BYTES};
 use gram_net::{
-    open_validator_frame, seal_validator_frame, AnonymousSubmissionEndpoint, PeerKeySet,
-    SubmissionFrame,
+    open_validator_frame, seal_validator_frame, AnonymousSubmissionEndpoint, NetError, PeerKeySet,
+    SubmissionFrame, ValidatorSession,
 };
 use gram_node::Node;
 use gram_note::{note_commitment, nullifier};
@@ -59,6 +61,32 @@ impl ProofVerifier for TestVerifier {
             return Err(ProofVerifyError::Rejected);
         }
         Ok(())
+    }
+}
+
+/// Wraps `TestVerifier` and counts proof checks so duplicate-proposal handling
+/// can be shown to skip State cloning and verifier work.
+#[derive(Clone)]
+struct CountingVerifier {
+    calls: Arc<AtomicUsize>,
+}
+
+impl CountingVerifier {
+    fn new() -> (Self, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        (
+            Self {
+                calls: calls.clone(),
+            },
+            calls,
+        )
+    }
+}
+
+impl ProofVerifier for CountingVerifier {
+    fn verify(&self, statement: &[u8], proof: &[u8]) -> Result<(), ProofVerifyError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        TestVerifier.verify(statement, proof)
     }
 }
 
@@ -191,6 +219,7 @@ fn build_alice_tx(
 }
 
 struct Delivery {
+    from: usize,
     due: u64,
     sequence: u64,
     to: usize,
@@ -201,6 +230,8 @@ struct Harness {
     nodes: Vec<Node<TestVerifier>>,
     p2p_keys: Vec<MlDsaKeyPair>,
     peer_keys: PeerKeySet,
+    outbound: ValidatorSession,
+    inbound: Vec<ValidatorSession>,
     clock: u64,
     pending: Vec<Delivery>,
     next_sequence: u64,
@@ -231,10 +262,17 @@ impl Harness {
             .map(|pair| pair.verification_key)
             .collect();
         let peer_keys = PeerKeySet::from_public_keys(&p2p_public)?;
+        let chain_id = genesis.chain_id();
+        let outbound = ValidatorSession::new(chain_id);
+        let inbound = (0..VALIDATOR_COUNT)
+            .map(|_| ValidatorSession::new(chain_id))
+            .collect();
         Ok(Self {
             nodes,
             p2p_keys: p2p_keys.to_vec(),
             peer_keys,
+            outbound,
+            inbound,
             clock: 0,
             pending: Vec::new(),
             next_sequence: 0,
@@ -269,6 +307,7 @@ impl Harness {
         for message in messages {
             let encoded = message.encode();
             let framed = seal_validator_frame(
+                &mut self.outbound,
                 from as u8,
                 &self.p2p_keys[from].signing_key,
                 &encoded,
@@ -285,18 +324,31 @@ impl Harness {
                 {
                     continue;
                 }
-                self.queue(due, to, frame.clone());
+                self.queue(from, due, to, frame.clone());
                 if duplicate_to.contains(&to) {
-                    self.queue(due, to, frame.clone());
+                    self.queue(from, due, to, frame.clone());
                 }
             }
         }
     }
 
-    fn queue(&mut self, due: u64, to: usize, frame: Vec<u8>) {
+    /// Queues one frame on the `from` -> `to` link. A real framed transport
+    /// delivers each authenticated sender stream in order, so a later frame on
+    /// the same link may not overtake an earlier delayed one (that would make
+    /// the per-sender replay high-water mark drop a legitimate late message).
+    fn queue(&mut self, from: usize, due: u64, to: usize, frame: Vec<u8>) {
+        let last_due = self
+            .pending
+            .iter()
+            .filter(|delivery| delivery.from == from && delivery.to == to)
+            .map(|delivery| delivery.due)
+            .max()
+            .unwrap_or(0);
+        let due = due.max(last_due);
         let sequence = self.next_sequence;
         self.next_sequence += 1;
         self.pending.push(Delivery {
+            from,
             due,
             sequence,
             to,
@@ -340,7 +392,21 @@ impl Harness {
                 break;
             };
             let delivery = self.pending.remove(index);
-            let envelope = open_validator_frame(&self.peer_keys, &delivery.frame)?;
+            let envelope = match open_validator_frame(
+                &mut self.inbound[delivery.to],
+                &self.peer_keys,
+                &delivery.frame,
+            ) {
+                Ok(envelope) => envelope,
+                // A duplicated frame carries the same sender sequence as the
+                // first delivery; the per-recipient replay tracker rejects it
+                // before consensus sees the message a second time.
+                Err(NetError::ReplayedSequence { .. }) => {
+                    delivered += 1;
+                    continue;
+                }
+                Err(error) => return Err(Box::new(error)),
+            };
             let message = ConsensusMessage::decode(&envelope.payload)?;
             let result = match &message {
                 ConsensusMessage::Proposal(proposal) => {
@@ -451,6 +517,7 @@ fn four_node_phase4_consensus_mempool_network_and_wallet_end_to_end(
         height: 1,
         round: 0,
         proposer: BYZANTINE as u8,
+        valid_round: None,
         block: invalid_block,
     };
     let signed_invalid = sign_proposal(
@@ -790,5 +857,342 @@ fn four_node_phase4_consensus_mempool_network_and_wallet_end_to_end(
     let stored = mempool.get(&anonymous_tx.txid()).expect("accepted tx kept");
     assert_eq!(stored, &anonymous_tx);
     let _ = &mut anonymous_state;
+    Ok(())
+}
+
+#[test]
+fn locked_proposer_reproposes_locked_block_with_valid_round() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let validator = 2usize;
+    let mut node = Node::new(
+        fixture.genesis.clone(),
+        &fixture.allocations,
+        validator as u8,
+        fixture.consensus_keys[validator].clone(),
+        TestVerifier,
+        MempoolConfig::default(),
+    )?;
+
+    // Height 1 round 0 proposer is validator 1. A valid empty block A gets a
+    // prevote quorum from validators 2 (own), 0 and 3, so node 2 locks A at
+    // round 0 without finality (only its own precommit exists).
+    let mut empty_post = node.state().clone();
+    empty_post.apply_block(1, &[], &TestVerifier)?;
+    let block_a = Block::new(
+        fixture.g,
+        1,
+        node.tip_hash(),
+        empty_post.state_root(),
+        Vec::new(),
+    )?;
+    let hash_a = block_a.hash();
+    let signed_a = sign_proposal(
+        &fixture.consensus_keys[1].signing_key,
+        Proposal {
+            chain_id: fixture.g,
+            height: 1,
+            round: 0,
+            proposer: 1,
+            valid_round: None,
+            block: block_a.clone(),
+        },
+    )?;
+    node.receive_proposal(&signed_a)?;
+    for voter in [0u8, 3] {
+        let vote = sign_vote(
+            &fixture.consensus_keys[voter as usize].signing_key,
+            Vote {
+                chain_id: fixture.g,
+                height: 1,
+                round: 0,
+                kind: VoteKind::Prevote,
+                block_hash: Some(hash_a),
+                validator: voter,
+            },
+        )?;
+        node.receive_vote(&vote)?;
+    }
+    assert_eq!(node.consensus_step(), Step::Precommit);
+    let _ = node.drain_outbox();
+
+    // A valid transaction is waiting in the mempool. A fresh proposal would
+    // include it and have a different hash; the locked proposer must instead
+    // re-propose block A with valid_round = 0.
+    let anchor = node.state().note_root();
+    let tx = build_alice_tx(&fixture, anchor, 0, 900, 100, 100, 0x61)?;
+    assert_eq!(
+        node.submit_transaction(tx.clone(), RateKey::new(700), 0)?,
+        Admission::Accepted { txid: tx.txid() }
+    );
+
+    // Precommit timeout enters round 1, where validator 2 is the proposer.
+    node.timeout()?;
+    assert_eq!(node.consensus_round(), 1);
+    assert_eq!(node.consensus_step(), Step::Propose);
+    assert!(node.is_current_proposer());
+    let _ = node.drain_outbox();
+    assert!(node.create_proposal()?);
+    let messages = node.drain_outbox();
+
+    let proposal = messages
+        .iter()
+        .find_map(|message| match message {
+            ConsensusMessage::Proposal(proposal) => Some(proposal),
+            _ => None,
+        })
+        .expect("locked proposer must emit its re-proposal");
+    assert_eq!(proposal.proposal.block.hash(), hash_a);
+    assert_eq!(proposal.proposal.valid_round, Some(0));
+    assert!(
+        proposal.proposal.block.transactions.is_empty(),
+        "the mempool transaction must not replace the locked block"
+    );
+    let prevote = messages
+        .iter()
+        .find_map(|message| match message {
+            ConsensusMessage::Vote(vote) if vote.vote.kind == VoteKind::Prevote => Some(vote),
+            _ => None,
+        })
+        .expect("proposer prevote must be emitted");
+    assert_eq!(prevote.vote.round, 1);
+    assert_eq!(prevote.vote.block_hash, Some(hash_a));
+    Ok(())
+}
+
+#[test]
+fn pending_commit_survives_timeouts_until_matching_block_is_proposed() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let mut node = Node::new(
+        fixture.genesis.clone(),
+        &fixture.allocations,
+        0,
+        fixture.consensus_keys[0].clone(),
+        TestVerifier,
+        MempoolConfig::default(),
+    )?;
+    let mut empty_post = node.state().clone();
+    empty_post.apply_block(1, &[], &TestVerifier)?;
+    let block_a = Block::new(
+        fixture.g,
+        1,
+        node.tip_hash(),
+        empty_post.state_root(),
+        Vec::new(),
+    )?;
+    let hash_a = block_a.hash();
+
+    // The round-0 finality certificate arrives before the block itself. It
+    // cannot commit yet, so the consensus engine holds it as pending.
+    for validator in [1u8, 2, 3] {
+        let vote = sign_vote(
+            &fixture.consensus_keys[validator as usize].signing_key,
+            Vote {
+                chain_id: fixture.g,
+                height: 1,
+                round: 0,
+                kind: VoteKind::Precommit,
+                block_hash: Some(hash_a),
+                validator,
+            },
+        )?;
+        node.receive_vote(&vote)?;
+    }
+    assert_eq!(node.consensus_step(), Step::Propose);
+    assert_eq!(node.finalized_height(), 0);
+
+    // Propose -> Prevote -> Precommit -> next round. None of these transitions
+    // may discard the pending certificate.
+    node.timeout()?;
+    assert_eq!(node.consensus_step(), Step::Prevote);
+    assert_eq!(node.finalized_height(), 0);
+    node.timeout()?;
+    assert_eq!(node.consensus_step(), Step::Precommit);
+    assert_eq!(node.finalized_height(), 0);
+    node.timeout()?;
+    assert_eq!(node.consensus_round(), 1);
+    assert_eq!(node.consensus_step(), Step::Propose);
+    assert_eq!(node.finalized_height(), 0);
+
+    // The matching block arrives as validator 2's round-1 proposal. The
+    // pending round-0 certificate finalizes it.
+    assert_eq!(proposer_for(1, 1), 2);
+    let signed = sign_proposal(
+        &fixture.consensus_keys[2].signing_key,
+        Proposal {
+            chain_id: fixture.g,
+            height: 1,
+            round: 1,
+            proposer: 2,
+            valid_round: None,
+            block: block_a.clone(),
+        },
+    )?;
+    node.receive_proposal(&signed)?;
+    assert_eq!(node.finalized_height(), 1);
+    assert_eq!(node.finalized_blocks()[0].hash(), hash_a);
+    assert_eq!(node.certificates()[0].round, 0);
+    assert_eq!(node.certificates()[0].block_hash, hash_a);
+    assert_eq!(node.consensus_height(), 2);
+    assert_eq!(node.consensus_round(), 0);
+    assert_eq!(node.consensus_step(), Step::Propose);
+    Ok(())
+}
+
+#[test]
+fn duplicate_validated_proposal_skips_state_clone_and_verifier() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let (verifier, calls) = CountingVerifier::new();
+    let mut node = Node::new(
+        fixture.genesis.clone(),
+        &fixture.allocations,
+        0,
+        fixture.consensus_keys[0].clone(),
+        verifier,
+        MempoolConfig::default(),
+    )?;
+
+    // Build the expected post-state with the marker verifier so only node
+    // validation contributes to the counter below.
+    let anchor = node.state().note_root();
+    let tx = build_alice_tx(&fixture, anchor, 0, 900, 100, 100, 0x71)?;
+    let mut work = node.state().clone();
+    work.apply_block(1, &[tx.clone()], &TestVerifier)?;
+    let block = Block::new(
+        fixture.g,
+        1,
+        node.tip_hash(),
+        work.state_root(),
+        vec![tx.clone()],
+    )?;
+    assert_eq!(proposer_for(1, 0), 1);
+    let signed = sign_proposal(
+        &fixture.consensus_keys[1].signing_key,
+        Proposal {
+            chain_id: fixture.g,
+            height: 1,
+            round: 0,
+            proposer: 1,
+            valid_round: None,
+            block,
+        },
+    )?;
+
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    node.receive_proposal(&signed)?;
+    let after_first = calls.load(Ordering::SeqCst);
+    assert!(
+        after_first > 0,
+        "the first proposal validation must verify the transaction proof"
+    );
+    assert_eq!(node.consensus_step(), Step::Prevote);
+    assert_eq!(node.invalid_proposal_attempts(), 0);
+
+    // Same (height, round, block_hash): already signature-checked, state-cloned
+    // and proof-verified for this round. No State clone and no verifier call.
+    node.receive_proposal(&signed)?;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        after_first,
+        "duplicate validated proposal must not re-run the proof verifier"
+    );
+    assert_eq!(node.consensus_step(), Step::Prevote);
+    assert_eq!(node.invalid_proposal_attempts(), 0);
+    Ok(())
+}
+
+#[test]
+fn node_future_round_votes_skip_and_finalize_the_locked_block() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let mut node = Node::new(
+        fixture.genesis.clone(),
+        &fixture.allocations,
+        0,
+        fixture.consensus_keys[0].clone(),
+        TestVerifier,
+        MempoolConfig::default(),
+    )?;
+    let mut empty_post = node.state().clone();
+    empty_post.apply_block(1, &[], &TestVerifier)?;
+    let block_a = Block::new(
+        fixture.g,
+        1,
+        node.tip_hash(),
+        empty_post.state_root(),
+        Vec::new(),
+    )?;
+    let hash_a = block_a.hash();
+
+    // Lock A at round 0: validator 1's proposal, then prevotes from 1 and 2
+    // complete the quorum together with the node's own prevote.
+    let signed_a = sign_proposal(
+        &fixture.consensus_keys[1].signing_key,
+        Proposal {
+            chain_id: fixture.g,
+            height: 1,
+            round: 0,
+            proposer: 1,
+            valid_round: None,
+            block: block_a.clone(),
+        },
+    )?;
+    node.receive_proposal(&signed_a)?;
+    for voter in [1u8, 2] {
+        let vote = sign_vote(
+            &fixture.consensus_keys[voter as usize].signing_key,
+            Vote {
+                chain_id: fixture.g,
+                height: 1,
+                round: 0,
+                kind: VoteKind::Prevote,
+                block_hash: Some(hash_a),
+                validator: voter,
+            },
+        )?;
+        node.receive_vote(&vote)?;
+    }
+    assert_eq!(node.consensus_step(), Step::Precommit);
+    let _ = node.drain_outbox();
+
+    // Two distinct validators' verified precommits from round 5 trigger the
+    // f+1 = 2 round skip from round 0 to round 5 while keeping the lock.
+    for voter in [1u8, 2] {
+        let vote = sign_vote(
+            &fixture.consensus_keys[voter as usize].signing_key,
+            Vote {
+                chain_id: fixture.g,
+                height: 1,
+                round: 5,
+                kind: VoteKind::Precommit,
+                block_hash: Some(hash_a),
+                validator: voter,
+            },
+        )?;
+        node.receive_vote(&vote)?;
+    }
+    assert_eq!(node.consensus_round(), 5);
+    assert_eq!(node.consensus_step(), Step::Propose);
+    assert_eq!(node.finalized_height(), 0);
+
+    // The third buffered precommit completes the round-5 certificate. The
+    // locked/valid block A is still known, so the node finalizes it even
+    // though its proposal was from round 0.
+    let third = sign_vote(
+        &fixture.consensus_keys[3].signing_key,
+        Vote {
+            chain_id: fixture.g,
+            height: 1,
+            round: 5,
+            kind: VoteKind::Precommit,
+            block_hash: Some(hash_a),
+            validator: 3,
+        },
+    )?;
+    node.receive_vote(&third)?;
+    assert_eq!(node.finalized_height(), 1);
+    assert_eq!(node.finalized_blocks()[0].hash(), hash_a);
+    assert_eq!(node.certificates()[0].round, 5);
+    assert_eq!(node.certificates()[0].block_hash, hash_a);
+    assert_eq!(node.consensus_height(), 2);
+    assert_eq!(node.consensus_step(), Step::Propose);
     Ok(())
 }

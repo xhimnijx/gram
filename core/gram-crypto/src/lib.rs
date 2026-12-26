@@ -144,11 +144,21 @@ pub fn aes256_gcm_decrypt(
 pub mod ml_kem {
     use super::*;
     use libcrux_ml_kem::mlkem1024;
+    use zeroize::{Zeroize, ZeroizeOnDrop};
 
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
     pub struct MlKemKeyPair {
         pub encapsulation_key: [u8; ML_KEM_1024_PUBLIC_KEY_LEN],
         pub decapsulation_key: [u8; ML_KEM_1024_PRIVATE_KEY_LEN],
+    }
+
+    impl fmt::Debug for MlKemKeyPair {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("MlKemKeyPair")
+                .field("encapsulation_key", &self.encapsulation_key)
+                .field("decapsulation_key", &"<redacted>")
+                .finish()
+        }
     }
 
     pub fn generate_key_pair(
@@ -193,11 +203,21 @@ pub mod ml_kem {
 pub mod ml_dsa_validator_only {
     use super::*;
     use libcrux_ml_dsa::ml_dsa_87;
+    use zeroize::{Zeroize, ZeroizeOnDrop};
 
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
     pub struct MlDsaKeyPair {
         pub verification_key: [u8; ML_DSA_87_PUBLIC_KEY_LEN],
         pub signing_key: [u8; ML_DSA_87_PRIVATE_KEY_LEN],
+    }
+
+    impl fmt::Debug for MlDsaKeyPair {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("MlDsaKeyPair")
+                .field("verification_key", &self.verification_key)
+                .field("signing_key", &"<redacted>")
+                .finish()
+        }
     }
 
     pub fn generate_key_pair(seed: &[u8; ML_DSA_87_KEYGEN_SEED_LEN]) -> MlDsaKeyPair {
@@ -322,5 +342,44 @@ mod fips_kats {
             &variable(negative, "context"),
             &bytes::<4627>(negative, "signature"),
         ));
+    }
+}
+
+#[cfg(all(test, feature = "wallet", feature = "ml-dsa"))]
+mod secret_hygiene {
+    use super::*;
+    use zeroize::Zeroize;
+
+    fn assert_zeroize<T: zeroize::Zeroize>() {}
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+
+    #[test]
+    fn key_pairs_redact_debug_and_implement_zeroization() {
+        assert_zeroize::<ml_kem::MlKemKeyPair>();
+        assert_zeroize_on_drop::<ml_kem::MlKemKeyPair>();
+        assert_zeroize::<ml_dsa_validator_only::MlDsaKeyPair>();
+        assert_zeroize_on_drop::<ml_dsa_validator_only::MlDsaKeyPair>();
+
+        let kem = ml_kem::generate_key_pair(&[0x31; ML_KEM_1024_KEYGEN_SEED_LEN]);
+        let rendered = format!("{kem:?}");
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains(&format!("{:?}", kem.decapsulation_key)));
+        assert_ne!(kem.decapsulation_key, [0u8; ML_KEM_1024_PRIVATE_KEY_LEN]);
+        let mut kem_copy = kem.clone();
+        let decapsulation_key = kem_copy.decapsulation_key;
+        assert_ne!(decapsulation_key, [0u8; ML_KEM_1024_PRIVATE_KEY_LEN]);
+        kem_copy.zeroize();
+        assert!(kem_copy.decapsulation_key.iter().all(|byte| *byte == 0));
+
+        let dsa = ml_dsa_validator_only::generate_key_pair(&[0x42; ML_DSA_87_KEYGEN_SEED_LEN]);
+        let rendered = format!("{dsa:?}");
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains(&format!("{:?}", dsa.signing_key)));
+        assert_ne!(dsa.signing_key, [0u8; ML_DSA_87_PRIVATE_KEY_LEN]);
+        let mut dsa_copy = dsa.clone();
+        let signing_key = dsa_copy.signing_key;
+        assert_ne!(signing_key, [0u8; ML_DSA_87_PRIVATE_KEY_LEN]);
+        dsa_copy.zeroize();
+        assert!(dsa_copy.signing_key.iter().all(|byte| *byte == 0));
     }
 }

@@ -269,10 +269,12 @@ impl Header {
 
 /// Validate the fixed genesis header. Every non-PoW field is checked before
 /// the relatively expensive Argon2d call.
-pub fn validate_genesis_header(
+pub fn validate_genesis_header_with_time(
     header: &Header,
     expected_g: &Hash,
     expected_empty_state_root: &Hash,
+    genesis_time: u64,
+    expected_genesis_nonce: u64,
 ) -> Result<(), PowError> {
     if header.version != HEADER_VERSION {
         return Err(PowError::WrongVersion(header.version));
@@ -286,7 +288,7 @@ pub fn validate_genesis_header(
     if header.parent_block_id != [0u8; 64] {
         return Err(PowError::InvalidGenesis("parent"));
     }
-    if header.timestamp != GENESIS_TIME {
+    if header.timestamp != genesis_time {
         return Err(PowError::InvalidGenesis("timestamp"));
     }
     if header.target != MAX_TARGET {
@@ -298,6 +300,9 @@ pub fn validate_genesis_header(
     if header.tx_root != tx_merkle_root(&[]) {
         return Err(PowError::InvalidGenesis("tx root"));
     }
+    if header.nonce != expected_genesis_nonce {
+        return Err(PowError::InvalidGenesis("non-minimal nonce"));
+    }
     match header.meets_pow()? {
         true => Ok(()),
         false => Err(PowError::InvalidGenesis("proof of work")),
@@ -307,15 +312,31 @@ pub fn validate_genesis_header(
 /// Deterministic genesis builder: start at nonce zero and return the least
 /// u64 nonce satisfying the mandatory genesis target. This is intentionally
 /// not called by ordinary unit tests (it performs full PoW).
-pub fn mine_genesis_header(
+pub fn validate_genesis_header(
+    header: &Header,
+    expected_g: &Hash,
+    expected_empty_state_root: &Hash,
+    expected_genesis_nonce: u64,
+) -> Result<(), PowError> {
+    validate_genesis_header_with_time(
+        header,
+        expected_g,
+        expected_empty_state_root,
+        GENESIS_TIME,
+        expected_genesis_nonce,
+    )
+}
+
+pub fn mine_genesis_header_with_time(
     g: Hash,
     expected_empty_state_root: Hash,
+    genesis_time: u64,
 ) -> Result<Header, PowError> {
     let mut header = Header::new(
         g,
         0,
         [0u8; 64],
-        GENESIS_TIME,
+        genesis_time,
         MAX_TARGET,
         expected_empty_state_root,
         tx_merkle_root(&[]),
@@ -328,6 +349,13 @@ pub fn mine_genesis_header(
         }
     }
     Err(PowError::InvalidGenesis("nonce space exhausted"))
+}
+
+pub fn mine_genesis_header(
+    g: Hash,
+    expected_empty_state_root: Hash,
+) -> Result<Header, PowError> {
+    mine_genesis_header_with_time(g, expected_empty_state_root, GENESIS_TIME)
 }
 
 pub fn pow_salt(g: &Hash) -> [u8; 32] {
@@ -370,6 +398,10 @@ fn argon2d_raw(
 /// Normative Gram profile: Argon2d v1.3, 8,192 KiB, one pass, one lane,
 /// 32-byte tag, no secret, salt/ad derived from the chain ID.
 pub fn argon2d_profile(header: &[u8; HEADER_LEN], g: &Hash) -> Result<[u8; 32], PowError> {
+    let version = u32::from_le_bytes(header[..4].try_into().unwrap());
+    if version != HEADER_VERSION {
+        return Err(PowError::WrongVersion(version));
+    }
     if &header[4..68] != g {
         return Err(PowError::ChainIdMismatch);
     }
@@ -852,6 +884,9 @@ mod tests {
         let mut wrong_g = g();
         wrong_g[0] ^= 1;
         assert_eq!(argon2d_profile(&h.encode(), &wrong_g), Err(PowError::ChainIdMismatch));
+        let mut raw_wrong_version = h.encode();
+        raw_wrong_version[0] = 2;
+        assert_eq!(argon2d_profile(&raw_wrong_version, &g()), Err(PowError::WrongVersion(2)));
         let mut wrong_version = h.clone();
         wrong_version.version = 2;
         assert_eq!(wrong_version.pow_tag(), Err(PowError::WrongVersion(2)));
@@ -1027,28 +1062,37 @@ mod tests {
         // Invalid fields are rejected before Argon2d is called.
         let mut bad = header.clone();
         bad.version = 2;
-        assert_eq!(validate_genesis_header(&bad, &g(), &empty), Err(PowError::WrongVersion(2)));
+        assert_eq!(validate_genesis_header(&bad, &g(), &empty, 0), Err(PowError::WrongVersion(2)));
         let mut bad = header.clone();
         bad.height = 1;
-        assert_eq!(validate_genesis_header(&bad, &g(), &empty), Err(PowError::InvalidGenesis("height")));
+        assert_eq!(validate_genesis_header(&bad, &g(), &empty, 0), Err(PowError::InvalidGenesis("height")));
         let mut bad = header.clone();
         bad.g[0] ^= 1;
-        assert_eq!(validate_genesis_header(&bad, &g(), &empty), Err(PowError::InvalidGenesis("chain id")));
+        assert_eq!(validate_genesis_header(&bad, &g(), &empty, 0), Err(PowError::InvalidGenesis("chain id")));
         let mut bad = header.clone();
         bad.parent_block_id[0] = 1;
-        assert_eq!(validate_genesis_header(&bad, &g(), &empty), Err(PowError::InvalidGenesis("parent")));
+        assert_eq!(validate_genesis_header(&bad, &g(), &empty, 0), Err(PowError::InvalidGenesis("parent")));
         let mut bad = header.clone();
         bad.timestamp += 1;
-        assert_eq!(validate_genesis_header(&bad, &g(), &empty), Err(PowError::InvalidGenesis("timestamp")));
+        assert_eq!(validate_genesis_header(&bad, &g(), &empty, 0), Err(PowError::InvalidGenesis("timestamp")));
         let mut bad = header.clone();
         bad.target[0] ^= 1;
-        assert_eq!(validate_genesis_header(&bad, &g(), &empty), Err(PowError::InvalidGenesis("target")));
+        assert_eq!(validate_genesis_header(&bad, &g(), &empty, 0), Err(PowError::InvalidGenesis("target")));
         let mut bad = header.clone();
         bad.state_root[0] ^= 1;
-        assert_eq!(validate_genesis_header(&bad, &g(), &empty), Err(PowError::InvalidGenesis("state root")));
+        assert_eq!(validate_genesis_header(&bad, &g(), &empty, 0), Err(PowError::InvalidGenesis("state root")));
         let mut bad = header;
         bad.tx_root[0] ^= 1;
-        assert_eq!(validate_genesis_header(&bad, &g(), &empty), Err(PowError::InvalidGenesis("tx root")));
+        assert_eq!(validate_genesis_header(&bad, &g(), &empty, 0), Err(PowError::InvalidGenesis("tx root")));
+        let good_fields = Header::new(g(), 0, [0u8; 64], GENESIS_TIME, MAX_TARGET, empty, tx_merkle_root(&[]));
+        assert_eq!(validate_genesis_header(&good_fields, &g(), &empty, 7), Err(PowError::InvalidGenesis("non-minimal nonce")));
+        // Testnet timestamps are a parameter, not the mainnet placeholder.
+        let custom = GENESIS_TIME + 123;
+        let testnet = Header::new(g(), 0, [0u8; 64], custom, MAX_TARGET, empty, tx_merkle_root(&[]));
+        assert_eq!(
+            validate_genesis_header_with_time(&testnet, &g(), &empty, custom, 1),
+            Err(PowError::InvalidGenesis("non-minimal nonce"))
+        );
         // Builder returns a header with every fixed field; mining itself is a
         // native-hardware benchmark gate, not a default VM unit test.
         let built = Header::new(g(), 0, [0u8; 64], GENESIS_TIME, MAX_TARGET, empty, tx_merkle_root(&[]));

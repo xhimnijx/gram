@@ -1,0 +1,2310 @@
+#![forbid(unsafe_code)]
+//! Phase A2 durable state for the PoW chain.
+//!
+//! `gram-storage` is the sole authority for durable chain state.  It stores
+//! versioned canonical binary rows in pure-Rust `redb` and makes every block
+//! application (header, body, work, all tree/ledger writes, counters and the
+//! undo record) one `Durability::Immediate` write transaction.
+//!
+//! Consensus checks implemented here follow `docs/GRAM_POW_STAGE0_SPEC.md`
+//! sections 4-5: exact coinbase accounting, 100-block coinbase maturity, the
+//! Normal/TurnstileExit effect split, compressed-radix nullifier SMT,
+//! incremental commitments, anchor ring, immutable exit ledger, supply
+//! conservation and resumable journaled reorgs.  Proof verification is a
+//! pluggable boundary (`gram_tx::ProofVerifier`) exactly as in the core state
+//! machine; this crate never claims to verify a STARK by itself.
+//!
+//! See `README.md` for the precise A2 root encodings and honest limitations.
+
+pub mod schema;
+mod trees;
+mod types;
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::path::Path;
+
+use gram_pow::{
+    add_work, asert_target, block_work, pool_context, subsidy_atoms, target_is_valid,
+    validate_mtp, CoinbaseV1, Header, HEADER_VERSION, MAX_BLOCK_BYTES, MAX_REGULAR_TXS,
+    MAX_TARGET,
+};
+use gram_tx::{ProofVerifier, Transaction};
+use gram_types::Hash;
+use redb::{Database, Durability, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata, WriteTransaction};
+use sha2::{Digest, Sha512};
+
+use crate::schema::*;
+use crate::trees::{
+    commitment_node_key, compute_state_root, exit_zero_roots, index_key, parse_u32,
+    CommitmentTree, ExitTree, NfTrie, RootRef, ANCHOR_RING_SLOTS, IMMATURE_BUCKETS,
+};
+pub use crate::trees::{
+    anchor_ring_root, empty_state_root, immature_leaf_hash, immature_queue_root, nf_empty_root,
+    nf_leaf_hash, nf_node_hash,
+};
+pub use crate::types::{
+    coinbase_output_for, AnchorSlotBefore, BeforeImage, BlockBody, BlockTransaction, ExitClaim,
+    ImmatureBucketBefore, RawBefore, ReorgJournal, ReorgPhase, StateInfo, SupplyCounters, Tip,
+    TxKind, UndoBlock, U256Bytes,
+};
+use crate::types::STORAGE_FORMAT_VERSION;
+
+const GENESIS_TIME: u64 = gram_pow::GENESIS_TIME;
+const MATURITY: u64 = gram_pow::MATURITY_BLOCKS;
+const ANCHOR_WINDOW: u64 = gram_pow::ANCHOR_WINDOW as u64;
+const JOURNAL_KEY: &[u8] = b"current";
+const FRONTIER_KEY: &[u8] = b"frontier";
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StorageError {
+    Database(String),
+    Codec(String),
+    InvalidInput(String),
+    SchemaMismatch(String),
+    NotInitialized,
+    AlreadyInitialized,
+    InvalidGenesis(String),
+    InvalidBlock(String),
+    DuplicateNullifier,
+    DuplicateCommitment,
+    ProofRejected(String),
+    CorruptState(String),
+    CorruptUndo(String),
+    CorruptJournal(String),
+    RecoveryRequired,
+    NoReorgJournal,
+    ReorgInProgress,
+    CannotRollback,
+    MissingBlock(Hash),
+    SupplyInvariant(String),
+    Failpoint(&'static str),
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Database(message) => write!(f, "redb database error: {message}"),
+            Self::Codec(message) => write!(f, "codec error: {message}"),
+            Self::InvalidInput(message) => write!(f, "invalid input: {message}"),
+            Self::SchemaMismatch(message) => write!(f, "schema mismatch: {message}"),
+            Self::NotInitialized => write!(f, "storage has no genesis yet"),
+            Self::AlreadyInitialized => write!(f, "storage already has a genesis"),
+            Self::InvalidGenesis(message) => write!(f, "invalid genesis header: {message}"),
+            Self::InvalidBlock(message) => write!(f, "invalid block: {message}"),
+            Self::DuplicateNullifier => write!(f, "duplicate nullifier"),
+            Self::DuplicateCommitment => write!(f, "duplicate commitment"),
+            Self::ProofRejected(message) => write!(f, "proof rejected: {message}"),
+            Self::CorruptState(message) => write!(f, "corrupt committed state: {message}"),
+            Self::CorruptUndo(message) => write!(f, "corrupt undo record: {message}"),
+            Self::CorruptJournal(message) => write!(f, "corrupt reorg journal: {message}"),
+            Self::RecoveryRequired => write!(f, "reorg recovery is required before serving this state"),
+            Self::NoReorgJournal => write!(f, "no reorg journal is present"),
+            Self::ReorgInProgress => write!(f, "a reorg journal is already in progress"),
+            Self::CannotRollback => write!(f, "cannot roll back the genesis block"),
+            Self::MissingBlock(id) => write!(f, "missing persisted block {id:02x?}"),
+            Self::SupplyInvariant(message) => write!(f, "supply invariant violated: {message}"),
+            Self::Failpoint(name) => write!(f, "injected failpoint: {name}"),
+        }
+    }
+}
+
+impl std::error::Error for StorageError {}
+
+fn db_error<E: fmt::Display>(error: E) -> StorageError {
+    StorageError::Database(error.to_string())
+}
+
+fn codec_err<E: fmt::Display>(error: E) -> StorageError {
+    StorageError::Codec(error.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValidationMode {
+    /// Production mode: genesis and every connected header must satisfy PoW.
+    Strict,
+    /// Test/debug mode: Argon2d PoW on connected headers is skipped.  Every
+    /// other header, target, MTP, body, state and supply rule is still
+    /// enforced.  Never use this to accept mainnet blocks.
+    SkipPow,
+}
+
+/// Template for `seal_next_block`: the caller supplies timestamp, nonce,
+/// coinbase and regular transactions; storage derives height, target, tx_root
+/// and the resulting state_root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockTemplate {
+    pub timestamp: u64,
+    pub nonce: u64,
+    pub coinbase: CoinbaseV1,
+    pub transactions: Vec<BlockTransaction>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectOutcome {
+    pub block_id: Hash,
+    pub height: u64,
+    pub state_root: Hash,
+    pub cumulative_work: U256Bytes,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RollbackOutcome {
+    pub rolled_back_block: Hash,
+    pub prior_tip: Hash,
+    pub prior_height: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReorgOutcome {
+    pub from_tip: Hash,
+    pub target_tip: Hash,
+    pub common_ancestor: Hash,
+    pub rolled_back: u64,
+    pub attached: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReorgFailpoint {
+    None,
+    /// Fail before the first journal transaction is written.
+    BeforeJournal,
+    /// Commit the journal, then fail before any rollback.
+    AfterJournal,
+    /// Commit one rollback (and its journal cursor update), then fail.
+    MidDisconnect,
+    /// Roll back all the way to the common ancestor, then fail.
+    AfterDisconnect,
+    /// Attach one target-branch block (and its journal cursor update), then fail.
+    MidConnect,
+    /// Attach every target block, then fail before the final clear transaction.
+    BeforeClear,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StorageCounts {
+    pub headers: u64,
+    pub blocks: u64,
+    pub work: u64,
+    pub commitment_leaves: u64,
+    pub commitment_nodes: u64,
+    pub nullifiers: u64,
+    pub smt_nodes: u64,
+    pub anchors: u64,
+    pub immature_buckets: u64,
+    pub exit_claims: u64,
+    pub verified_proofs: u64,
+    pub undo_records: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Storage
+// ---------------------------------------------------------------------------
+
+pub struct Storage {
+    db: Database,
+    g: Hash,
+    g_pool0: Hash,
+    empty_root: Hash,
+    mode: ValidationMode,
+}
+
+impl Storage {
+    /// Open (or create) storage in strict consensus mode.  `expected_empty_state_root`
+    /// is optional; when supplied it MUST equal the canonical empty pool_v0 root.
+    pub fn open(
+        path: impl AsRef<Path>,
+        g: Hash,
+        expected_empty_state_root: Option<Hash>,
+    ) -> Result<Self, StorageError> {
+        Self::open_with_mode(path, g, expected_empty_state_root, ValidationMode::Strict)
+    }
+
+    pub fn open_with_mode(
+        path: impl AsRef<Path>,
+        g: Hash,
+        expected_empty_state_root: Option<Hash>,
+        mode: ValidationMode,
+    ) -> Result<Self, StorageError> {
+        let g_pool0 = pool_context(&g, 0);
+        let empty_root = empty_state_root(&g);
+        if let Some(expected) = expected_empty_state_root {
+            if expected != empty_root {
+                return Err(StorageError::InvalidInput(
+                    "expected empty state root does not equal the canonical pool_v0 root".into(),
+                ));
+            }
+        }
+        let db = Database::create(path).map_err(db_error)?;
+        ensure_schema(&db, &g, &empty_root)?;
+        let storage = Self {
+            db,
+            g,
+            g_pool0,
+            empty_root,
+            mode,
+        };
+        storage.validate_identity()?;
+        // A corrupt journal must fail startup, never be ignored or "repaired".
+        let _ = storage.journal()?;
+        Ok(storage)
+    }
+
+    pub fn g(&self) -> Hash {
+        self.g
+    }
+
+    pub fn g_pool0(&self) -> Hash {
+        self.g_pool0
+    }
+
+    pub fn empty_state_root(&self) -> Hash {
+        self.empty_root
+    }
+
+    pub fn validation_mode(&self) -> ValidationMode {
+        self.mode
+    }
+
+    fn validate_identity(&self) -> Result<(), StorageError> {
+        let rt = self.db.begin_read().map_err(db_error)?;
+        let version_bytes = read_get(&rt, TABLE_META, M_SCHEMA_VERSION)?
+            .ok_or_else(|| StorageError::SchemaMismatch("schema.version missing".into()))?;
+        let version = parse_u32(&version_bytes)
+            .map_err(|_| StorageError::SchemaMismatch("schema.version is not u32".into()))?;
+        if version != STORAGE_FORMAT_VERSION {
+            return Err(StorageError::SchemaMismatch(format!(
+                "unsupported storage schema version {version}"
+            )));
+        }
+        let network = read_get(&rt, TABLE_META, M_NETWORK_G)?
+            .ok_or_else(|| StorageError::SchemaMismatch("network.g missing".into()))?;
+        if network.as_slice() != self.g.as_slice() {
+            return Err(StorageError::SchemaMismatch(
+                "database belongs to a different chain id g".into(),
+            ));
+        }
+        let empty = read_get(&rt, TABLE_META, M_EMPTY_STATE_ROOT)?
+            .ok_or_else(|| StorageError::SchemaMismatch("empty_state_root missing".into()))?;
+        if empty.as_slice() != self.empty_root.as_slice() {
+            return Err(StorageError::SchemaMismatch(
+                "stored empty state root is not the canonical one".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_no_journal(&self) -> Result<(), StorageError> {
+        if self.journal()?.is_some() {
+            Err(StorageError::RecoveryRequired)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn initialized(&self) -> Result<bool, StorageError> {
+        let rt = self.db.begin_read().map_err(db_error)?;
+        Ok(read_get(&rt, TABLE_META, M_GENESIS_ID)?.is_some())
+    }
+
+    /// Read and verify the current reorg journal without completing it.
+    pub fn journal(&self) -> Result<Option<ReorgJournal>, StorageError> {
+        let rt = self.db.begin_read().map_err(db_error)?;
+        read_journal(&rt)
+    }
+
+    pub fn recovery_required(&self) -> Result<bool, StorageError> {
+        Ok(self.journal()?.is_some())
+    }
+
+    // -----------------------------------------------------------------------
+    // Genesis
+    // -----------------------------------------------------------------------
+
+    /// Validate and store the deterministic default-time genesis using the
+    /// caller's expected least nonce.  Uses `gram_pow::GENESIS_TIME`.
+    pub fn initialize_genesis(
+        &mut self,
+        header: &Header,
+        expected_genesis_nonce: u64,
+    ) -> Result<Hash, StorageError> {
+        self.initialize_genesis_with_time(header, expected_genesis_nonce, GENESIS_TIME)
+    }
+
+    /// Time-parameterised genesis initialization.  In strict mode this calls
+    /// `gram_pow::validate_genesis_header_with_time` (including PoW); in test
+    /// mode all non-PoW fields and the expected nonce/block id are still
+    /// checked.  Returns the genesis block id.
+    pub fn initialize_genesis_with_time(
+        &mut self,
+        header: &Header,
+        expected_genesis_nonce: u64,
+        genesis_time: u64,
+    ) -> Result<Hash, StorageError> {
+        self.initialize_genesis_inner(header, expected_genesis_nonce, genesis_time, None)
+    }
+
+    /// As above, additionally pinning the expected genesis block id.
+    pub fn initialize_genesis_with_time_and_id(
+        &mut self,
+        header: &Header,
+        expected_genesis_nonce: u64,
+        genesis_time: u64,
+        expected_block_id: Hash,
+    ) -> Result<Hash, StorageError> {
+        self.initialize_genesis_inner(
+            header,
+            expected_genesis_nonce,
+            genesis_time,
+            Some(expected_block_id),
+        )
+    }
+
+    pub fn initialize_genesis_with_id(
+        &mut self,
+        header: &Header,
+        expected_genesis_nonce: u64,
+        expected_block_id: Hash,
+    ) -> Result<Hash, StorageError> {
+        self.initialize_genesis_inner(
+            header,
+            expected_genesis_nonce,
+            GENESIS_TIME,
+            Some(expected_block_id),
+        )
+    }
+
+    fn validate_genesis_fields(
+        &self,
+        header: &Header,
+        expected_nonce: u64,
+        genesis_time: u64,
+    ) -> Result<(), StorageError> {
+        let invalid = |what: &str| StorageError::InvalidGenesis(what.to_string());
+        if header.version != HEADER_VERSION {
+            return Err(invalid("version"));
+        }
+        if header.height != 0 {
+            return Err(invalid("height"));
+        }
+        if header.g != self.g {
+            return Err(invalid("chain id"));
+        }
+        if header.parent_block_id != [0u8; 64] {
+            return Err(invalid("parent"));
+        }
+        if header.timestamp != genesis_time {
+            return Err(invalid("timestamp"));
+        }
+        if header.target != MAX_TARGET {
+            return Err(invalid("target"));
+        }
+        if header.state_root != self.empty_root {
+            return Err(invalid("state root"));
+        }
+        if header.tx_root != gram_pow::tx_merkle_root(&[]) {
+            return Err(invalid("tx root"));
+        }
+        if header.nonce != expected_nonce {
+            return Err(invalid("non-minimal nonce"));
+        }
+        if self.mode == ValidationMode::Strict {
+            match header.meets_pow() {
+                Ok(true) => {}
+                Ok(false) => return Err(invalid("proof of work")),
+                Err(error) => return Err(StorageError::InvalidGenesis(error.to_string())),
+            }
+        }
+        Ok(())
+    }
+
+    fn initialize_genesis_inner(
+        &mut self,
+        header: &Header,
+        expected_nonce: u64,
+        genesis_time: u64,
+        expected_id: Option<Hash>,
+    ) -> Result<Hash, StorageError> {
+        if self.initialized()? {
+            return Err(StorageError::AlreadyInitialized);
+        }
+        self.validate_genesis_fields(header, expected_nonce, genesis_time)?;
+        let block_id = header.block_id();
+        if let Some(expected) = expected_id {
+            if expected != block_id {
+                return Err(StorageError::InvalidGenesis(
+                    "block id does not match expected genesis block id".into(),
+                ));
+            }
+        }
+        let zeros = gram_note::empty_roots(&self.g_pool0);
+        let empty_commitment = zeros[32];
+        let mut anchor_slots = [None; ANCHOR_RING_SLOTS];
+        anchor_slots[0] = Some(empty_commitment);
+        let anchor_root = anchor_ring_root(&anchor_slots);
+        let empty_buckets = [None; IMMATURE_BUCKETS];
+        let immature_root = immature_queue_root(&empty_buckets);
+        let exit_zeros = exit_zero_roots();
+        let exit_root = exit_zeros[32];
+        let supply = SupplyCounters::default();
+        let root = compute_state_root(
+            &self.g_pool0,
+            0,
+            &empty_commitment,
+            &nf_empty_root(),
+            &anchor_root,
+            &immature_root,
+            &exit_root,
+            &supply,
+            0,
+        );
+        if root != self.empty_root || header.state_root != root {
+            return Err(StorageError::InvalidGenesis("state root".into()));
+        }
+
+        let mut txn = self.db.begin_write().map_err(db_error)?;
+        txn.set_durability(Durability::Immediate).map_err(db_error)?;
+        if tx_get(&txn, TABLE_META, M_GENESIS_ID)?.is_some() {
+            return Err(StorageError::AlreadyInitialized);
+        }
+        tx_put(&txn, TABLE_HEADERS, &block_id, &header.encode())?;
+        tx_put(&txn, TABLE_META, M_GENESIS_ID, &block_id)?;
+        tx_put(&txn, TABLE_META, M_GENESIS_TIME, &genesis_time.to_le_bytes())?;
+        tx_put(&txn, TABLE_META, M_GENESIS_NONCE, &expected_nonce.to_le_bytes())?;
+        tx_put(&txn, TABLE_META, M_TIP_HEIGHT, &0u64.to_le_bytes())?;
+        tx_put(&txn, TABLE_META, M_TIP_ID, &block_id)?;
+        tx_put(&txn, TABLE_META, M_TIP_STATE_ROOT, &root)?;
+        tx_put(&txn, TABLE_META, M_TIP_WORK, &[0u8; 32])?;
+        tx_put(&txn, TABLE_META, M_COMMITMENT_COUNT, &0u64.to_le_bytes())?;
+        tx_put(&txn, TABLE_META, M_COMMITMENT_ROOT, &empty_commitment)?;
+        tx_put(
+            &txn,
+            TABLE_COMMITMENT_FRONTIER,
+            FRONTIER_KEY,
+            &encode_hashes(&zeros[..32]),
+        )?;
+        tx_put(&txn, TABLE_META, M_NULLIFIER_ROOT, &nf_empty_root())?;
+        tx_put(&txn, TABLE_META, M_NULLIFIER_ROOT_REF, &RootRef::empty().encode())?;
+        tx_put(&txn, TABLE_META, M_NULLIFIER_COUNT, &0u64.to_le_bytes())?;
+        tx_put(&txn, TABLE_META, M_ANCHOR_RING_ROOT, &anchor_root)?;
+        tx_put(&txn, TABLE_ANCHORS, &0u16.to_le_bytes(), &empty_commitment)?;
+        tx_put(&txn, TABLE_META, M_IMMATURE_ROOT, &immature_root)?;
+        tx_put(&txn, TABLE_META, M_EXIT_LEDGER_ROOT, &exit_root)?;
+        tx_put(&txn, TABLE_META, M_EXIT_CLAIM_COUNT, &0u64.to_le_bytes())?;
+        tx_put(
+            &txn,
+            TABLE_META,
+            M_EXIT_FRONTIER,
+            &encode_hashes(&exit_zeros[..32]),
+        )?;
+        put_supply(&txn, &supply)?;
+        tx_put(&txn, TABLE_META, M_POOL_VERSION, &[0u8])?;
+        txn.commit().map_err(db_error)?;
+        Ok(block_id)
+    }
+
+    /// Mine and store the deterministic genesis exactly once.  Re-opening an
+    /// already-initialized storage with the same genesis time returns the
+    /// stored header without re-running Argon2d.
+    pub fn mine_genesis_once(&mut self, genesis_time: u64) -> Result<Header, StorageError> {
+        if self.initialized()? {
+            let stored_time = self.genesis_time()?;
+            if stored_time != genesis_time {
+                return Err(StorageError::AlreadyInitialized);
+            }
+            return self.genesis_header();
+        }
+        let header =
+            gram_pow::mine_genesis_header_with_time(self.g, self.empty_root, genesis_time)
+                .map_err(|error| StorageError::InvalidGenesis(error.to_string()))?;
+        self.initialize_genesis_with_time(&header, header.nonce, genesis_time)?;
+        Ok(header)
+    }
+
+    pub fn mine_genesis_once_default(&mut self) -> Result<Header, StorageError> {
+        self.mine_genesis_once(GENESIS_TIME)
+    }
+
+    pub fn genesis_time(&self) -> Result<u64, StorageError> {
+        let rt = self.db.begin_read().map_err(db_error)?;
+        let bytes = read_get(&rt, TABLE_META, M_GENESIS_TIME)?
+            .ok_or(StorageError::NotInitialized)?;
+        decode_u64(&bytes)
+    }
+
+    pub fn genesis_header(&self) -> Result<Header, StorageError> {
+        let rt = self.db.begin_read().map_err(db_error)?;
+        let id = read_get(&rt, TABLE_META, M_GENESIS_ID)?.ok_or(StorageError::NotInitialized)?;
+        let bytes = read_get(&rt, TABLE_HEADERS, &id)?
+            .ok_or_else(|| StorageError::CorruptState("genesis header row missing".into()))?;
+        Header::decode(&bytes).map_err(codec_err)
+    }
+
+    // -----------------------------------------------------------------------
+    // Block validation and application
+    // -----------------------------------------------------------------------
+
+    /// Deterministic miner helper: compute height, ASERT target, tx_root and
+    /// the exact post-block state_root for a candidate block.  It validates the
+    /// candidate's static shape and state transition but does NOT require the
+    /// template nonce to satisfy PoW and does NOT verify STARK proofs; mine the
+    /// returned header by varying only its nonce, then pass the body to
+    /// `connect_block` with a verifier.  PoW never affects tx_root/state_root.
+    pub fn seal_next_block(&self, template: BlockTemplate) -> Result<BlockBody, StorageError> {
+        self.ensure_no_journal()?;
+        let rt = self.db.begin_read().map_err(db_error)?;
+        let prior = load_state(&rt)?.ok_or(StorageError::NotInitialized)?;
+        let parent = read_header(&rt, &prior.tip_id)?
+            .ok_or_else(|| StorageError::CorruptState("tip header missing".into()))?;
+        let height = prior.height + 1;
+        let target = expected_target(&rt, height, parent.timestamp)?;
+        let mut header = Header::new(
+            self.g,
+            height,
+            prior.tip_id,
+            template.timestamp,
+            target,
+            [0u8; 64],
+            [0u8; 64],
+        );
+        header.nonce = template.nonce;
+        let mut ids = Vec::with_capacity(template.transactions.len() + 1);
+        ids.push(template.coinbase.coinbase_id());
+        ids.extend(template.transactions.iter().map(|tx| tx.tx.txid()));
+        header.tx_root = gram_pow::tx_merkle_root(&ids);
+        let mut body = BlockBody {
+            header,
+            coinbase: Some(template.coinbase),
+            transactions: template.transactions,
+        };
+        let static_info =
+            validate_block_static(&body, &self.g, &self.g_pool0, ValidationMode::SkipPow)?;
+        let execution = execute_block(&rt, &self.g_pool0, &body, &static_info)?;
+        body.header.state_root = execution.computed_state_root;
+        Ok(body)
+    }
+
+    /// Static checks that do not depend on the current tip: exact header
+    /// shape/version/chain, target validity, optional PoW, body size, canonical
+    /// coinbase validation, tx count, per-tx shape/chain/expiry, Normal/Exit
+    /// ciphertext binding, TurnstileExit public openings, duplicate effect
+    /// checks in the block, fee sum and tx_root.
+    pub fn validate_block(&self, body: &BlockBody) -> Result<(), StorageError> {
+        validate_block_static(body, &self.g, &self.g_pool0, self.mode).map(|_| ())
+    }
+
+    /// Persist a candidate block by ID without making it canonical.  Proofs are
+    /// verified and their records are stored; the reorg journal can later
+    /// attach the block after re-validating all contextual state rules.
+    pub fn store_block(
+        &mut self,
+        body: &BlockBody,
+        verifier: &dyn ProofVerifier,
+    ) -> Result<Hash, StorageError> {
+        self.ensure_no_journal()?;
+        let _static = validate_block_static(body, &self.g, &self.g_pool0, self.mode)?;
+        verify_block_proofs(body, verifier)?;
+        let encoded = body.encode()?;
+        let block_id = body.header.block_id();
+        let mut txn = self.db.begin_write().map_err(db_error)?;
+        txn.set_durability(Durability::Immediate).map_err(db_error)?;
+        if let Some(existing) = tx_get(&txn, TABLE_BLOCKS, &block_id)? {
+            if existing != encoded {
+                return Err(StorageError::InvalidBlock(
+                    "a different block body is already stored for this block id".into(),
+                ));
+            }
+        }
+        tx_put(&txn, TABLE_HEADERS, &block_id, &body.header.encode())?;
+        tx_put(&txn, TABLE_BLOCKS, &block_id, &encoded)?;
+        write_verified_proofs(&txn, body)?;
+        txn.commit().map_err(db_error)?;
+        Ok(block_id)
+    }
+
+    /// Validate and canonically connect `body` to the current tip.  All state
+    /// writes, the header/body/work rows, verified proof records, tip metadata
+    /// and the undo record commit in one immediate-durability transaction.
+    pub fn connect_block(
+        &mut self,
+        body: &BlockBody,
+        verifier: &dyn ProofVerifier,
+    ) -> Result<ConnectOutcome, StorageError> {
+        self.ensure_no_journal()?;
+        let static_info =
+            validate_block_static(body, &self.g, &self.g_pool0, self.mode)?;
+        verify_block_proofs(body, verifier)?;
+        let block_id = body.header.block_id();
+        let mut txn = self.db.begin_write().map_err(db_error)?;
+        txn.set_durability(Durability::Immediate).map_err(db_error)?;
+        if tx_get(&txn, TABLE_REORG_JOURNAL, JOURNAL_KEY)?.is_some() {
+            return Err(StorageError::RecoveryRequired);
+        }
+        let execution = execute_block(&txn, &self.g_pool0, body, &static_info)?;
+        if execution.computed_state_root != body.header.state_root {
+            return Err(StorageError::InvalidBlock(format!(
+                "state root mismatch: header {:02x?}, computed {:02x?}",
+                &body.header.state_root[..8],
+                &execution.computed_state_root[..8]
+            )));
+        }
+        apply_execution(&txn, body, &execution)?;
+        write_verified_proofs(&txn, body)?;
+        txn.commit().map_err(db_error)?;
+        Ok(ConnectOutcome {
+            block_id,
+            height: body.header.height,
+            state_root: execution.computed_state_root,
+            cumulative_work: execution.new_work,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Manual rollback
+    // -----------------------------------------------------------------------
+
+    /// Atomically revert the current tip by one block using its checksummed
+    /// undo record.  Headers, blocks, work rows and verified proof records of
+    /// the disconnected branch are preserved by ID.
+    pub fn rollback_tip(&mut self) -> Result<RollbackOutcome, StorageError> {
+        self.ensure_no_journal()?;
+        let mut txn = self.db.begin_write().map_err(db_error)?;
+        txn.set_durability(Durability::Immediate).map_err(db_error)?;
+        let (undo, prior) = rollback_tip_in_txn(&txn)?;
+        txn.commit().map_err(db_error)?;
+        Ok(RollbackOutcome {
+            rolled_back_block: undo.block_id,
+            prior_tip: prior.tip_id,
+            prior_height: prior.height,
+        })
+    }
+
+    /// Manually roll back until `ancestor` is the tip.  Rejects if `ancestor`
+    /// is not on the current canonical chain.  No journal is written; use
+    /// `begin_reorg`/`resume_reorg` for crash-resumable deep reorgs.
+    pub fn rollback_to(&mut self, ancestor: Hash) -> Result<u64, StorageError> {
+        self.ensure_no_journal()?;
+        let mut count = 0u64;
+        loop {
+            let tip = self.tip()?;
+            if tip.block_id == ancestor {
+                return Ok(count);
+            }
+            if tip.height == 0 {
+                return Err(StorageError::InvalidInput(
+                    "ancestor is not on the canonical chain".into(),
+                ));
+            }
+            self.rollback_tip()?;
+            count += 1;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Journaled reorg
+    // -----------------------------------------------------------------------
+
+    /// Persist a reorg plan without rolling anything back yet.  `common_ancestor`
+    /// must be on the canonical chain and the persisted target branch must lead
+    /// from it to `target_tip`.  Blocks of the outgoing branch are never deleted.
+    pub fn begin_reorg(
+        &mut self,
+        common_ancestor: Hash,
+        target_tip: Hash,
+    ) -> Result<ReorgJournal, StorageError> {
+        let rt = self.db.begin_read().map_err(db_error)?;
+        if read_journal(&rt)?.is_some() {
+            return Err(StorageError::ReorgInProgress);
+        }
+        let state = load_state(&rt)?.ok_or(StorageError::NotInitialized)?;
+        let from_tip = state.tip_id;
+        if read_header(&rt, &common_ancestor)?.is_none() {
+            return Err(StorageError::MissingBlock(common_ancestor));
+        }
+        if read_header(&rt, &target_tip)?.is_none() {
+            return Err(StorageError::MissingBlock(target_tip));
+        }
+        if !is_ancestor(&rt, common_ancestor, from_tip)? {
+            return Err(StorageError::InvalidInput(
+                "common ancestor is not on the current canonical chain".into(),
+            ));
+        }
+        // Validate the whole target path and require bodies for every block that
+        // will be attached.
+        let path = target_path(&rt, common_ancestor, target_tip)?;
+        for id in &path {
+            read_block(&rt, id, &self.g)?
+                .ok_or(StorageError::MissingBlock(*id))?;
+        }
+        drop(rt);
+        let phase = if from_tip == common_ancestor {
+            ReorgPhase::Connecting
+        } else {
+            ReorgPhase::Disconnecting
+        };
+        let journal = ReorgJournal {
+            from_tip,
+            target_tip,
+            common_ancestor,
+            cursor: from_tip,
+            phase,
+        };
+        let mut txn = self.db.begin_write().map_err(db_error)?;
+        txn.set_durability(Durability::Immediate).map_err(db_error)?;
+        if tx_get(&txn, TABLE_REORG_JOURNAL, JOURNAL_KEY)?.is_some() {
+            return Err(StorageError::ReorgInProgress);
+        }
+        tx_put(
+            &txn,
+            TABLE_REORG_JOURNAL,
+            JOURNAL_KEY,
+            &journal.encode_checked(),
+        )?;
+        txn.commit().map_err(db_error)?;
+        Ok(journal)
+    }
+
+    /// Convenience: begin and fully resume without injected failures.
+    pub fn reorg_to(
+        &mut self,
+        common_ancestor: Hash,
+        target_tip: Hash,
+    ) -> Result<ReorgOutcome, StorageError> {
+        self.reorg_to_with_failpoint(common_ancestor, target_tip, ReorgFailpoint::None)
+    }
+
+    /// Begin and resume with one deterministic crash point.  A failpoint error
+    /// always leaves the database at a committed, reopenable cursor; call
+    /// `resume_reorg` after reopening to finish.
+    pub fn reorg_to_with_failpoint(
+        &mut self,
+        common_ancestor: Hash,
+        target_tip: Hash,
+        failpoint: ReorgFailpoint,
+    ) -> Result<ReorgOutcome, StorageError> {
+        if self.journal()?.is_some() {
+            return Err(StorageError::ReorgInProgress);
+        }
+        if failpoint == ReorgFailpoint::BeforeJournal {
+            return Err(StorageError::Failpoint("before-journal"));
+        }
+        let _journal = self.begin_reorg(common_ancestor, target_tip)?;
+        if failpoint == ReorgFailpoint::AfterJournal {
+            return Err(StorageError::Failpoint("after-journal"));
+        }
+        self.resume_reorg_with_failpoint(failpoint)
+    }
+
+    pub fn resume_reorg(&mut self) -> Result<ReorgOutcome, StorageError> {
+        self.resume_reorg_with_failpoint(ReorgFailpoint::None)
+    }
+
+    /// Continue a persisted reorg from its committed cursor.  Each rollback or
+    /// attach and its journal cursor update share one immediate transaction, so
+    /// a crash can only lose the in-flight step.  The final clear is its own
+    /// transaction; while a journal exists no tip/state is served and no block
+    /// may be connected.
+    pub fn resume_reorg_with_failpoint(
+        &mut self,
+        failpoint: ReorgFailpoint,
+    ) -> Result<ReorgOutcome, StorageError> {
+        if matches!(
+            failpoint,
+            ReorgFailpoint::BeforeJournal | ReorgFailpoint::AfterJournal
+        ) {
+            return Err(StorageError::Failpoint(
+                if failpoint == ReorgFailpoint::BeforeJournal {
+                    "before-journal"
+                } else {
+                    "after-journal"
+                },
+            ));
+        }
+        let mut rolled_back = 0u64;
+        let mut attached = 0u64;
+        loop {
+            let journal = self.journal()?.ok_or(StorageError::NoReorgJournal)?;
+            if journal.cursor == journal.target_tip
+                && journal.phase == ReorgPhase::Connecting
+            {
+                if failpoint == ReorgFailpoint::BeforeClear {
+                    return Err(StorageError::Failpoint("before-clear"));
+                }
+                let mut txn = self.db.begin_write().map_err(db_error)?;
+                txn.set_durability(Durability::Immediate).map_err(db_error)?;
+                let state = load_state(&txn)?.ok_or(StorageError::NotInitialized)?;
+                if state.tip_id != journal.target_tip {
+                    return Err(StorageError::CorruptState(
+                        "journal cursor/target does not match the committed tip".into(),
+                    ));
+                }
+                tx_del(&txn, TABLE_REORG_JOURNAL, JOURNAL_KEY)?;
+                txn.commit().map_err(db_error)?;
+                return Ok(ReorgOutcome {
+                    from_tip: journal.from_tip,
+                    target_tip: journal.target_tip,
+                    common_ancestor: journal.common_ancestor,
+                    rolled_back,
+                    attached,
+                });
+            }
+            match journal.phase {
+                ReorgPhase::Disconnecting => {
+                    if journal.cursor == journal.common_ancestor {
+                        // Repair an older/partially normalised journal phase.
+                        let mut txn = self.db.begin_write().map_err(db_error)?;
+                        txn.set_durability(Durability::Immediate).map_err(db_error)?;
+                        let mut next = journal.clone();
+                        next.phase = ReorgPhase::Connecting;
+                        write_journal(&txn, &next)?;
+                        txn.commit().map_err(db_error)?;
+                        continue;
+                    }
+                    let mut txn = self.db.begin_write().map_err(db_error)?;
+                    txn.set_durability(Durability::Immediate).map_err(db_error)?;
+                    let (undo, _prior) = rollback_tip_in_txn(&txn)?;
+                    let mut next = journal.clone();
+                    next.cursor = undo.prior_tip;
+                    if next.cursor == journal.common_ancestor {
+                        next.phase = ReorgPhase::Connecting;
+                    }
+                    write_journal(&txn, &next)?;
+                    txn.commit().map_err(db_error)?;
+                    rolled_back += 1;
+                    if failpoint == ReorgFailpoint::MidDisconnect {
+                        return Err(StorageError::Failpoint("mid-disconnect"));
+                    }
+                    if failpoint == ReorgFailpoint::AfterDisconnect
+                        && next.phase == ReorgPhase::Connecting
+                        && next.cursor == journal.common_ancestor
+                    {
+                        return Err(StorageError::Failpoint("after-disconnect"));
+                    }
+                }
+                ReorgPhase::Connecting => {
+                    let rt = self.db.begin_read().map_err(db_error)?;
+                    let path = target_path(&rt, journal.cursor, journal.target_tip)?;
+                    let next_id = *path.first().ok_or_else(|| {
+                        StorageError::CorruptState(
+                            "journal in Connecting phase with empty target path".into(),
+                        )
+                    })?;
+                    let body = read_block(&rt, &next_id, &self.g)?
+                        .ok_or(StorageError::MissingBlock(next_id))?;
+                    drop(rt);
+                    let static_info =
+                        validate_block_static(&body, &self.g, &self.g_pool0, self.mode)?;
+                    let mut txn = self.db.begin_write().map_err(db_error)?;
+                    txn.set_durability(Durability::Immediate).map_err(db_error)?;
+                    ensure_verified(&txn, &body)?;
+                    let execution = execute_block(&txn, &self.g_pool0, &body, &static_info)?;
+                    if execution.computed_state_root != body.header.state_root {
+                        return Err(StorageError::InvalidBlock(
+                            "reorg target block state root mismatch".into(),
+                        ));
+                    }
+                    apply_execution(&txn, &body, &execution)?;
+                    let mut next = journal.clone();
+                    next.cursor = next_id;
+                    next.phase = ReorgPhase::Connecting;
+                    write_journal(&txn, &next)?;
+                    txn.commit().map_err(db_error)?;
+                    attached += 1;
+                    if failpoint == ReorgFailpoint::MidConnect {
+                        return Err(StorageError::Failpoint("mid-connect"));
+                    }
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Read-only inspection
+    // -----------------------------------------------------------------------
+
+    /// Current committed canonical tip.  Refuses to serve a tip while a reorg
+    /// journal exists.
+    pub fn tip(&self) -> Result<Tip, StorageError> {
+        self.ensure_no_journal()?;
+        let rt = self.db.begin_read().map_err(db_error)?;
+        let state = load_state(&rt)?.ok_or(StorageError::NotInitialized)?;
+        Ok(Tip {
+            height: state.height,
+            block_id: state.tip_id,
+            state_root: state.state_root,
+            cumulative_work: state.work,
+        })
+    }
+
+    /// Complete committed public state plus invariant-checked supply totals.
+    pub fn state(&self) -> Result<StateInfo, StorageError> {
+        self.ensure_no_journal()?;
+        let rt = self.db.begin_read().map_err(db_error)?;
+        let state = load_state(&rt)?.ok_or(StorageError::NotInitialized)?;
+        let pool = state.supply.check_invariant()?;
+        let total = state
+            .supply
+            .total_supply(pool)
+            .ok_or_else(|| StorageError::SupplyInvariant("total supply overflow".into()))?;
+        let smt_nodes = table_len(&rt, TABLE_SMT_NODES)?;
+        Ok(StateInfo {
+            height: state.height,
+            tip_block_id: state.tip_id,
+            state_root: state.state_root,
+            cumulative_work: state.work,
+            commitment_root: state.commit_root,
+            commitment_leaf_count: state.commit_count,
+            nullifier_root: state.nf_root,
+            nullifier_count: state.nf_count,
+            nullifier_smt_nodes: smt_nodes,
+            anchor_ring_root: state.anchor_root,
+            immature_queue_root: state.immature_root,
+            exit_ledger_root: state.exit_root,
+            exit_claim_count: state.exit_count,
+            pool_version: state.pool_version,
+            supply: state.supply,
+            active_and_immature_pool_value: pool,
+            total_supply: total,
+        })
+    }
+
+    pub fn header_by_id(&self, block_id: &Hash) -> Result<Option<Header>, StorageError> {
+        let rt = self.db.begin_read().map_err(db_error)?;
+        read_header(&rt, block_id)
+    }
+
+    pub fn block_by_id(&self, block_id: &Hash) -> Result<Option<BlockBody>, StorageError> {
+        let rt = self.db.begin_read().map_err(db_error)?;
+        read_block(&rt, block_id, &self.g)
+    }
+
+    pub fn is_nullifier_spent(&self, nullifier: &Hash) -> Result<bool, StorageError> {
+        self.ensure_no_journal()?;
+        let rt = self.db.begin_read().map_err(db_error)?;
+        Ok(read_get(&rt, TABLE_NULLIFIERS, nullifier)?.is_some())
+    }
+
+    pub fn spent_nullifiers(&self) -> Result<Vec<Hash>, StorageError> {
+        self.ensure_no_journal()?;
+        let rt = self.db.begin_read().map_err(db_error)?;
+        let mut out = Vec::new();
+        for (key, _) in read_iter(&rt, TABLE_NULLIFIERS)? {
+            if key.len() != 64 {
+                return Err(StorageError::CorruptState(
+                    "nullifier table key is not 64 bytes".into(),
+                ));
+            }
+            out.push(key.try_into().unwrap());
+        }
+        Ok(out)
+    }
+
+    pub fn commitment_leaf(&self, index: u64) -> Result<Option<Hash>, StorageError> {
+        self.ensure_no_journal()?;
+        if index > u32::MAX as u64 {
+            return Ok(None);
+        }
+        let rt = self.db.begin_read().map_err(db_error)?;
+        let bytes = read_get(&rt, TABLE_COMMITMENT_LEAVES, &index_key(index as u32))?;
+        match bytes {
+            None => Ok(None),
+            Some(bytes) if bytes.len() == 64 => Ok(Some(bytes.try_into().unwrap())),
+            Some(_) => Err(StorageError::CorruptState(
+                "commitment leaf row is not 64 bytes".into(),
+            )),
+        }
+    }
+
+    /// Merkle path for a populated commitment index; missing siblings use the
+    /// canonical empty roots for `g_pool0`.
+    pub fn commitment_path(&self, index: u64) -> Result<Option<[Hash; 32]>, StorageError> {
+        self.ensure_no_journal()?;
+        let rt = self.db.begin_read().map_err(db_error)?;
+        let state = load_state(&rt)?.ok_or(StorageError::NotInitialized)?;
+        if index >= state.commit_count || index > u32::MAX as u64 {
+            return Ok(None);
+        }
+        let zeros = gram_note::empty_roots(&self.g_pool0);
+        let index32 = index as u32;
+        let mut path = [[0u8; 64]; 32];
+        for (level, slot) in path.iter_mut().enumerate() {
+            let sibling = (index32 >> level) ^ 1;
+            let key = commitment_node_key(level as u8, sibling);
+            *slot = match read_get(&rt, TABLE_COMMITMENT_NODES, &key)? {
+                Some(bytes) if bytes.len() == 64 => bytes.try_into().unwrap(),
+                Some(_) => {
+                    return Err(StorageError::CorruptState(
+                        "commitment node row is not 64 bytes".into(),
+                    ))
+                }
+                None => zeros[level],
+            };
+        }
+        Ok(Some(path))
+    }
+
+    pub fn exit_claim(&self, txid: &Hash) -> Result<Option<ExitClaim>, StorageError> {
+        self.ensure_no_journal()?;
+        let rt = self.db.begin_read().map_err(db_error)?;
+        match read_get(&rt, TABLE_EXIT_CLAIMS, txid)? {
+            Some(bytes) => Ok(Some(ExitClaim::decode(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn exit_claim_txids(&self) -> Result<Vec<Hash>, StorageError> {
+        self.ensure_no_journal()?;
+        let rt = self.db.begin_read().map_err(db_error)?;
+        let mut out = Vec::new();
+        for (key, _) in read_iter(&rt, TABLE_EXIT_CLAIMS)? {
+            if key.len() != 64 {
+                return Err(StorageError::CorruptState(
+                    "exit claim key is not 64 bytes".into(),
+                ));
+            }
+            out.push(key.try_into().unwrap());
+        }
+        Ok(out)
+    }
+
+    pub fn is_proof_verified(&self, txid: &Hash) -> Result<bool, StorageError> {
+        let rt = self.db.begin_read().map_err(db_error)?;
+        Ok(read_get(&rt, TABLE_VERIFIED_PROOFS, txid)?.is_some())
+    }
+
+    /// True iff `anchor` equals a post-block commitment root of one of the
+    /// parent's last 2,000 heights (including the current tip).  The next
+    /// block's own root is never admissible.
+    pub fn anchor_allowed(&self, anchor: &Hash) -> Result<bool, StorageError> {
+        self.ensure_no_journal()?;
+        let rt = self.db.begin_read().map_err(db_error)?;
+        let state = load_state(&rt)?.ok_or(StorageError::NotInitialized)?;
+        let next_height = state.height + 1;
+        let lower = next_height.saturating_sub(ANCHOR_WINDOW);
+        let slots = load_anchor_slots(&rt)?;
+        for height in lower..next_height {
+            if slots[(height % ANCHOR_WINDOW) as usize] == Some(*anchor) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn raw_undo_bytes(&self, block_id: &Hash) -> Result<Option<Vec<u8>>, StorageError> {
+        let rt = self.db.begin_read().map_err(db_error)?;
+        read_get(&rt, TABLE_UNDO, block_id)
+    }
+
+    /// Test hook: overwrite a raw undo row so corruption/truncation/checksum
+    /// tests can exercise the abort path through the public API.
+    #[doc(hidden)]
+    pub fn replace_undo_bytes_for_testing(
+        &mut self,
+        block_id: &Hash,
+        bytes: &[u8],
+    ) -> Result<(), StorageError> {
+        let mut txn = self.db.begin_write().map_err(db_error)?;
+        txn.set_durability(Durability::Immediate).map_err(db_error)?;
+        tx_put(&txn, TABLE_UNDO, block_id, bytes)?;
+        txn.commit().map_err(db_error)?;
+        Ok(())
+    }
+
+    pub fn counts(&self) -> Result<StorageCounts, StorageError> {
+        let rt = self.db.begin_read().map_err(db_error)?;
+        Ok(StorageCounts {
+            headers: table_len(&rt, TABLE_HEADERS)?,
+            blocks: table_len(&rt, TABLE_BLOCKS)?,
+            work: table_len(&rt, TABLE_WORK)?,
+            commitment_leaves: table_len(&rt, TABLE_COMMITMENT_LEAVES)?,
+            commitment_nodes: table_len(&rt, TABLE_COMMITMENT_NODES)?,
+            nullifiers: table_len(&rt, TABLE_NULLIFIERS)?,
+            smt_nodes: table_len(&rt, TABLE_SMT_NODES)?,
+            anchors: table_len(&rt, TABLE_ANCHORS)?,
+            immature_buckets: table_len(&rt, TABLE_IMMATURE)?,
+            exit_claims: table_len(&rt, TABLE_EXIT_CLAIMS)?,
+            verified_proofs: table_len(&rt, TABLE_VERIFIED_PROOFS)?,
+            undo_records: table_len(&rt, TABLE_UNDO)?,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Schema bootstrap
+// ---------------------------------------------------------------------------
+
+fn ensure_schema(db: &Database, g: &Hash, empty_root: &Hash) -> Result<(), StorageError> {
+    let mut txn = db.begin_write().map_err(db_error)?;
+    txn.set_durability(Durability::Immediate).map_err(db_error)?;
+    {
+        let mut meta = txn.open_table(TABLE_META).map_err(db_error)?;
+        if meta.get(M_SCHEMA_VERSION).map_err(db_error)?.is_none() {
+            meta.insert(M_SCHEMA_VERSION, &STORAGE_FORMAT_VERSION.to_le_bytes()[..])
+                .map_err(db_error)?;
+            meta.insert(M_NETWORK_G, &g[..]).map_err(db_error)?;
+            meta.insert(M_EMPTY_STATE_ROOT, &empty_root[..]).map_err(db_error)?;
+        }
+    }
+    for definition in ALL_TABLES {
+        let _ = txn.open_table(definition).map_err(db_error)?;
+    }
+    txn.commit().map_err(db_error)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Generic redb helpers
+// ---------------------------------------------------------------------------
+
+trait KvRead {
+    fn get_row(&self, definition: BytesTable, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError>;
+    fn iter_rows(&self, definition: BytesTable) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError>;
+}
+
+fn read_get(
+    rt: &ReadTransaction,
+    definition: BytesTable,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>, StorageError> {
+    match rt.open_table(definition) {
+        Ok(table) => {
+            let value = table
+                .get(key)
+                .map_err(db_error)?
+                .map(|guard| guard.value().to_vec());
+            Ok(value)
+        }
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(error) => Err(db_error(error)),
+    }
+}
+
+fn read_iter(
+    rt: &ReadTransaction,
+    definition: BytesTable,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
+    let table = match rt.open_table(definition) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(error) => return Err(db_error(error)),
+    };
+    let mut out = Vec::new();
+    for entry in table.iter().map_err(db_error)? {
+        let (key, value) = entry.map_err(db_error)?;
+        out.push((key.value().to_vec(), value.value().to_vec()));
+    }
+    Ok(out)
+}
+
+fn table_len(rt: &ReadTransaction, definition: BytesTable) -> Result<u64, StorageError> {
+    match rt.open_table(definition) {
+        Ok(table) => table.len().map_err(db_error),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(0),
+        Err(error) => Err(db_error(error)),
+    }
+}
+
+impl KvRead for ReadTransaction {
+    fn get_row(&self, definition: BytesTable, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        read_get(self, definition, key)
+    }
+    fn iter_rows(&self, definition: BytesTable) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
+        read_iter(self, definition)
+    }
+}
+
+fn tx_get(
+    txn: &WriteTransaction,
+    definition: BytesTable,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>, StorageError> {
+    let table = txn.open_table(definition).map_err(db_error)?;
+    let value = table
+        .get(key)
+        .map_err(db_error)?
+        .map(|guard| guard.value().to_vec());
+    Ok(value)
+}
+
+fn tx_iter(
+    txn: &WriteTransaction,
+    definition: BytesTable,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
+    let table = txn.open_table(definition).map_err(db_error)?;
+    let mut out = Vec::new();
+    for entry in table.iter().map_err(db_error)? {
+        let (key, value) = entry.map_err(db_error)?;
+        out.push((key.value().to_vec(), value.value().to_vec()));
+    }
+    Ok(out)
+}
+
+fn tx_put(
+    txn: &WriteTransaction,
+    definition: BytesTable,
+    key: &[u8],
+    value: &[u8],
+) -> Result<(), StorageError> {
+    let mut table = txn.open_table(definition).map_err(db_error)?;
+    table.insert(key, value).map_err(db_error)?;
+    Ok(())
+}
+
+fn tx_del(
+    txn: &WriteTransaction,
+    definition: BytesTable,
+    key: &[u8],
+) -> Result<(), StorageError> {
+    let mut table = txn.open_table(definition).map_err(db_error)?;
+    table.remove(key).map_err(db_error)?;
+    Ok(())
+}
+
+impl KvRead for WriteTransaction {
+    fn get_row(&self, definition: BytesTable, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        tx_get(self, definition, key)
+    }
+    fn iter_rows(&self, definition: BytesTable) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
+        tx_iter(self, definition)
+    }
+}
+
+fn decode_u64(bytes: &[u8]) -> Result<u64, StorageError> {
+    if bytes.len() != 8 {
+        return Err(StorageError::CorruptState("expected u64 row".into()));
+    }
+    Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
+}
+
+fn decode_u128(bytes: &[u8]) -> Result<u128, StorageError> {
+    if bytes.len() != 16 {
+        return Err(StorageError::CorruptState("expected u128 row".into()));
+    }
+    Ok(u128::from_le_bytes(bytes.try_into().unwrap()))
+}
+
+fn decode_hash(bytes: &[u8]) -> Result<Hash, StorageError> {
+    if bytes.len() != 64 {
+        return Err(StorageError::CorruptState("expected 64-byte hash row".into()));
+    }
+    Ok(bytes.try_into().unwrap())
+}
+
+fn decode_hashes(bytes: &[u8]) -> Result<[Hash; 32], StorageError> {
+    if bytes.len() != 32 * 64 {
+        return Err(StorageError::CorruptState(
+            "expected 32-hash frontier row".into(),
+        ));
+    }
+    let mut out = [[0u8; 64]; 32];
+    for (index, hash) in out.iter_mut().enumerate() {
+        hash.copy_from_slice(&bytes[index * 64..(index + 1) * 64]);
+    }
+    Ok(out)
+}
+
+fn encode_hashes(hashes: &[Hash]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(hashes.len() * 64);
+    for hash in hashes {
+        out.extend_from_slice(hash);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// State snapshot
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct StateCore {
+    height: u64,
+    tip_id: Hash,
+    state_root: Hash,
+    work: U256Bytes,
+    commit_count: u64,
+    commit_frontier: [Hash; 32],
+    commit_root: Hash,
+    nf_root: Hash,
+    nf_root_ref: RootRef,
+    nf_count: u64,
+    anchor_root: Hash,
+    immature_root: Hash,
+    exit_root: Hash,
+    exit_count: u64,
+    exit_frontier: [Hash; 32],
+    supply: SupplyCounters,
+    pool_version: u8,
+}
+
+fn load_state<R: KvRead + ?Sized>(r: &R) -> Result<Option<StateCore>, StorageError> {
+    let tip_id = match r.get_row(TABLE_META, M_TIP_ID)? {
+        Some(bytes) => decode_hash(&bytes)?,
+        None => return Ok(None),
+    };
+    let need = |key: &[u8]| -> Result<Vec<u8>, StorageError> {
+        r.get_row(TABLE_META, key)?
+            .ok_or_else(|| StorageError::CorruptState(format!("meta key {key:?} missing")))
+    };
+    let height = decode_u64(&need(M_TIP_HEIGHT)?)?;
+    let state_root = decode_hash(&need(M_TIP_STATE_ROOT)?)?;
+    let work: U256Bytes = need(M_TIP_WORK)?.try_into().map_err(|_| {
+        StorageError::CorruptState("tip.work is not 32 bytes".into())
+    })?;
+    let commit_count = decode_u64(&need(M_COMMITMENT_COUNT)?)?;
+    let commit_frontier_bytes = r
+        .get_row(TABLE_COMMITMENT_FRONTIER, FRONTIER_KEY)?
+        .ok_or_else(|| StorageError::CorruptState("commitment frontier missing".into()))?;
+    let commit_frontier = decode_hashes(&commit_frontier_bytes)?;
+    let commit_root = decode_hash(&need(M_COMMITMENT_ROOT)?)?;
+    let nf_root = decode_hash(&need(M_NULLIFIER_ROOT)?)?;
+    let nf_root_ref = RootRef::decode(&need(M_NULLIFIER_ROOT_REF)?)?;
+    if nf_root_ref.hash != nf_root {
+        return Err(StorageError::CorruptState(
+            "nullifier root does not match its root reference".into(),
+        ));
+    }
+    let nf_count = decode_u64(&need(M_NULLIFIER_COUNT)?)?;
+    let anchor_root = decode_hash(&need(M_ANCHOR_RING_ROOT)?)?;
+    let immature_root = decode_hash(&need(M_IMMATURE_ROOT)?)?;
+    let exit_root = decode_hash(&need(M_EXIT_LEDGER_ROOT)?)?;
+    let exit_count = decode_u64(&need(M_EXIT_CLAIM_COUNT)?)?;
+    let exit_frontier = decode_hashes(&need(M_EXIT_FRONTIER)?)?;
+    let supply = SupplyCounters {
+        subsidy_issued: decode_u128(&need(M_SUPPLY_SUBSIDY_ISSUED)?)?,
+        coinbase_value: decode_u128(&need(M_SUPPLY_COINBASE_VALUE)?)?,
+        fees_charged: decode_u128(&need(M_SUPPLY_FEES_CHARGED)?)?,
+        fees_reminted: decode_u128(&need(M_SUPPLY_FEES_REMINTED)?)?,
+        exit_claims: decode_u128(&need(M_SUPPLY_EXIT_CLAIMS)?)?,
+        burned: decode_u128(&need(M_SUPPLY_BURNED)?)?,
+    };
+    supply.check_invariant()?;
+    let pool_version_bytes = need(M_POOL_VERSION)?;
+    if pool_version_bytes.len() != 1 {
+        return Err(StorageError::CorruptState("pool.version is not one byte".into()));
+    }
+    let pool_version = pool_version_bytes[0];
+    Ok(Some(StateCore {
+        height,
+        tip_id,
+        state_root,
+        work,
+        commit_count,
+        commit_frontier,
+        commit_root,
+        nf_root,
+        nf_root_ref,
+        nf_count,
+        anchor_root,
+        immature_root,
+        exit_root,
+        exit_count,
+        exit_frontier,
+        supply,
+        pool_version,
+    }))
+}
+
+fn put_supply(txn: &WriteTransaction, supply: &SupplyCounters) -> Result<(), StorageError> {
+    tx_put(txn, TABLE_META, M_SUPPLY_SUBSIDY_ISSUED, &supply.subsidy_issued.to_le_bytes())?;
+    tx_put(txn, TABLE_META, M_SUPPLY_COINBASE_VALUE, &supply.coinbase_value.to_le_bytes())?;
+    tx_put(txn, TABLE_META, M_SUPPLY_FEES_CHARGED, &supply.fees_charged.to_le_bytes())?;
+    tx_put(txn, TABLE_META, M_SUPPLY_FEES_REMINTED, &supply.fees_reminted.to_le_bytes())?;
+    tx_put(txn, TABLE_META, M_SUPPLY_EXIT_CLAIMS, &supply.exit_claims.to_le_bytes())?;
+    tx_put(txn, TABLE_META, M_SUPPLY_BURNED, &supply.burned.to_le_bytes())?;
+    Ok(())
+}
+
+fn read_header<R: KvRead + ?Sized>(r: &R, block_id: &Hash) -> Result<Option<Header>, StorageError> {
+    match r.get_row(TABLE_HEADERS, block_id)? {
+        None => Ok(None),
+        Some(bytes) => Ok(Some(Header::decode(&bytes).map_err(codec_err)?)),
+    }
+}
+
+fn read_block<R: KvRead + ?Sized>(
+    r: &R,
+    block_id: &Hash,
+    g: &Hash,
+) -> Result<Option<BlockBody>, StorageError> {
+    if let Some(bytes) = r.get_row(TABLE_BLOCKS, block_id)? {
+        let body = BlockBody::decode(&bytes)?;
+        if body.header.g != *g {
+            return Err(StorageError::CorruptState(
+                "stored block has a different chain id".into(),
+            ));
+        }
+        return Ok(Some(body));
+    }
+    // Genesis has no body row; synthesize the coinbase-free genesis body.
+    if let Some(header) = read_header(r, block_id)? {
+        if header.height == 0 {
+            return Ok(Some(BlockBody::genesis(header)));
+        }
+    }
+    Ok(None)
+}
+
+fn load_anchor_slots<R: KvRead + ?Sized>(r: &R) -> Result<[Option<Hash>; ANCHOR_RING_SLOTS], StorageError> {
+    let mut slots = [None; ANCHOR_RING_SLOTS];
+    for (key, value) in r.iter_rows(TABLE_ANCHORS)? {
+        if key.len() != 2 || value.len() != 64 {
+            return Err(StorageError::CorruptState("invalid anchor row shape".into()));
+        }
+        let slot = u16::from_le_bytes(key.try_into().unwrap()) as usize;
+        if slot >= ANCHOR_RING_SLOTS {
+            return Err(StorageError::CorruptState("anchor slot out of range".into()));
+        }
+        slots[slot] = Some(value.try_into().unwrap());
+    }
+    Ok(slots)
+}
+
+fn load_immature_buckets<R: KvRead + ?Sized>(
+    r: &R,
+) -> Result<[Option<[Hash; 2]>; IMMATURE_BUCKETS], StorageError> {
+    let mut buckets = [None; IMMATURE_BUCKETS];
+    for (key, value) in r.iter_rows(TABLE_IMMATURE)? {
+        if key.len() != 1 || value.len() != 128 {
+            return Err(StorageError::CorruptState("invalid immature bucket row shape".into()));
+        }
+        let bucket = key[0] as usize;
+        if bucket >= IMMATURE_BUCKETS {
+            return Err(StorageError::CorruptState("immature bucket out of range".into()));
+        }
+        let first: Hash = value[..64].try_into().unwrap();
+        let second: Hash = value[64..].try_into().unwrap();
+        buckets[bucket] = Some([first, second]);
+    }
+    Ok(buckets)
+}
+
+fn encode_bucket(pair: &[Hash; 2]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128);
+    out.extend_from_slice(&pair[0]);
+    out.extend_from_slice(&pair[1]);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Static validation
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct StaticInfo {
+    block_fees: u64,
+    coinbase_total: u64,
+    exit_values: Vec<Option<u64>>,
+}
+
+fn validate_block_static(
+    body: &BlockBody,
+    g: &Hash,
+    g_pool0: &Hash,
+    mode: ValidationMode,
+) -> Result<StaticInfo, StorageError> {
+    let header = &body.header;
+    let invalid = |message: String| StorageError::InvalidBlock(message);
+    if header.version != HEADER_VERSION {
+        return Err(invalid("unsupported header version".into()));
+    }
+    if header.g != *g {
+        return Err(invalid("header chain id is not this chain's g".into()));
+    }
+    if header.height == 0 {
+        return Err(invalid("genesis is initialized separately".into()));
+    }
+    if !target_is_valid(&header.target) {
+        return Err(invalid("invalid target".into()));
+    }
+    if mode == ValidationMode::Strict {
+        match header.meets_pow() {
+            Ok(true) => {}
+            Ok(false) => return Err(invalid("header proof of work".into())),
+            Err(error) => return Err(invalid(format!("proof of work: {error}"))),
+        }
+    }
+    let encoded = body.encode()?;
+    if encoded.len() > MAX_BLOCK_BYTES {
+        return Err(invalid(format!(
+            "block is {} bytes, above MAX_BLOCK_BYTES",
+            encoded.len()
+        )));
+    }
+    if body.transactions.len() > MAX_REGULAR_TXS {
+        return Err(invalid("too many regular transactions".into()));
+    }
+    let coinbase = body
+        .coinbase
+        .as_ref()
+        .ok_or_else(|| invalid("non-genesis block has no coinbase".into()))?;
+
+    let mut fees = 0u64;
+    let mut exit_values = Vec::with_capacity(body.transactions.len());
+    let mut nullifiers: HashSet<Hash> = HashSet::new();
+    let mut ids: HashSet<Hash> = HashSet::new();
+    if !ids.insert(coinbase.coinbase_id()) {
+        return Err(StorageError::DuplicateCommitment);
+    }
+    for entry in &body.transactions {
+        let tx = &entry.tx;
+        tx.validate_shape()
+            .map_err(|error| invalid(format!("transaction shape: {error}")))?;
+        if tx.chain_id != *g_pool0 {
+            return Err(invalid(
+                "transaction statement chain id is not g_pool0".into(),
+            ));
+        }
+        if header.height > tx.valid_until {
+            return Err(invalid(format!(
+                "transaction expired: height {} > valid_until {}",
+                header.height, tx.valid_until
+            )));
+        }
+        if !ids.insert(tx.txid()) {
+            return Err(invalid("duplicate txid in block".into()));
+        }
+        for nf in &tx.nullifiers {
+            if !nullifiers.insert(*nf) {
+                return Err(StorageError::DuplicateNullifier);
+            }
+        }
+        match (entry.kind, &entry.exit_openings) {
+            (TxKind::Normal, None) => {
+                gram_pow::validate_normal_ciphertext(&tx.outputs[0].ciphertext.0)
+                    .map_err(|error| invalid(format!("Normal ciphertext: {error}")))?;
+                gram_pow::validate_normal_ciphertext(&tx.outputs[1].ciphertext.0)
+                    .map_err(|error| invalid(format!("Normal ciphertext: {error}")))?;
+                exit_values.push(None);
+            }
+            (TxKind::TurnstileExit, Some(openings)) => {
+                if tx.outputs[0].commitment == tx.outputs[1].commitment {
+                    return Err(StorageError::DuplicateCommitment);
+                }
+                let value = gram_pow::validate_turnstile_exit(
+                    g_pool0,
+                    &[tx.outputs[0].commitment, tx.outputs[1].commitment],
+                    openings,
+                    &tx.outputs[0].ciphertext.0,
+                    &tx.outputs[1].ciphertext.0,
+                )
+                .map_err(|error| invalid(format!("TurnstileExit: {error}")))?;
+                exit_values.push(Some(value));
+            }
+            _ => {
+                return Err(invalid(
+                    "transaction kind and public exit openings are inconsistent".into(),
+                ))
+            }
+        }
+        fees = fees
+            .checked_add(tx.fee)
+            .ok_or_else(|| invalid("transaction fee total overflow".into()))?;
+    }
+
+    // All output commitments anywhere in the block, including coinbase and
+    // TurnstileExit public outputs, must be pairwise distinct.
+    let mut commitments: HashSet<Hash> = HashSet::new();
+    for commitment in [
+        coinbase.outputs[0].commitment,
+        coinbase.outputs[1].commitment,
+    ] {
+        if !commitments.insert(commitment) {
+            return Err(StorageError::DuplicateCommitment);
+        }
+    }
+    for entry in &body.transactions {
+        for output in &entry.tx.outputs {
+            if !commitments.insert(output.commitment) {
+                return Err(StorageError::DuplicateCommitment);
+            }
+        }
+    }
+
+    let coinbase_total = gram_pow::validate_coinbase(coinbase, g_pool0, header.height, fees)
+        .map_err(|error| invalid(format!("coinbase: {error}")))?;
+
+    let ids_in_order: Vec<Hash> = body.txids_in_block_order();
+    let tx_root = gram_pow::tx_merkle_root(&ids_in_order);
+    if tx_root != header.tx_root {
+        return Err(invalid("tx_root does not match the body".into()));
+    }
+    Ok(StaticInfo {
+        block_fees: fees,
+        coinbase_total,
+        exit_values,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Contextual transition
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Pending {
+    writes: BTreeMap<(u8, Vec<u8>), Option<Vec<u8>>>,
+}
+
+impl Pending {
+    fn put(&mut self, table: u8, key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) {
+        self.writes.insert((table, key.into()), Some(value.into()));
+    }
+}
+
+struct Execution {
+    pending: Pending,
+    computed_state_root: Hash,
+    new_work: U256Bytes,
+    prior: StateCore,
+    activated_leaves: Vec<Hash>,
+    nullifiers_added: Vec<Hash>,
+    exit_claims_added: Vec<Hash>,
+    anchor_slot: u16,
+    anchor_slot_before: Option<Hash>,
+    immature_bucket: u8,
+    immature_bucket_before: Option<[Hash; 2]>,
+}
+
+fn expected_target<R: KvRead + ?Sized>(
+    r: &R,
+    height: u64,
+    parent_timestamp: u64,
+) -> Result<U256Bytes, StorageError> {
+    if height == 1 {
+        return Ok(MAX_TARGET);
+    }
+    let first = r
+        .get_row(TABLE_META, M_BLOCK1_TIMESTAMP)?
+        .ok_or_else(|| StorageError::CorruptState("block1 timestamp missing".into()))?;
+    let block1_timestamp = decode_u64(&first)?;
+    asert_target(height, parent_timestamp, block1_timestamp)
+        .map_err(|error| StorageError::InvalidBlock(format!("ASERT target: {error}")))
+}
+
+fn median_time_past<R: KvRead + ?Sized>(
+    r: &R,
+    parent_id: &Hash,
+) -> Result<Vec<u64>, StorageError> {
+    let mut previous = Vec::with_capacity(11);
+    let mut cursor = *parent_id;
+    while previous.len() < 11 {
+        let header = read_header(r, &cursor)?
+            .ok_or_else(|| StorageError::CorruptState("ancestor header missing".into()))?;
+        previous.push(header.timestamp);
+        if header.height == 0 {
+            break;
+        }
+        cursor = header.parent_block_id;
+    }
+    Ok(previous)
+}
+
+fn execute_block<R: KvRead + ?Sized>(
+    r: &R,
+    g_pool0: &Hash,
+    body: &BlockBody,
+    static_info: &StaticInfo,
+) -> Result<Execution, StorageError> {
+    let invalid = |message: String| StorageError::InvalidBlock(message);
+    let prior = load_state(r)?.ok_or(StorageError::NotInitialized)?;
+    let header = &body.header;
+    let height = header.height;
+    if header.parent_block_id != prior.tip_id {
+        return Err(invalid("parent is not the current tip".into()));
+    }
+    if prior.height.checked_add(1) != Some(height) {
+        return Err(invalid("height is not tip height + 1".into()));
+    }
+    let parent = read_header(r, &prior.tip_id)?
+        .ok_or_else(|| StorageError::CorruptState("tip header missing".into()))?;
+
+    let expected = expected_target(r, height, parent.timestamp)?;
+    if header.target != expected {
+        return Err(invalid("target does not equal the ASERT target".into()));
+    }
+    let previous = median_time_past(r, &prior.tip_id)?;
+    if !validate_mtp(header.timestamp, &previous) {
+        return Err(invalid("timestamp is not strictly above MTP".into()));
+    }
+
+    let coinbase = body
+        .coinbase
+        .as_ref()
+        .ok_or_else(|| invalid("non-genesis block has no coinbase".into()))?;
+
+    let slots_before = load_anchor_slots(r)?;
+    let buckets_before = load_immature_buckets(r)?;
+    let lower = height.saturating_sub(ANCHOR_WINDOW);
+    let anchor_ok = |anchor: &Hash| -> bool {
+        (lower..height).any(|ancestor_height| {
+            slots_before[(ancestor_height % ANCHOR_WINDOW) as usize] == Some(*anchor)
+        })
+    };
+    for entry in &body.transactions {
+        if !anchor_ok(&entry.tx.anchor_root) {
+            return Err(invalid(format!(
+                "transaction anchor is not a post-block root of the parent's last {ANCHOR_WINDOW} heights"
+            )));
+        }
+    }
+
+    // Immature activation happens at the start of a block before regular txs.
+    let bucket_idx = (height % IMMATURE_BUCKETS as u64) as usize;
+    let immature_bucket_before = buckets_before[bucket_idx];
+    let mut buckets = buckets_before;
+    let mut tree = CommitmentTree::new(
+        *g_pool0,
+        prior.commit_count,
+        prior.commit_frontier,
+        prior.commit_root,
+    );
+    let mut activated_leaves = Vec::new();
+    if height > MATURITY {
+        let pair = buckets[bucket_idx].take().ok_or_else(|| {
+            StorageError::CorruptState(format!(
+                "immature bucket {bucket_idx} missing at activation height {height}"
+            ))
+        })?;
+        tree.append(&pair[0])?;
+        tree.append(&pair[1])?;
+        activated_leaves.push(pair[0]);
+        activated_leaves.push(pair[1]);
+    }
+
+    // Every commitment in the block (coinbase, Normal outputs, Exit outputs)
+    // must be absent from the active set, the still-immature buckets and the
+    // commitments just activated in this block.  Pairwise block uniqueness was
+    // checked in static validation.
+    let activated_set: HashSet<Hash> = activated_leaves.iter().copied().collect();
+    let mut pending_immature: HashSet<Hash> = HashSet::new();
+    for bucket in buckets.iter().flatten() {
+        pending_immature.insert(bucket[0]);
+        pending_immature.insert(bucket[1]);
+    }
+    let mut block_outputs: Vec<Hash> = vec![
+        coinbase.outputs[0].commitment,
+        coinbase.outputs[1].commitment,
+    ];
+    for entry in &body.transactions {
+        block_outputs.push(entry.tx.outputs[0].commitment);
+        block_outputs.push(entry.tx.outputs[1].commitment);
+    }
+    for commitment in &block_outputs {
+        if r.get_row(TABLE_COMMITMENT_INDEX, commitment)?.is_some()
+            || activated_set.contains(commitment)
+            || pending_immature.contains(commitment)
+        {
+            return Err(StorageError::DuplicateCommitment);
+        }
+    }
+    drop(activated_set);
+
+    let mut pending = Pending::default();
+    let reader = |key: &[u8]| -> Result<Option<Vec<u8>>, StorageError> {
+        r.get_row(TABLE_SMT_NODES, key)
+    };
+    let mut trie = NfTrie::new(prior.nf_root_ref, &reader);
+    let mut exit_tree = ExitTree::new(prior.exit_count, prior.exit_frontier, prior.exit_root);
+    let mut nullifiers_added: Vec<Hash> = Vec::new();
+    let mut exit_claims_added: Vec<Hash> = Vec::new();
+    let mut exit_total: u128 = 0;
+    let mut fees_total: u64 = 0;
+
+    for (index, entry) in body.transactions.iter().enumerate() {
+        let tx = &entry.tx;
+        let txid = tx.txid();
+        for nf in &tx.nullifiers {
+            if r.get_row(TABLE_NULLIFIERS, nf)?.is_some() {
+                return Err(StorageError::DuplicateNullifier);
+            }
+        }
+        for nf in &tx.nullifiers {
+            trie.insert(nf)?;
+            nullifiers_added.push(*nf);
+            pending.put(ID_NULLIFIERS, nf.to_vec(), vec![1u8]);
+        }
+        match entry.kind {
+            TxKind::Normal => {
+                tree.append(&tx.outputs[0].commitment)?;
+                tree.append(&tx.outputs[1].commitment)?;
+            }
+            TxKind::TurnstileExit => {
+                let openings = entry.exit_openings.as_ref().ok_or_else(|| {
+                    invalid("TurnstileExit is missing public exit openings".into())
+                })?;
+                let value = gram_pow::validate_turnstile_exit(
+                    g_pool0,
+                    &[tx.outputs[0].commitment, tx.outputs[1].commitment],
+                    openings,
+                    &tx.outputs[0].ciphertext.0,
+                    &tx.outputs[1].ciphertext.0,
+                )
+                .map_err(|error| invalid(format!("TurnstileExit: {error}")))?;
+                if static_info.exit_values.get(index).copied().flatten() != Some(value) {
+                    return Err(StorageError::CorruptState(
+                        "static exit value does not match revalidation".into(),
+                    ));
+                }
+                if r.get_row(TABLE_EXIT_CLAIMS, &txid)?.is_some() {
+                    return Err(invalid("duplicate exit claim txid".into()));
+                }
+                let claim = ExitClaim::from_openings(
+                    txid,
+                    height,
+                    openings,
+                    value,
+                    tx.nullifiers[0],
+                    tx.nullifiers[1],
+                );
+                exit_tree.append(&claim)?;
+                exit_total = exit_total
+                    .checked_add(value as u128)
+                    .ok_or_else(|| StorageError::SupplyInvariant("exit total overflow".into()))?;
+                exit_claims_added.push(txid);
+                pending.put(ID_EXIT_CLAIMS, txid.to_vec(), claim.encode());
+            }
+        }
+        fees_total = fees_total
+            .checked_add(tx.fee)
+            .ok_or_else(|| invalid("transaction fee total overflow".into()))?;
+    }
+    if fees_total != static_info.block_fees {
+        return Err(invalid("fee total changed during execution".into()));
+    }
+    let coinbase_total = gram_pow::validate_coinbase(coinbase, g_pool0, height, fees_total)
+        .map_err(|error| invalid(format!("coinbase: {error}")))?;
+    if coinbase_total != static_info.coinbase_total {
+        return Err(StorageError::CorruptState(
+            "coinbase total changed during execution".into(),
+        ));
+    }
+
+    if buckets[bucket_idx].is_some() {
+        return Err(StorageError::CorruptState(
+            "immature bucket should be empty before storing the new coinbase".into(),
+        ));
+    }
+    let new_bucket = [coinbase.outputs[0].commitment, coinbase.outputs[1].commitment];
+    buckets[bucket_idx] = Some(new_bucket);
+    pending.put(ID_IMMATURE, vec![bucket_idx as u8], encode_bucket(&new_bucket));
+    let immature_root = immature_queue_root(&buckets);
+
+    let anchor_slot = (height % ANCHOR_WINDOW) as u16;
+    let anchor_slot_before = slots_before[anchor_slot as usize];
+    let mut new_slots = slots_before;
+    new_slots[anchor_slot as usize] = Some(tree.root);
+    let anchor_root = trees::anchor_ring_root(&new_slots);
+    pending.put(
+        ID_ANCHORS,
+        anchor_slot.to_le_bytes().to_vec(),
+        tree.root.to_vec(),
+    );
+
+    // Supply counters, all checked.
+    let subsidy = subsidy_atoms(height) as u128;
+    let mut supply = prior.supply;
+    supply.subsidy_issued = supply
+        .subsidy_issued
+        .checked_add(subsidy)
+        .ok_or_else(|| StorageError::SupplyInvariant("subsidy overflow".into()))?;
+    supply.coinbase_value = supply
+        .coinbase_value
+        .checked_add(coinbase_total as u128)
+        .ok_or_else(|| StorageError::SupplyInvariant("coinbase value overflow".into()))?;
+    supply.fees_charged = supply
+        .fees_charged
+        .checked_add(fees_total as u128)
+        .ok_or_else(|| StorageError::SupplyInvariant("fees charged overflow".into()))?;
+    supply.fees_reminted = supply
+        .fees_reminted
+        .checked_add(fees_total as u128)
+        .ok_or_else(|| StorageError::SupplyInvariant("fees reminted overflow".into()))?;
+    supply.exit_claims = supply
+        .exit_claims
+        .checked_add(exit_total)
+        .ok_or_else(|| StorageError::SupplyInvariant("exit claims overflow".into()))?;
+    let pool_value = supply.check_invariant()?;
+
+    let computed_state_root = compute_state_root(
+        g_pool0,
+        height,
+        &tree.root,
+        &trie.root.hash,
+        &anchor_root,
+        &immature_root,
+        &exit_tree.root,
+        &supply,
+        0,
+    );
+
+    let delta_work = block_work(&header.target)
+        .map_err(|error| invalid(format!("work: {error}")))?;
+    let new_work = add_work(&prior.work, &delta_work);
+    let block_id = header.block_id();
+
+    // Pending writes: state tables/meta only.  Header/body/work/undo/proof rows
+    // are written by `apply_execution` alongside these.
+    for (level, index, hash) in &tree.node_writes {
+        pending.put(
+            ID_COMMITMENT_NODES,
+            commitment_node_key(*level, *index),
+            hash.to_vec(),
+        );
+    }
+    for (index, commitment) in &tree.leaf_writes {
+        pending.put(ID_COMMITMENT_LEAVES, index_key(*index), commitment.to_vec());
+        pending.put(ID_COMMITMENT_INDEX, commitment.to_vec(), index_key(*index));
+    }
+    pending.put(
+        ID_COMMITMENT_FRONTIER,
+        FRONTIER_KEY.to_vec(),
+        encode_hashes(&tree.frontier),
+    );
+    pending.put(ID_META, M_COMMITMENT_COUNT.to_vec(), tree.count.to_le_bytes().to_vec());
+    pending.put(ID_META, M_COMMITMENT_ROOT.to_vec(), tree.root.to_vec());
+    for (key, value) in &trie.nodes {
+        pending.put(ID_SMT_NODES, key.clone(), value.clone());
+    }
+    pending.put(ID_META, M_NULLIFIER_ROOT.to_vec(), trie.root.hash.to_vec());
+    pending.put(ID_META, M_NULLIFIER_ROOT_REF.to_vec(), trie.root.encode());
+    pending.put(
+        ID_META,
+        M_NULLIFIER_COUNT.to_vec(),
+        (prior.nf_count + nullifiers_added.len() as u64)
+            .to_le_bytes()
+            .to_vec(),
+    );
+    pending.put(ID_META, M_ANCHOR_RING_ROOT.to_vec(), anchor_root.to_vec());
+    pending.put(ID_META, M_IMMATURE_ROOT.to_vec(), immature_root.to_vec());
+    pending.put(ID_META, M_EXIT_LEDGER_ROOT.to_vec(), exit_tree.root.to_vec());
+    pending.put(
+        ID_META,
+        M_EXIT_CLAIM_COUNT.to_vec(),
+        exit_tree.count.to_le_bytes().to_vec(),
+    );
+    pending.put(
+        ID_META,
+        M_EXIT_FRONTIER.to_vec(),
+        encode_hashes(&exit_tree.frontier),
+    );
+    for (key, value) in [
+        (M_SUPPLY_SUBSIDY_ISSUED, supply.subsidy_issued),
+        (M_SUPPLY_COINBASE_VALUE, supply.coinbase_value),
+        (M_SUPPLY_FEES_CHARGED, supply.fees_charged),
+        (M_SUPPLY_FEES_REMINTED, supply.fees_reminted),
+        (M_SUPPLY_EXIT_CLAIMS, supply.exit_claims),
+        (M_SUPPLY_BURNED, supply.burned),
+    ] {
+        pending.put(ID_META, key.to_vec(), value.to_le_bytes().to_vec());
+    }
+    pending.put(ID_META, M_POOL_VERSION.to_vec(), vec![0u8]);
+    if height == 1 {
+        pending.put(
+            ID_META,
+            M_BLOCK1_TIMESTAMP.to_vec(),
+            header.timestamp.to_le_bytes().to_vec(),
+        );
+    }
+    pending.put(ID_META, M_TIP_HEIGHT.to_vec(), height.to_le_bytes().to_vec());
+    pending.put(ID_META, M_TIP_ID.to_vec(), block_id.to_vec());
+    pending.put(
+        ID_META,
+        M_TIP_STATE_ROOT.to_vec(),
+        computed_state_root.to_vec(),
+    );
+    pending.put(ID_META, M_TIP_WORK.to_vec(), new_work.to_vec());
+    let _ = pool_value;
+
+    Ok(Execution {
+        pending,
+        computed_state_root,
+        new_work,
+        prior,
+        activated_leaves,
+        nullifiers_added,
+        exit_claims_added,
+        anchor_slot,
+        anchor_slot_before,
+        immature_bucket: bucket_idx as u8,
+        immature_bucket_before,
+    })
+}
+
+/// Apply all buffered state writes, recording before-images, then write the
+/// header/body/work rows and encode the checksummed undo in the same
+/// transaction.  The caller commits.
+fn apply_execution(
+    txn: &WriteTransaction,
+    body: &BlockBody,
+    execution: &Execution,
+) -> Result<UndoBlock, StorageError> {
+    let mut before_images = Vec::with_capacity(execution.pending.writes.len());
+    for ((table_id, key), value) in &execution.pending.writes {
+        if !is_state_table(*table_id) {
+            return Err(StorageError::CorruptState(
+                "attempt to put a non-state table into block state writes".into(),
+            ));
+        }
+        let definition = table_for_id(*table_id)
+            .ok_or_else(|| StorageError::CorruptState("unknown state table id".into()))?;
+        let old = tx_get(txn, definition, key)?;
+        before_images.push(BeforeImage {
+            table: *table_id,
+            key: key.clone(),
+            prior: old,
+        });
+        match value {
+            Some(value) => tx_put(txn, definition, key, value)?,
+            None => tx_del(txn, definition, key)?,
+        }
+    }
+    let prior = &execution.prior;
+    let nullifier_nodes_before = before_images
+        .iter()
+        .filter(|image| image.table == ID_SMT_NODES)
+        .map(|image| RawBefore {
+            key: image.key.clone(),
+            prior: image.prior.clone(),
+        })
+        .collect();
+    let undo = UndoBlock {
+        block_id: body.header.block_id(),
+        block_height: body.header.height,
+        prior_tip: prior.tip_id,
+        prior_height: prior.height,
+        prior_cumulative_work: prior.work,
+        prior_state_root: prior.state_root,
+        prior_commitment_leaf_count: prior.commit_count,
+        prior_commitment_frontier: prior.commit_frontier,
+        prior_commitment_root: prior.commit_root,
+        prior_nullifier_root: prior.nf_root,
+        prior_nullifier_root_ref: prior.nf_root_ref.encode(),
+        nullifiers_added: execution.nullifiers_added.clone(),
+        nullifier_nodes_before,
+        prior_anchor_ring_root: prior.anchor_root,
+        anchor_slots_before: vec![AnchorSlotBefore {
+            slot: execution.anchor_slot,
+            prior: execution.anchor_slot_before,
+        }],
+        prior_immature_root: prior.immature_root,
+        immature_buckets_before: vec![ImmatureBucketBefore {
+            bucket: execution.immature_bucket,
+            prior: execution.immature_bucket_before,
+        }],
+        prior_exit_ledger_root: prior.exit_root,
+        prior_exit_claim_count: prior.exit_count,
+        prior_exit_frontier: prior.exit_frontier,
+        exit_claims_added: execution.exit_claims_added.clone(),
+        prior_supply: prior.supply,
+        prior_pool_version: prior.pool_version,
+        activated_leaves: execution.activated_leaves.clone(),
+        state_before: before_images,
+    };
+    let block_id = body.header.block_id();
+    tx_put(txn, TABLE_UNDO, &block_id, &undo.encode_checked())?;
+    tx_put(txn, TABLE_HEADERS, &block_id, &body.header.encode())?;
+    let encoded = body.encode()?;
+    tx_put(txn, TABLE_BLOCKS, &block_id, &encoded)?;
+    tx_put(txn, TABLE_WORK, &block_id, &execution.new_work)?;
+    Ok(undo)
+}
+
+fn rollback_tip_in_txn(txn: &WriteTransaction) -> Result<(UndoBlock, StateCore), StorageError> {
+    let current = load_state(txn)?.ok_or(StorageError::NotInitialized)?;
+    if current.height == 0 {
+        return Err(StorageError::CannotRollback);
+    }
+    let raw = tx_get(txn, TABLE_UNDO, &current.tip_id)?
+        .ok_or_else(|| StorageError::CorruptUndo("undo record missing for tip".into()))?;
+    let undo = UndoBlock::decode_checked(&raw)?;
+    if undo.block_id != current.tip_id || undo.block_height != current.height {
+        return Err(StorageError::CorruptUndo(
+            "undo record does not describe the current tip".into(),
+        ));
+    }
+    if undo.prior_height.checked_add(1) != Some(current.height) {
+        return Err(StorageError::CorruptUndo(
+            "undo prior height is inconsistent".into(),
+        ));
+    }
+    for image in undo.state_before.iter().rev() {
+        if !is_state_table(image.table) {
+            return Err(StorageError::CorruptUndo(
+                "undo before-image references a non-state table".into(),
+            ));
+        }
+        let definition = table_for_id(image.table)
+            .ok_or_else(|| StorageError::CorruptUndo("unknown table id in undo".into()))?;
+        match &image.prior {
+            Some(value) => tx_put(txn, definition, &image.key, value)?,
+            None => tx_del(txn, definition, &image.key)?,
+        }
+    }
+    let restored = load_state(txn)?.ok_or_else(|| {
+        StorageError::CorruptUndo("state is uninitialized after applying undo".into())
+    })?;
+    if restored.tip_id != undo.prior_tip
+        || restored.height != undo.prior_height
+        || restored.state_root != undo.prior_state_root
+        || restored.work != undo.prior_cumulative_work
+        || restored.commit_count != undo.prior_commitment_leaf_count
+        || restored.commit_frontier != undo.prior_commitment_frontier
+        || restored.nf_root != undo.prior_nullifier_root
+        || restored.anchor_root != undo.prior_anchor_ring_root
+        || restored.immature_root != undo.prior_immature_root
+        || restored.exit_root != undo.prior_exit_ledger_root
+        || restored.exit_count != undo.prior_exit_claim_count
+        || restored.exit_frontier != undo.prior_exit_frontier
+        || restored.supply != undo.prior_supply
+        || restored.pool_version != undo.prior_pool_version
+    {
+        return Err(StorageError::CorruptUndo(
+            "undo before-images do not restore the recorded prior summary".into(),
+        ));
+    }
+    Ok((undo, restored))
+}
+
+// ---------------------------------------------------------------------------
+// Proof verification records
+// ---------------------------------------------------------------------------
+
+fn proof_record(tx: &Transaction, kind: TxKind) -> [u8; 66] {
+    let statement = tx.statement();
+    let mut hasher = Sha512::new();
+    hasher.update(statement);
+    hasher.update(&tx.proof);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 66];
+    out[0] = 1;
+    out[1] = kind as u8;
+    out[2..].copy_from_slice(&digest);
+    out
+}
+
+fn verify_block_proofs(body: &BlockBody, verifier: &dyn ProofVerifier) -> Result<(), StorageError> {
+    for entry in &body.transactions {
+        let statement = entry.tx.statement();
+        if statement.len() != gram_types::STATEMENT_LEN {
+            return Err(StorageError::ProofRejected(
+                "statement length is not 547".into(),
+            ));
+        }
+        if let Err(error) = verifier.verify(&statement, &entry.tx.proof) {
+            return Err(StorageError::ProofRejected(format!("{error:?}")));
+        }
+    }
+    Ok(())
+}
+
+fn write_verified_proofs(txn: &WriteTransaction, body: &BlockBody) -> Result<(), StorageError> {
+    for entry in &body.transactions {
+        let txid = entry.tx.txid();
+        let record = proof_record(&entry.tx, entry.kind);
+        tx_put(txn, TABLE_VERIFIED_PROOFS, &txid, &record)?;
+    }
+    Ok(())
+}
+
+fn ensure_verified(txn: &WriteTransaction, body: &BlockBody) -> Result<(), StorageError> {
+    for entry in &body.transactions {
+        let txid = entry.tx.txid();
+        let expected = proof_record(&entry.tx, entry.kind);
+        let stored = tx_get(txn, TABLE_VERIFIED_PROOFS, &txid)?;
+        if stored.as_deref() != Some(expected.as_slice()) {
+            return Err(StorageError::ProofRejected(format!(
+                "persisted block transaction {txid:02x?} has no matching verified proof record"
+            )));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Reorg journal helpers
+// ---------------------------------------------------------------------------
+
+fn read_journal(rt: &ReadTransaction) -> Result<Option<ReorgJournal>, StorageError> {
+    match read_get(rt, TABLE_REORG_JOURNAL, JOURNAL_KEY)? {
+        Some(bytes) => Ok(Some(ReorgJournal::decode_checked(&bytes)?)),
+        None => Ok(None),
+    }
+}
+
+fn write_journal(txn: &WriteTransaction, journal: &ReorgJournal) -> Result<(), StorageError> {
+    tx_put(
+        txn,
+        TABLE_REORG_JOURNAL,
+        JOURNAL_KEY,
+        &journal.encode_checked(),
+    )
+}
+
+fn is_ancestor<R: KvRead + ?Sized>(
+    r: &R,
+    ancestor: Hash,
+    descendant: Hash,
+) -> Result<bool, StorageError> {
+    let mut cursor = descendant;
+    loop {
+        if cursor == ancestor {
+            return Ok(true);
+        }
+        let header = match read_header(r, &cursor)? {
+            Some(header) => header,
+            None => return Ok(false),
+        };
+        if header.height == 0 {
+            return Ok(false);
+        }
+        cursor = header.parent_block_id;
+    }
+}
+
+/// Canonical path of block IDs from the child of `ancestor` through `target`.
+/// Verifies every parent link and contiguous height.  Returns an empty path
+/// when `ancestor == target`.
+fn target_path<R: KvRead + ?Sized>(
+    r: &R,
+    ancestor: Hash,
+    target: Hash,
+) -> Result<Vec<Hash>, StorageError> {
+    let ancestor_header = read_header(r, &ancestor)?.ok_or(StorageError::MissingBlock(ancestor))?;
+    let mut cursor = target;
+    let mut reversed = Vec::new();
+    let mut seen: HashSet<Hash> = HashSet::new();
+    while cursor != ancestor {
+        if !seen.insert(cursor) {
+            return Err(StorageError::InvalidInput("cycle in block parent links".into()));
+        }
+        let header = read_header(r, &cursor)?.ok_or(StorageError::MissingBlock(cursor))?;
+        reversed.push(cursor);
+        if header.height == 0 {
+            return Err(StorageError::InvalidInput(
+                "target branch does not descend from the common ancestor".into(),
+            ));
+        }
+        cursor = header.parent_block_id;
+    }
+    reversed.reverse();
+    for (index, id) in reversed.iter().enumerate() {
+        let header = read_header(r, id)?.ok_or(StorageError::MissingBlock(*id))?;
+        let expected = ancestor_header
+            .height
+            .checked_add(index as u64 + 1)
+            .ok_or_else(|| StorageError::InvalidInput("height overflow".into()))?;
+        if header.height != expected {
+            return Err(StorageError::InvalidInput(
+                "target branch heights are not contiguous".into(),
+            ));
+        }
+    }
+    Ok(reversed)
+}

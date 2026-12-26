@@ -1,5 +1,65 @@
 # Phase V1-1 report: `gram-circuit-v1`
 
+## V1 remediation fixes (post-review, task `v1-remediation-fixes`)
+
+The six confirmed findings against the first `gram-circuit-v1` commit were
+fixed without changing trace height (16384), trace width (130) or the
+`ProofV1` wire format:
+
+1. **Carry hold through Node(1,31).** `P_CARRY_HOLD` now extends from the
+   first load row through `root_end[1] - 1 = 8830`, deliberately excluding
+   the transition into the next hash region at row 8831. `build_program` now
+   asserts that every selector which reads `COL_CARRY` sits on a row whose
+   previous row has a carry load or carry hold, and that the hold does not
+   extend into row 8831. A raw forged trace (directly patched `RowMajorMatrix`)
+   that replaces the Node(1,31) carried digest with the empty-tree node
+   digest is rejected at the hold row `8704+31`.
+2. **Carry-flag range hole (CF+1, CF+2).** Added
+   `COL_CARRY_FLAGS_END = COL_CF + 2 = 116`; constancy, booleanity and
+   `generate_trace_v1` now cover all nine carry columns
+   `COL_CIN..=COL_CARRY_FLAGS_END`. Regression: raw forged
+   `v_in=[100,0]`, `fee=1`, `v_out=[99+p*2^16,0]`, `cf[1]=p-32512` is
+   rejected at row 0 (non-Boolean carry flag).
+3. **Per-block side-bit flip.** New periodic selector `P_SIDE_HOLD` is 1 on
+   rows `r0+32..=r0+96` for every Node(i,level) hash (64 hashes, 4160 rows);
+   the AIR constrains `P_SIDE_HOLD * (next.COL_BITS[0] - COL_BITS[0]) = 0`.
+   The honest trace is checked constant on every one of those rows. A raw
+   forged Node(0,31) trace with side bits `(s1,s2,s3)=(1,0,0)` (honest bit 0)
+   is rejected at row `4320+32`.
+4. **Fee p / 2p.** Fee nonzero is no longer a single field element check.
+   At `FEE_CHECK_ROW`, `SEL[0]/SEL[1]` are one-hot (`s0+s1=1`, both globally
+   Boolean) and the AIR constrains
+   `(s0*pv_fee_limb0 + s1*pv_fee_limb1) * DINV = 1`; trace generation selects
+   the first nonzero low limb. Real proofs now prove and verify for
+   `fee = 2130706433 = p` and `fee = 4261412866 = 2p`; the forged fee=0 case
+   still fails at `FEE_CHECK_ROW`.
+5. **Sum-in overflow / carry deferral.** Four new limb decomposition rows at
+   `LIMB_BASE+20..=LIMB_BASE+23` (new periodic `P_SUM_SEL[0..4]`) decompose
+   `lhs_k = vin0[k]+vin1[k]+cin[k-1]-65536*cin[k]` with `cin[-1]=0` and top
+   carry omitted. Forcing every `lhs_k` into `[0,65535]` makes
+   `sum_in = sum_out < 2^64`. Raw forged trace `sum_in=sum_out=2^64+200`
+   (`lhs_3=65536`) is rejected at `LIMB_BASE+23`; a raw `COL_CIN[2]=0`
+   carry-deferral mutation on `vin=[u64::MAX,1<<32]` is rejected at
+   `LIMB_BASE+22`. Real boundary proof `sum_in=sum_out=u64::MAX` proves and
+   verifies.
+6. **Test-only slice API and warnings.** `SliceAir`,
+   `prove_slice_for_tests` and `verify_slice_for_tests` are now `#[cfg(test)]`,
+   the unconditional `pub use` was removed from `lib.rs`, and unused imports
+   / unused test helpers / dead constants were removed. `cargo check -j4 -p
+   gram-circuit-v1 --release` emits no rustc warnings (the only remaining
+   Cargo message is the pre-existing workspace-level "profiles for the non
+   root package gram-zk-verifier" warning from a crate this task must not
+   edit).
+
+Post-remediation frozen structure: **24 limb rows** (20 value/fee + 4 sum),
+**3 inverse-check rows** (`NF_CHECK_ROW=12376`, `CM_CHECK_ROW=12377`,
+`FEE_CHECK_ROW=12378`), **108 periodic columns** (was 103), trace height
+**16384**, width **130**. `p3-security` with the actual AIR now reports
+**551 constraints**, max degree **4**, **8** quotient chunks and **340**
+batched functions; conjectured **105 bits**, proven UDR **53 bits**, proven
+LDR **79 bits** (best **79**). The conjectured >=100 floor assertion still
+passes.
+
 ## Scope and status
 
 Implemented a new workspace crate `gram-circuit-v1` (no changes to
@@ -85,9 +145,9 @@ All release tests and the benchmark listed below were run on the VM
   per block (at least one block).
 - Trace: fixed height **16384** (`2^14`), width **130** field elements.
   386 absorb blocks x 32 rows = 12352 block rows (31 round transitions plus
-  one output row per block), followed by 20 limb-decomposition rows and 3
+  one output row per block), followed by 24 limb-decomposition rows and 3
   inverse-check rows (nf distinctness, cm_out distinctness, fee nonzero);
-  the remaining rows are padding. There are **103** public periodic columns
+  the remaining rows are padding. There are **108** public periodic columns
   of length 16384 (round constants/types, block starts/ends, selector masks,
   path shift rows, input-region flags, etc.).
 - Constraint families: textbook round transitions (full and partial),
@@ -101,7 +161,7 @@ All release tests and the benchmark listed below were run on the VM
   3 x 8-bit), H_CT binding through all 1248 packed input elements, and
   prover-chosen-coordinate inequalities for nf_0!=nf_1 and
   cm_out_0!=cm_out_1 using witness inverses.
-- Symbolic inference in `p3-security`: **545 constraints**, max constraint
+- Symbolic inference in `p3-security`: **551 constraints**, max constraint
   degree **4**, **8** quotient chunks (includes the ZK split), **340**
   batched functions. No preprocessed trace is used.
 
@@ -169,21 +229,22 @@ returns structured errors.
 
 ## Tests (release)
 
-The final independent `cargo test -j4 -p gram-circuit-v1 --release` rerun (full command, VM):
+Post-remediation full `cargo test -j4 -p gram-circuit-v1 --release -- --nocapture`
+(VM, final fixed tree; 23 tests total):
 
 ```text
-running 16 tests
-... 13 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 325.13s
+running 23 tests
+... 20 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 611.49s
 ```
 
 Ignored: `benchmark_five_runs`, `debug_honest_failures`, `debug_proof_structure`.
-The successful suite includes a real two-real proof of **328161 encoded bytes**
-at the final configuration (proof size varies with the transcript-sampled
- query indices; see the independent benchmark range 322337..331233 bytes),
-its decode/encode round-trip, repeat-proof distinctness, two verification
-passes, 8 public-input mutation rejections, 1-real+1-dummy prove/verify,
-TurnstileExit-bound prove/verify, and the full hostile-witness and codec
-suites.
+The successful suite includes a real two-real production proof of **320929
+encoded bytes**, its decode/encode round-trip, repeat-proof distinctness, two
+verification passes, 8 public-input mutation rejections, 1-real+1-dummy
+prove/verify, TurnstileExit-bound prove/verify, and the full hostile-witness
+and codec suites. The new remediation real proofs also pass:
+fee=2130706433 (`p`) proof **331681 bytes**, fee=4261412866 (`2p`) proof
+**323489 bytes**, and boundary `sum_in=sum_out=u64::MAX` proof **323297 bytes**.
 
 Tests include:
 
@@ -202,13 +263,24 @@ Tests include:
   truncation/trailing case, noncanonical field words (p, u32::MAX),
   forged huge counts at multiple positions, and 128 whole-proof bit flips
   with zero panics (any flip that still decodes fails verification);
-- `security_breakdown_meets_floor`.
+- `security_breakdown_meets_floor`;
+- remediation regressions: `remediation_structural_invariants_and_honest_trace_gaps`,
+  `raw_forged_node_1_31_empty_tree_mint_rejected`,
+  `raw_forged_carry_flag_range_rejected`,
+  `raw_forged_node_0_31_side_bits_1_0_0_rejected`,
+  `raw_forged_sum_2pow64_plus_200_rejected`,
+  `raw_forged_carry_deferral_rejected`, and
+  `real_prove_verify_fee_modulus_edges_and_u64_max_boundary`.
 
 ## Release benchmark
 
-The final independent rerun of the unchanged production configuration produced
-the following measured values (the earlier worker run was in the same VM
-configuration and is not used for the final headline):
+The following benchmark was measured on the pre-remediation 545-constraint
+build; trace height (16384), width (130), AIR/flags layout and the ProofV1
+wire format are unchanged by the remediation fixes. Post-remediation proving
+adds six constraints and four conserved-sum limb rows, so prove time should be
+read as a lower-bound estimate until the ignored benchmark is rerun. The
+post-remediation full suite above measured proofs in the same size range
+(320929..331681 bytes).
 
 `cargo test -j4 -p gram-circuit-v1 --release tests_v1::benchmark_five_runs -- --ignored --nocapture`
 on the VM (2-real witness, seed 131):
@@ -245,7 +317,14 @@ high-water mark (`VmHWM`); it grows from ~402 MB to ~455 MB across the runs
 due to retained allocator state.
 
 The 64-byte-digest proof measured 328161 bytes in the full test (322337..331233
-in the five benchmark runs), below the raised 524288-byte cap. For reference,
+in the pre-remediation benchmark runs; post-remediation full-suite proofs
+measured 320929, 331681, 323489 and 323297 bytes), below the raised 524288-byte
+cap. Post-remediation `p3-security` summary is **551 constraints** (up from
+545), max degree 4, 8 quotient chunks, 340 batched functions, conjectured
+**105 bits**, proven UDR **53 bits**, proven LDR **79 bits** (best 79); the
+detailed term table above was printed by the 545-constraint benchmark and
+its air-composition/deep-ali terms shift by hundredths with six extra
+constraints, while the totals remain 105/53/79. For reference,
 an otherwise-identical 48-byte-truncated digest run produced 257329 bytes and
 also verified, but truncation was rejected by the lead in favour of full
 SHA-512 digests plus the raised cap.

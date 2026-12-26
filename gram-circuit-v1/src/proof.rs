@@ -9,17 +9,16 @@
 
 use core::fmt;
 
-use p3_commit::Pcs;
 use p3_field::{BasedVectorSpace, PrimeCharacteristicRing, PrimeField32};
 use p3_fri::{BatchMultiOpening, CommitPhaseMultiStep, FriProof};
 use p3_koala_bear::KoalaBear as Val;
 use p3_merkle_tree::{MerkleCap, PrunedMerklePaths};
-use p3_uni_stark::{Commitments, OpenedValues, Proof, StarkGenericConfig};
+use p3_uni_stark::{Commitments, OpenedValues, Proof};
 
 use crate::circuit::{TRACE_LOG_HEIGHT, WIDTH};
 use crate::hash::DIGEST_ELEMS;
 use crate::pcs::{
-    CAP_HEIGHT_FRI, CAP_HEIGHT_INPUT, Challenge, FriMmcs, LOG_BLOWUP, LOG_FINAL_POLY_LEN,
+    CAP_HEIGHT_FRI, CAP_HEIGHT_INPUT, Challenge, FriMmcs, LOG_BLOWUP,
     NUM_QUERIES, NUM_RANDOM_CODEWORDS, SpendConfig, ValMmcs,
 };
 use crate::types::{MAX_PROOF_V1_BYTES, PROOF_MAGIC, PROOF_VERSION};
@@ -38,7 +37,6 @@ pub const MAX_PRUNE_DIGESTS: usize = 640;
 pub const HEADER_BYTES: usize = 13;
 
 const TRACE_LDE_LOG: usize = TRACE_LOG_HEIGHT + 1 + LOG_BLOWUP; // 18
-const FINAL_LOG_HEIGHT: usize = LOG_BLOWUP + LOG_FINAL_POLY_LEN; // 3
 const TRACE_COMMITTED_WIDTH: usize = WIDTH + NUM_RANDOM_CODEWORDS; // 180
 const ROUND0_WIDTH: usize = NUM_RANDOM_CODEWORDS + 4; // 8
 const QUOTIENT_CHUNK_WIDTH: usize = 4 + NUM_RANDOM_CODEWORDS; // 8

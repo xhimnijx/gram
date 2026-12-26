@@ -3,10 +3,9 @@
 #![cfg(test)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::panic::AssertUnwindSafe;
 use std::sync::{Mutex, OnceLock};
 
-use p3_air::{Air, BaseAir, DebugConstraintBuilder, WindowAccess};
+use p3_air::{Air, BaseAir, DebugConstraintBuilder};
 use p3_field::{PrimeCharacteristicRing, PrimeField32};
 use p3_koala_bear::KoalaBear as Val;
 use p3_matrix::Matrix;
@@ -14,9 +13,13 @@ use p3_matrix::dense::RowMajorMatrixView;
 use p3_matrix::stack::ViewPair;
 
 use crate::api::{prove_spend_v1, verify_spend_v1};
-use crate::circuit::{generate_trace_v1, SpendAir, CM_CHECK_ROW, FEE_CHECK_ROW, NF_CHECK_ROW};
+use crate::circuit::{
+    build_program, generate_trace_v1, SpendAir, CM_CHECK_ROW, COL_BITS, COL_CARRY, COL_CF,
+    COL_CIN, FEE_CHECK_ROW, LIMB_BASE, NF_CHECK_ROW, NUM_VALUE_LIMB_ROWS, P_CARRY_HOLD,
+    P_SIDE_HOLD, TRACE_HEIGHT, WIDTH,
+};
 use crate::native::{
-    compute_merkle_root_v1, ct_binding_digest_v1, hash_addr_v1, hash_leaf_v1, hash_nf_v1,
+    ct_binding_digest_v1, hash_addr_v1, hash_leaf_v1, hash_nf_v1,
     hash_node_v1, hash_note_v1, hash_pool_v1, relation_v1, RelationError, WitnessV1, DEPTH,
 };
 use crate::types::{StatementV1, MAX_PROOF_V1_BYTES};
@@ -137,8 +140,6 @@ impl SparseTree {
 pub struct Built {
     pub statement: StatementV1,
     pub witness: WitnessV1,
-    pub cm_in: [[Val; 12]; 2],
-    pub g: [Val; 12],
 }
 
 #[derive(Clone)]
@@ -291,22 +292,7 @@ pub fn build_with_ct(
         fee: fee_limbs,
         ct: [ct0.to_vec(), ct1.to_vec()],
     };
-    Built {
-        statement,
-        witness,
-        cm_in,
-        g,
-    }
-}
-
-pub fn air_check_panics(statement: &StatementV1, witness: &WitnessV1) -> bool {
-    let air = SpendAir::new();
-    let trace = generate_trace_v1(statement, witness);
-    let pv = statement.public_values();
-    std::panic::catch_unwind(AssertUnwindSafe(|| {
-        p3_air::check_constraints(&air, &trace, &pv);
-    }))
-    .is_err()
+    Built { statement, witness }
 }
 
 /// Evaluate the AIR on exactly one trace row and report whether it has a
@@ -314,8 +300,19 @@ pub fn air_check_panics(statement: &StatementV1, witness: &WitnessV1) -> bool {
 /// seconds; this fast path is enough to show that the AIR rejects a hostile
 /// trace at the row where its targeted constraint lives.
 pub fn row_has_failure(statement: &StatementV1, witness: &WitnessV1, row: usize) -> bool {
-    let air = SpendAir::new();
     let trace = generate_trace_v1(statement, witness);
+    row_has_failure_with_trace(statement, &trace, row)
+}
+
+/// Evaluate the AIR on one row of a caller-supplied (possibly raw-forged)
+/// trace. Used by regression tests that mutate `RowMajorMatrix` cells
+/// directly and bypass `relation_v1`.
+pub fn row_has_failure_with_trace(
+    statement: &StatementV1,
+    trace: &p3_matrix::dense::RowMajorMatrix<Val>,
+    row: usize,
+) -> bool {
+    let air = SpendAir::new();
     let height = trace.height();
     let pv = statement.public_values();
     let rows: Vec<&[Val]> = trace.row_slices().collect();
@@ -914,4 +911,182 @@ fn debug_proof_structure() {
         );
     }
     let _ = (bytes, p, ov, hidden, fri);
+}
+
+// ---------------------------------------------------------------------------
+// v1-remediation-fixes regression tests.
+// ---------------------------------------------------------------------------
+
+fn trace_cell(trace: &p3_matrix::dense::RowMajorMatrix<Val>, r: usize, c: usize) -> Val {
+    trace.values[r * WIDTH + c]
+}
+
+#[test]
+fn remediation_structural_invariants_and_honest_trace_gaps() {
+    let program = build_program();
+    // Carry hold now covers Node(1,31) rows 8704..8830 and stops before the
+    // transition at row 8831.
+    assert_eq!(program.periodic[P_CARRY_HOLD][8703], Val::ZERO); // load row
+    for r in 8704..=8830 {
+        assert_eq!(program.periodic[P_CARRY_HOLD][r], Val::ONE, "hold row {r}");
+    }
+    assert_eq!(program.periodic[P_CARRY_HOLD][8831], Val::ZERO);
+
+    let built = build(&Spec::two_real(71));
+    let trace = generate_trace_v1(&built.statement, &built.witness);
+    // All side-hold transitions keep COL_BITS[0] fixed on the honest trace.
+    let mut side_rows = 0usize;
+    for r in 0..TRACE_HEIGHT {
+        if program.periodic[P_SIDE_HOLD][r] == Val::ONE {
+            assert_eq!(
+                trace_cell(&trace, r, COL_BITS),
+                trace_cell(&trace, r + 1, COL_BITS),
+                "side hold row {r}"
+            );
+            side_rows += 1;
+        }
+    }
+    assert_eq!(side_rows, 2 * 32 * 65);
+    // Carry is constant across the previously unconstrained Node(1,31) span.
+    for r in 8704..=8830 {
+        for j in 0..12 {
+            assert_eq!(
+                trace_cell(&trace, r, COL_CARRY + j),
+                trace_cell(&trace, r + 1, COL_CARRY + j),
+                "carry row {r} col {j}"
+            );
+        }
+    }
+    for row in [8704usize, 8735, 8767, 8799, 8830] {
+        assert!(!row_has_failure_with_trace(&built.statement, &trace, row), "row {row}");
+    }
+}
+
+/// Finding 1: before the fix COL_CARRY was unconstrained through Node(1,31)
+/// rows 8704..8831. Forge the carried digest at that node's block starts to
+/// the empty-tree node digest (an "empty-tree mint") and show rejection.
+#[test]
+fn raw_forged_node_1_31_empty_tree_mint_rejected() {
+    let built = build(&Spec::two_real(72));
+    let g = built.statement.g_pool1;
+    let mut empty = hash_leaf_v1(&g, &[Val::ZERO; 12]);
+    for level in 0..31u32 {
+        empty = hash_node_v1(&g, level, &empty, &empty);
+    }
+    let mut trace = generate_trace_v1(&built.statement, &built.witness);
+    let r0 = 8831usize - 127; // Node(1,31) block0 start = 8704
+    assert_eq!(r0, 8704);
+    assert!(!row_has_failure_with_trace(&built.statement, &trace, r0 + 31));
+    for j in 0..12 {
+        for &row in &[r0 + 32, r0 + 64, r0 + 96] {
+            trace.values[row * WIDTH + COL_CARRY + j] = empty[j];
+        }
+    }
+    // Hold at row r0+31 (block0 end) compares row r0+32's carry with state.
+    assert!(row_has_failure_with_trace(&built.statement, &trace, r0 + 31));
+}
+
+/// Finding 2: CF+1/CF+2 (columns 115/116) were outside every carry range.
+/// With only conservation checked, a non-Boolean CF[1] = p-32512 can satisfy
+/// it for v_in=[100,0], fee=1, v_out=[99+p*2^16,0]. The extended ranges and
+/// booleanity now reject this raw forged trace.
+#[test]
+fn raw_forged_carry_flag_range_rejected() {
+    let p = Val::ORDER_U32 as u64;
+    let mut spec = Spec::two_real(73);
+    spec.real = [true, false];
+    spec.v_in = [100, 0];
+    spec.v_out = [99 + p * 65_536, 0];
+    spec.fee = 1;
+    let built = build(&spec);
+    let mut trace = generate_trace_v1(&built.statement, &built.witness);
+    let forged = Val::new(Val::ORDER_U32 - 32_512);
+    for r in 0..TRACE_HEIGHT {
+        trace.values[r * WIDTH + COL_CF + 1] = forged;
+    }
+    // Row 0 has booleanity/constancy for COL_CF+1 after the fix.
+    assert!(row_has_failure_with_trace(&built.statement, &trace, 0));
+}
+
+/// Finding 3: a per-block side-bit flip s1,s2,s3=(1,0,0) at Node(0,31)
+/// (where the honest bit is 0) is rejected by P_SIDE_HOLD.
+#[test]
+fn raw_forged_node_0_31_side_bits_1_0_0_rejected() {
+    let built = build(&Spec::two_real(74));
+    let mut trace = generate_trace_v1(&built.statement, &built.witness);
+    let r0 = 4447usize - 127; // Node(0,31) block0 start = 4320
+    assert_eq!(r0, 4320);
+    assert_eq!(trace_cell(&trace, r0 + 32, COL_BITS), Val::ZERO);
+    assert!(!row_has_failure_with_trace(&built.statement, &trace, r0 + 32));
+    // s1=1 at block1 start; s2,s3 remain 0.
+    trace.values[(r0 + 32) * WIDTH + COL_BITS] = Val::ONE;
+    assert!(row_has_failure_with_trace(&built.statement, &trace, r0 + 32));
+}
+
+/// Finding 5: sum_in == sum_out == 2^64+200 would satisfy the four limb
+/// equality equations while the conserved-sum limb lhs_3=65536 is out of
+/// 16-bit range. The new LIMB_BASE+23 decomposition rejects it.
+#[test]
+fn raw_forged_sum_2pow64_plus_200_rejected() {
+    let mut spec = Spec::two_real(75);
+    spec.v_in = [u64::MAX, 201];
+    spec.v_out = [u64::MAX, 200];
+    spec.fee = 1;
+    let built = build(&spec);
+    let trace = generate_trace_v1(&built.statement, &built.witness);
+    assert!(row_has_failure_with_trace(
+        &built.statement,
+        &trace,
+        LIMB_BASE + NUM_VALUE_LIMB_ROWS + 3
+    ));
+}
+
+/// Finding 5 (carry deferral): with v_in=[u64::MAX,1<<32], forcing the
+/// carry-out of limb 2 to 0 defers it and gives lhs_2=65536, lhs_3=65535.
+/// The LIMB_BASE+22 decomposition rejects the out-of-range lhs_2.
+#[test]
+fn raw_forged_carry_deferral_rejected() {
+    let mut spec = Spec::two_real(76);
+    spec.v_in = [u64::MAX, 1u64 << 32];
+    spec.v_out = [u64::MAX, (1u64 << 32) - 1];
+    spec.fee = 1;
+    let built = build(&spec);
+    let mut trace = generate_trace_v1(&built.statement, &built.witness);
+    // Raw RowMajorMatrix mutation: zero the deferred carry column everywhere.
+    for r in 0..TRACE_HEIGHT {
+        trace.values[r * WIDTH + COL_CIN + 2] = Val::ZERO;
+    }
+    assert!(row_has_failure_with_trace(
+        &built.statement,
+        &trace,
+        LIMB_BASE + NUM_VALUE_LIMB_ROWS + 2
+    ));
+}
+
+/// Findings 4 and 5 real proofs: fee=2130706433 and fee=4261412866 (equal to
+/// p and 2p as field values) must prove and verify, and the exact unsigned
+/// boundary sum_in=sum_out=u64::MAX must prove and verify.
+#[test]
+fn real_prove_verify_fee_modulus_edges_and_u64_max_boundary() {
+    let _guard = HEAVY.lock().unwrap();
+    let p = Val::ORDER_U32 as u64;
+    let cases: [(u64, [u64; 2], [u64; 2]); 3] = [
+        (p, [p, 50], [50, 0]),
+        (2 * p, [2 * p, 50], [50, 0]),
+        (1, [u64::MAX - 10, 10], [u64::MAX - 1, 0]),
+    ];
+    for (ci, (fee, v_in, v_out)) in cases.into_iter().enumerate() {
+        let mut spec = Spec::two_real(80 + ci as u64);
+        spec.fee = fee;
+        spec.v_in = v_in;
+        spec.v_out = v_out;
+        let built = build(&spec);
+        relation_v1(&built.statement, &built.witness).expect("edge honest witness relation");
+        let proof = prove_spend_v1(&built.statement, &built.witness).expect("edge prove");
+        let bytes = proof.encode();
+        assert!(bytes.len() <= MAX_PROOF_V1_BYTES, "edge proof {} bytes", bytes.len());
+        let decoded = crate::proof::ProofV1::decode(&bytes).expect("edge decode");
+        verify_spend_v1(&built.statement, &decoded).expect("edge verify");
+        println!("edge case {ci}: fee={fee} proof_bytes={} OK", bytes.len());
+    }
 }

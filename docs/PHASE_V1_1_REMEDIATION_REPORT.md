@@ -1,0 +1,25 @@
+# Phase V1-1 red-team remediation report
+
+**Branch:** `pool-v1`, based on audited commit `15fc903776066f206c849b407821bdaceaaa41ef`. **Scope:** `gram-circuit-v1/src/{api,circuit,lib,pcs,proof,tests_v1}.rs` and `docs/PHASE_V1_1_REPORT.md`. No changes to `gram-pow`, `gram-storage`, `gram-wallet`, `gram-mempool`, `gram-zk-verifier`, `relation`, `methods/guest`, pinned IDs or dependencies. Trace height remains **16,384**, width **130**, and the `ProofV1` wire format is unchanged except that the previously approved canonical cap is 524,288 bytes.
+
+## Six fixes
+
+1. **CRITICAL-1 — carry hold through Node(1,31):** `P_CARRY_HOLD` now covers the first load row through `root_end[1]-1` (row 8,830), excluding the transition into the next region at 8,831. `build_program` asserts every selector reading `COL_CARRY` (all node B1/B2/B3 and HNOTE_IN_B1/B2/HLEAF_B1 regions) has a preceding load/hold transition, and that hold[8831] is zero. `raw_forged_node_1_31_empty_tree_mint_rejected` directly mutates a `RowMajorMatrix` at Node(1,31) to empty-node[31] values and is rejected at the hold transition; honest carry rows 8704..8830 remain constant and pass.
+2. **CRITICAL-2 — omitted carry flags:** added `COL_CARRY_FLAGS_END = COL_CF + 2` (column 116); constancy, Booleanity and trace generation cover every column in `COL_CIN..=COL_CARRY_FLAGS_END`. `raw_forged_carry_flag_range_rejected` reproduces the forged `v_in=[100,0]`, fee 1, `v_out=[99+p*2^16,0]`, `cf[1]=p-32512` trace and rejects it. Real proofs and verification succeed for `cf[1]=1` (`v_in=(1<<32)`, `v_out=(1<<32)-65536`, fee 65536) and `cf[2]=1` (`v_in=(1<<48)`, `v_out=(1<<48)-1`, fee 1).
+3. **CRITICAL-3 — unconstrained Merkle side bits:** added `P_SIDE_HOLD` on rows `r0+32..=r0+96` of every Node(i,level), both inputs (64 hashes, 4,160 rows), enforcing `pe(P_SIDE_HOLD)*(next.COL_BITS[0]-COL_BITS[0])==0`. Trace generation is checked to hold the bit across those rows. `raw_forged_node_0_31_side_bits_1_0_0_rejected` mutates `s1,s2,s3=(1,0,0)` and is rejected at row `4320+32`.
+4. **MEDIUM-1 — fee p and 2p unprovable:** replaced the single-field fee-nonzero inverse with a one-hot selector using Boolean `COL_SEL[0]`/`COL_SEL[1]`, `s0+s1=1`, and `(s0*pv_fee_limb0 + s1*pv_fee_limb1)*COL_DINV=1`, selecting the first nonzero fee limb. Real prove/verify passes for `fee=2,130,706,433 (p)` (331,681-byte proof) and `fee=4,261,412,866 (2p)` (323,489-byte proof); forged fee zero still fails.
+5. **MEDIUM-2 — u64 overflow/carry deferral:** added four 16-bit Boolean limb-decomposition rows at `LIMB_BASE+20..24` for all four conserved sum limbs `lhs_k = vin0[k] + vin1[k] + cin[k-1] - 65536*cin[k]`, with boundary carries zero. This proves every conserved sum limb is in `[0,65535]`, so equality gives a strict integer sum no greater than `2^64-1` with no carry-deferral loophole. `raw_forged_sum_2pow64_plus_200_rejected` fails at `LIMB_BASE+23`; `raw_forged_carry_deferral_rejected` fails at `LIMB_BASE+22`; real prove/verify for boundary `sum_in=sum_out=u64::MAX` succeeds (323,297-byte proof).
+6. **LOW-1 — test helpers and warnings:** `SliceAir`, `prove_slice_for_tests`, `verify_slice_for_tests` are `#[cfg(test)]` and removed from unconditional `pub use`. Unused imports/fields/constants/dead helper removed. `cargo check -j 4 -p gram-circuit-v1 --release` produces **zero rustc warnings**; the only Cargo line is a pre-existing workspace-profile warning from frozen `gram-zk-verifier/Cargo.toml`, which this task forbids editing.
+
+## Results
+
+- `cargo check -j 4 -p gram-circuit-v1 --release`: success, zero crate compiler warnings.
+- Independent `cargo test -j 4 -p gram-circuit-v1 --release`: **20 passed, 0 failed, 3 ignored**, 606.61 s. All prior real prove/verify, public-input mutation, hostile-witness and malformed-proof tests still pass; the six new raw forged-trace tests and all new real completeness tests pass. Ignored tests are the release benchmark and two debug helpers.
+- Post-remediation `p3-security`: **551 constraints** (was 545), max degree 4, 8 quotient chunks, 340 batched functions; **conjectured 105 bits**, proven UDR **53 bits**, best proven LDR **79 bits**. The conjectured floor remains >=100; proven figures remain below100 and are not claimed otherwise.
+- Post-remediation proof sizes measured in the full suite: two-real 320,929 B; fee=p 331,681 B; fee=2p 323,489 B; boundary u64::MAX 323,297 B — all below the canonical 524,288-byte cap. The five-run benchmark was not rerun after remediation; its pre-remediation figures are labeled as such in the main report, and trace height/wire format are unchanged.
+- `cargo tree -p gram-circuit-v1 -e normal,build`: 206 lines, zero forbidden RISC Zero/libcrux/ML-DSA/RSA/EC/classical-PK matches. `#![forbid(unsafe_code)]` retained.
+- Frozen paths and `PINNED_GUEST_IMAGE_ID` unchanged. No Cargo clean, r0vm proving, or wallet/storage integration.
+
+Evidence: [release tests](../phase4/v1fix-release-tests.log), [release check](../phase4/v1fix-check.log), [dependency tree](../phase4/v1fix-tree.txt), updated [Phase V1-1 report](PHASE_V1_1_REPORT.md).
+
+Stop for Antigravity V1-1 re-audit.

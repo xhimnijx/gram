@@ -21,4 +21,3 @@ pub use proof::{ProofError, ProofV1};
 pub use types::{
     StatementError, StatementV1, MAX_PROOF_V1_BYTES, PUBLIC_VALUES, STATEMENT_V1_BYTES,
 };
-pub use pcs::{verify_slice_for_tests, prove_slice_for_tests};

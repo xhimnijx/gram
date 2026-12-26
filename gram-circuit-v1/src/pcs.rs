@@ -11,17 +11,15 @@
 
 use core::any::TypeId;
 
-use p3_challenger::GrindingChallenger;
 use p3_commit::{ExtensionMmcs, Pcs, UnivariateStarkPcs};
 use p3_dft::Radix2Dit;
 use p3_field::extension::BinomialExtensionField;
-use p3_field::{BasedVectorSpace, Field, PrimeCharacteristicRing};
+use p3_field::BasedVectorSpace;
 use p3_fri::{FriParameters, HidingFriPcs};
 use p3_koala_bear::KoalaBear;
-use p3_matrix::dense::RowMajorMatrix;
 use p3_merkle_tree::MerkleTreeHidingMmcs;
 use p3_symmetric::CompressionFunctionFromHasher;
-use p3_uni_stark::{StarkConfig, StarkGenericConfig};
+use p3_uni_stark::StarkConfig;
 use rand::rngs::{StdRng, SysRng};
 use rand::SeedableRng;
 
@@ -218,13 +216,20 @@ pub fn fresh_config(statement_bytes: &[u8]) -> SpendConfig {
 // by the production AIR in later modules).
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
-use p3_matrix::Matrix;
+#[cfg(test)]
+use p3_field::PrimeCharacteristicRing;
+#[cfg(test)]
+use p3_matrix::dense::RowMajorMatrix;
+#[cfg(test)]
 use p3_uni_stark::{prove, verify};
 
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub struct SliceAir;
 
+#[cfg(test)]
 impl BaseAir<Val> for SliceAir {
     fn width(&self) -> usize {
         2
@@ -234,6 +239,7 @@ impl BaseAir<Val> for SliceAir {
     }
 }
 
+#[cfg(test)]
 impl<AB: AirBuilder<F = Val>> Air<AB> for SliceAir {
     fn eval(&self, builder: &mut AB) {
         let main = builder.main();
@@ -251,6 +257,7 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for SliceAir {
     }
 }
 
+#[cfg(test)]
 pub fn prove_slice_for_tests(statement_bytes: &[u8]) -> p3_uni_stark::Proof<SpendConfig> {
     let config = fresh_config(statement_bytes);
     let air = SliceAir;
@@ -266,6 +273,7 @@ pub fn prove_slice_for_tests(statement_bytes: &[u8]) -> p3_uni_stark::Proof<Spen
     prove(&config, &air, trace, &pv).expect("slice proof")
 }
 
+#[cfg(test)]
 pub fn verify_slice_for_tests(
     statement_bytes: &[u8],
     proof: &p3_uni_stark::Proof<SpendConfig>,

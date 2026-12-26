@@ -84,20 +84,3 @@ pub fn verify_spend_v1(statement: &StatementV1, proof: &ProofV1) -> Result<(), V
         Err(_) => Err(VerifyError::VerifierPanic),
     }
 }
-
-/// Test-only: prove a trace generated from a (possibly hostile) witness
-/// without the native relation pre-check, then wrap it as `ProofV1`.
-/// Used to check that the AIR itself rejects invalid witnesses.
-#[cfg(test)]
-pub(crate) fn prove_unchecked_for_test(
-    statement: &StatementV1,
-    witness: &WitnessV1,
-) -> Result<ProofV1, ProveError> {
-    let statement_bytes = statement.to_bytes().map_err(ProveError::Statement)?;
-    let config = fresh_config(&statement_bytes);
-    let air = SpendAir::new();
-    let trace = generate_trace_v1(statement, witness);
-    let pv = statement.public_values();
-    let proof = prove(&config, &air, trace, &pv).map_err(|e| ProveError::Prover(format!("{e:?}")))?;
-    Ok(ProofV1::from_p3(proof))
-}

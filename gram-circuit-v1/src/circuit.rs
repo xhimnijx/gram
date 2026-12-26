@@ -4,8 +4,9 @@
 //! Poseidon1-24 round transitions plus one output row. Rows are ordered as
 //! H_POOL(2), then for each input H_ADDR(2), H_NF(2), H_NOTE_in(3),
 //! H_LEAF(2), H_NODE x32 levels(128), then H_NOTE_out x2(6), then H_CT(104).
-//! After the 12352 block rows come 20 limb-decomposition rows and two
-//! distinctness rows; the remaining rows are unconstrained padding.
+//! After the 12352 block rows come 24 limb-decomposition rows (20 witness
+//! value/fee limbs plus 4 conserved sum limbs) and three inverse-check rows;
+//! the remaining rows are unconstrained padding.
 
 use std::collections::BTreeMap;
 
@@ -15,10 +16,9 @@ use p3_koala_bear::KoalaBear as Val;
 use p3_matrix::dense::RowMajorMatrix;
 
 use crate::native::{
-    ct_binding_digest_v1, dense_mds, hash_addr_v1, hash_leaf_v1, hash_nf_v1, hash_node_v1,
-    hash_note_v1, hash_pool_v1, pack_bytes_v1, textbook_round, WitnessV1, CT_BYTES, DEPTH,
-    HALF_FULL_ROUNDS, H_ADDR, H_CT, H_LEAF, H_NF, H_NODE, H_NOTE, H_POOL, PARTIAL_ROUNDS,
-    ROUND_CONSTANTS,
+    ct_binding_digest_v1, dense_mds, hash_addr_v1, hash_leaf_v1, hash_node_v1, hash_note_v1,
+    pack_bytes_v1, textbook_round, WitnessV1, CT_BYTES, HALF_FULL_ROUNDS, H_ADDR, H_CT,
+    H_LEAF, H_NF, H_NODE, H_NOTE, H_POOL, PARTIAL_ROUNDS, ROUND_CONSTANTS,
 };
 use crate::types::{
     StatementV1, PV_ANCHOR, PV_CMOUT0, PV_CMOUT1, PV_CT_DIGEST, PV_FEE, PV_GP, PV_NF0, PV_NF1,
@@ -31,9 +31,10 @@ pub const BLOCK_ROWS: usize = 32;
 pub const NUM_ROUNDS: usize = 31;
 pub const NUM_BLOCKS: usize = 386;
 pub const LIMB_BASE: usize = NUM_BLOCKS * BLOCK_ROWS; // 12352
-pub const NUM_LIMB_ROWS: usize = 20;
-pub const NF_CHECK_ROW: usize = LIMB_BASE + NUM_LIMB_ROWS; // 12372
-pub const CM_CHECK_ROW: usize = NF_CHECK_ROW + 1; // 12373
+pub const NUM_VALUE_LIMB_ROWS: usize = 20;
+pub const NUM_LIMB_ROWS: usize = 24;
+pub const NF_CHECK_ROW: usize = LIMB_BASE + NUM_LIMB_ROWS; // 12376
+pub const CM_CHECK_ROW: usize = NF_CHECK_ROW + 1; // 12377
 
 // ----------------------------- main columns -----------------------------
 pub const COL_STATE: usize = 0; // 24
@@ -48,6 +49,7 @@ pub const COL_RHO: usize = 104; // 4 (shared across input regions)
 pub const COL_CIN: usize = 108; // 3
 pub const COL_CT: usize = 111; // 3
 pub const COL_CF: usize = 114; // 3
+pub const COL_CARRY_FLAGS_END: usize = COL_CF + 2; // 116: all 9 add carries
 pub const COL_SEL: usize = 117; // 12 (also the top 8 path-bit shift-register lanes in node phases)
 pub const COL_DINV: usize = 129; // 1 (distinctness + fee nonzero inverse)
 pub const WIDTH: usize = 130;
@@ -109,8 +111,10 @@ pub const P_HLEAF_B1: usize = 98; // 2
 pub const P_IN_INPUT0: usize = 100;
 pub const P_IN_INPUT1: usize = 101;
 pub const P_FEE_CHECK_ROW: usize = 102;
-pub const NUM_PERIODIC: usize = 103;
-pub const FEE_CHECK_ROW: usize = CM_CHECK_ROW + 1; // 12374
+pub const P_SIDE_HOLD: usize = 103;
+pub const P_SUM_SEL: usize = 104; // 4: conserved-sum limb selectors
+pub const NUM_PERIODIC: usize = 108;
+pub const FEE_CHECK_ROW: usize = CM_CHECK_ROW + 1; // 12378
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HashRef {
@@ -338,6 +342,11 @@ pub fn build_program() -> Program {
                         if level == 0 {
                             node_start[i] = r0;
                         }
+                        // Side bit (COL_BITS[0]) must stay fixed from block1
+                        // through block3 starts of every node hash.
+                        for r in (r0 + 32)..=(r0 + 96) {
+                            periodic[P_SIDE_HOLD][r] = Val::ONE;
+                        }
                     }
                     1 => {
                         periodic[P_NODE_B1][r0] = Val::ONE;
@@ -380,14 +389,24 @@ pub fn build_program() -> Program {
     for &r in &load_rows {
         periodic[P_CARRY_LOAD][r] = Val::ONE;
     }
-    for r in first..=last {
+    // Hold the carried digest through Node(1,31)'s block starts (rows
+    // 8704..8830), but not across the transition into the next hash region
+    // at row 8831.
+    let hold_end = root_end[1].saturating_sub(1);
+    assert!(hold_end >= last);
+    for r in first..=hold_end {
         if !load[r] {
             periodic[P_CARRY_HOLD][r] = Val::ONE;
         }
     }
     for j in 0..NUM_LIMB_ROWS {
         periodic[P_LIMB_CHECK][LIMB_BASE + j] = Val::ONE;
+    }
+    for j in 0..NUM_VALUE_LIMB_ROWS {
         periodic[P_LIMB_SEL + j][LIMB_BASE + j] = Val::ONE;
+    }
+    for k in 0..4 {
+        periodic[P_SUM_SEL + k][LIMB_BASE + NUM_VALUE_LIMB_ROWS + k] = Val::ONE;
     }
     periodic[P_NF_CHECK_ROW][NF_CHECK_ROW] = Val::ONE;
     periodic[P_CM_CHECK_ROW][CM_CHECK_ROW] = Val::ONE;
@@ -410,6 +429,38 @@ pub fn build_program() -> Program {
             periodic[sel][r] = Val::ONE;
         }
     }
+
+    // Structural invariant: every selector that reads COL_CARRY must sit on
+    // a row whose carry value was established by a load or held from the
+    // previous row.
+    let carry_readers = [
+        P_NODE_B1,
+        P_NODE_B2,
+        P_NODE_B3,
+        P_HNOTE_IN_B1,
+        P_HNOTE_IN_B1 + 1,
+        P_HNOTE_IN_B2,
+        P_HNOTE_IN_B2 + 1,
+        P_HLEAF_B1,
+        P_HLEAF_B1 + 1,
+    ];
+    for r in 0..TRACE_HEIGHT {
+        for &sel in &carry_readers {
+            if periodic[sel][r] != Val::ZERO {
+                assert!(r > 0, "carry reader at row 0: selector {sel}");
+                assert!(
+                    periodic[P_CARRY_LOAD][r - 1] != Val::ZERO
+                        || periodic[P_CARRY_HOLD][r - 1] != Val::ZERO,
+                    "carry reader {sel} at row {r} lacks load/hold on row {}",
+                    r - 1
+                );
+            }
+        }
+    }
+    assert!(
+        periodic[P_CARRY_HOLD][root_end[1]] == Val::ZERO,
+        "carry hold must not extend into the transition out of the root region"
+    );
 
     Program {
         blocks,
@@ -473,7 +524,7 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for SpendAir {
         let one = AB::Expr::ONE;
 
         // A. Constant-across-trace witness columns: VIN/VOUT and carry adds.
-        for col in (COL_VIN..=COL_VOUT + 7).chain(COL_CIN..=COL_CF) {
+        for col in (COL_VIN..=COL_VOUT + 7).chain(COL_CIN..=COL_CARRY_FLAGS_END) {
             builder.assert_zero(n[col].clone() - c[col].clone());
         }
         // Shared sk/rho columns are constant inside each input's hash region.
@@ -498,7 +549,7 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for SpendAir {
             let b = c[COL_SEL + k].clone();
             builder.assert_zero(b.clone() * (one.clone() - b));
         }
-        for col in COL_CIN..=COL_CF {
+        for col in COL_CIN..=COL_CARRY_FLAGS_END {
             let b = c[col].clone();
             builder.assert_zero(b.clone() * (one.clone() - b));
         }
@@ -506,9 +557,16 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for SpendAir {
         // C. Fee constraints (fee limbs are public values).
         builder.assert_zero(pv(PV_FEE + 2));
         builder.assert_zero(pv(PV_FEE + 3));
-        let fee_val = pv(PV_FEE) + pv(PV_FEE + 1) * Val::new(65_536);
+        // Fee nonzero: one-hot SEL[0]/SEL[1] picks the nonzero low limb.
+        // This covers fees p and 2p, whose 32-bit value is 0 in the field.
+        let s0 = c[COL_SEL].clone();
+        let s1 = c[COL_SEL + 1].clone();
         builder.assert_zero(
-            pe(P_FEE_CHECK_ROW) * (fee_val * c[COL_DINV].clone() - one.clone()),
+            pe(P_FEE_CHECK_ROW) * (s0.clone() + s1.clone() - one.clone()),
+        );
+        let fee_limb = s0 * pv(PV_FEE) + s1 * pv(PV_FEE + 1);
+        builder.assert_zero(
+            pe(P_FEE_CHECK_ROW) * (fee_limb * c[COL_DINV].clone() - one.clone()),
         );
 
         // D. Conservation (exact limb addition, top carries omitted => zero).
@@ -668,6 +726,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for SpendAir {
                 pe(P_CARRY_HOLD) * (n[COL_CARRY + j].clone() - c[COL_CARRY + j].clone()),
             );
         }
+        // Side bit must be identical at block1/block2/block3 starts of each
+        // node hash; prevents per-block side-bit flipping.
+        builder.assert_zero(
+            pe(P_SIDE_HOLD) * (n[COL_BITS].clone() - c[COL_BITS].clone()),
+        );
         // Path bits live in a 32-bit shift register spanning BITS[0..24] and
         // SEL[0..8]; BITS and SEL are already globally Boolean-constrained.
         let side = c[COL_BITS].clone();
@@ -796,15 +859,26 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for SpendAir {
             pe(P_PACK_CHECK8) * (c[COL_LANE].clone() - sum8),
         );
 
-        // J. 16-bit limb decomposition of the 20 value/fee limbs.
+        // J. 16-bit limb decomposition of the 20 value/fee limbs and of the
+        // four conserved sum limbs (forces sum_in = sum_out < 2^64).
         let mut mux = AB::Expr::ZERO;
-        for j in 0..NUM_LIMB_ROWS {
+        for j in 0..NUM_VALUE_LIMB_ROWS {
             let wire = if j < 16 {
                 c[limb_wire_col(j)].clone()
             } else {
                 pv(PV_FEE + j - 16)
             };
             mux = mux + pe(P_LIMB_SEL + j) * wire;
+        }
+        for k in 0..4 {
+            let mut lhs = c[COL_VIN + k].clone() + c[COL_VIN + 4 + k].clone();
+            if k > 0 {
+                lhs = lhs + c[COL_CIN + k - 1].clone();
+            }
+            if k < 3 {
+                lhs = lhs - c[COL_CIN + k].clone() * base;
+            }
+            mux = mux + pe(P_SUM_SEL + k) * lhs;
         }
         let mut sum16 = AB::Expr::ZERO;
         for k in 0..16 {
@@ -1072,11 +1146,20 @@ pub fn generate_trace_v1(statement: &StatementV1, witness: &WitnessV1) -> RowMaj
             }
         }
     }
-    let fee_field = pv[PV_FEE] + Val::new(65_536) * pv[PV_FEE + 1];
-    values[FEE_CHECK_ROW * WIDTH + COL_DINV] = fee_field.try_inverse().unwrap_or(Val::ZERO);
+    // Fee nonzero: one-hot SEL[0]/SEL[1] selects the nonzero low limb.
+    if pv[PV_FEE] != Val::ZERO {
+        values[FEE_CHECK_ROW * WIDTH + COL_SEL] = Val::ONE;
+        values[FEE_CHECK_ROW * WIDTH + COL_DINV] = pv[PV_FEE].inverse();
+    } else if pv[PV_FEE + 1] != Val::ZERO {
+        values[FEE_CHECK_ROW * WIDTH + COL_SEL + 1] = Val::ONE;
+        values[FEE_CHECK_ROW * WIDTH + COL_DINV] = pv[PV_FEE + 1].inverse();
+    } else {
+        // Invalid fee = 0: the AIR's one-hot/nonzero check must fail.
+        values[FEE_CHECK_ROW * WIDTH + COL_SEL] = Val::ONE;
+    }
 
-    // Limb rows.
-    let limbs: [Val; NUM_LIMB_ROWS] = core::array::from_fn(|j| {
+    // Limb rows: the 20 value/fee limbs.
+    let limbs: [Val; NUM_VALUE_LIMB_ROWS] = core::array::from_fn(|j| {
         if j < 8 {
             witness.v_in[j / 4][j % 4]
         } else if j < 16 {
@@ -1128,8 +1211,26 @@ pub fn generate_trace_v1(statement: &StatementV1, witness: &WitnessV1) -> RowMaj
         }
     }
     for r in 0..TRACE_HEIGHT {
-        for col in (COL_VIN..=COL_VOUT + 7).chain(COL_CIN..=COL_CF) {
+        for col in (COL_VIN..=COL_VOUT + 7).chain(COL_CIN..=COL_CARRY_FLAGS_END) {
             values[r * WIDTH + col] = cv[col];
+        }
+    }
+    // Conserved-sum limb rows (LIMB_BASE+20..23): lhs_k =
+    // vin0[k]+vin1[k]+cin[k-1]-65536*cin[k], top carry omitted.
+    for k in 0..4 {
+        let mut lhs = witness.v_in[0][k] + witness.v_in[1][k];
+        if k > 0 {
+            lhs = lhs + cv[COL_CIN + k - 1];
+        }
+        if k < 3 {
+            lhs = lhs - cv[COL_CIN + k] * Val::new(65_536);
+        }
+        let x = lhs.as_canonical_u32();
+        let row = LIMB_BASE + NUM_VALUE_LIMB_ROWS + k;
+        for t in 0..16 {
+            if (x >> t) & 1 == 1 {
+                values[row * WIDTH + COL_BITS + t] = Val::ONE;
+            }
         }
     }
     // Shared sk/rho columns: input 0 across its hash region, then input 1.
@@ -1171,5 +1272,15 @@ mod tests {
         let single8 = program.periodic[P_PACK_CHECK8].iter().filter(|v| **v == Val::ONE).count();
         assert_eq!((full24, single8), (1255, 3));
         assert_eq!(full24 + single8, 1258);
+        assert_eq!(
+            program.periodic[P_SIDE_HOLD].iter().filter(|v| **v == Val::ONE).count(),
+            2 * 32 * 65
+        );
+        assert_eq!(
+            program.periodic[P_LIMB_CHECK].iter().filter(|v| **v == Val::ONE).count(),
+            NUM_LIMB_ROWS
+        );
+        assert_eq!(program.periodic[P_CARRY_HOLD][8830], Val::ONE);
+        assert_eq!(program.periodic[P_CARRY_HOLD][8831], Val::ZERO);
     }
 }

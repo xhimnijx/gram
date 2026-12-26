@@ -1252,11 +1252,13 @@ dependencies = [
 name = "gram-mempool"
 version = "0.1.0"
 dependencies = [
- "gram-note",
+ "gram-circuit-v1",
  "gram-pow",
  "gram-state",
+ "gram-storage",
  "gram-tx",
  "gram-types",
+ "p3-field",
  "sha2",
 ]
 
@@ -1402,14 +1404,13 @@ dependencies = [
 name = "gram-wallet"
 version = "0.1.0"
 dependencies = [
- "getrandom 0.3.4",
- "gram-codec",
+ "gram-circuit-v1",
  "gram-crypto",
- "gram-note",
+ "gram-mempool",
  "gram-pow",
  "gram-storage",
- "gram-tx",
  "gram-types",
+ "p3-field",
  "redb",
  "subtle",
  "zeroize",

@@ -6,17 +6,20 @@ publish = false
 
 [dependencies]
 gram-crypto = { path = "../gram-crypto", default-features = false, features = ["wallet"] }
-gram-note = { path = "../gram-note" }
-gram-tx = { path = "../gram-tx" }
 gram-types = { path = "../gram-types" }
-gram-codec = { path = "../gram-codec" }
 gram-pow = { path = "../../gram-pow" }
 gram-storage = { path = "../../gram-storage" }
+gram-circuit-v1 = { path = "../../gram-circuit-v1" }
+p3-field = "=0.8.0"
 redb = "=5.0.1"
-getrandom = "=0.3.4"
 subtle = { version = "=2.6.1", features = ["const-generics"] }
 zeroize = { version = "=1.9.2", features = ["derive"] }
 
+[features]
+default = []
+# Test-only fast prover; production builds never compile a mock prover.
+test-utils = []
+
 [dev-dependencies]
-# Only the integration tests opt into SkipPow-based long-chain fixtures.
 gram-storage = { path = "../../gram-storage", features = ["test-utils"] }
+gram-mempool = { path = "../../gram-mempool", features = ["test-utils"] }

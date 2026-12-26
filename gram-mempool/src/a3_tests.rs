@@ -1,61 +1,44 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use gram_note::note_commitment;
+use gram_circuit_v1::types::{StatementV1, Val};
+use gram_circuit_v1::{ProofV1, MAX_PROOF_V1_BYTES};
 use gram_pow::{
-    turnstile_exit_ciphertext, ExitOpening, EXIT_CT_MAGIC, MAX_BLOCK_BYTES, MAX_REGULAR_TXS,
+    ct_binding_digest_v1, note_commitment_v1, turnstile_exit_ciphertext_v1, CiphertextV1,
+    DigestV1, ExitOpeningV1, KOALA_BEAR_MODULUS, MAX_BLOCK_BYTES, MAX_REGULAR_TXS,
 };
-use gram_tx::{
-    Ciphertext, ProofVerifier, ProofVerifyError, Transaction, TxError, TxOutput,
-};
-use gram_types::{
-    Hash, CIPHERTEXT_LEN, STATEMENT_LEN, TRANSACTION_VERSION,
-};
+use gram_storage::BlockTransaction;
+use gram_types::Hash;
+use p3_field::PrimeField32;
 use sha2::{Digest as _, Sha512};
 
 use super::*;
 
 struct AcceptAll;
 
-impl ProofVerifier for AcceptAll {
-    fn verify(&self, statement: &[u8], proof: &[u8]) -> Result<(), ProofVerifyError> {
-        if statement.len() != STATEMENT_LEN {
-            return Err(ProofVerifyError::InvalidStatementLength {
-                actual: statement.len(),
-            });
-        }
-        if proof.len() != CANONICAL_PROOF_BYTES {
-            return Err(ProofVerifyError::InvalidProofEncoding);
-        }
+impl MempoolProofVerifier for AcceptAll {
+    fn verify(&self, _statement: &StatementV1, _proof: &ProofV1) -> Result<(), ProofReject> {
         Ok(())
-    }
-}
-
-struct RejectAll;
-
-impl ProofVerifier for RejectAll {
-    fn verify(&self, _: &[u8], _: &[u8]) -> Result<(), ProofVerifyError> {
-        Err(ProofVerifyError::Rejected)
     }
 }
 
 #[derive(Clone, Debug)]
 struct TestView {
-    g_pool0: Hash,
+    g_pool1: DigestV1,
     tip_height: u64,
-    root: Hash,
-    spent: BTreeSet<Hash>,
-    known: BTreeSet<Hash>,
-    allowed: BTreeSet<Hash>,
+    root: DigestV1,
+    spent: BTreeSet<DigestV1>,
+    known: BTreeSet<DigestV1>,
+    allowed: BTreeSet<DigestV1>,
     confirmed: BTreeSet<Hash>,
 }
 
 impl TestView {
     fn new() -> Self {
-        let root = [0xAAu8; 64];
+        let root = test_digest(0xAA, 1);
         let mut allowed = BTreeSet::new();
         allowed.insert(root);
         Self {
-            g_pool0: [0x42u8; 64],
+            g_pool1: test_digest(0x42, 0),
             tip_height: 100,
             root,
             spent: BTreeSet::new(),
@@ -66,24 +49,24 @@ impl TestView {
     }
 }
 
-impl ChainView for TestView {
-    fn g_pool0(&self) -> Hash {
-        self.g_pool0
+impl ChainStateView for TestView {
+    fn g_pool1(&self) -> DigestV1 {
+        self.g_pool1
     }
 
     fn tip_height(&self) -> u64 {
         self.tip_height
     }
 
-    fn is_nullifier_spent(&self, nullifier: &Hash) -> bool {
+    fn is_nullifier_spent(&self, nullifier: &DigestV1) -> bool {
         self.spent.contains(nullifier)
     }
 
-    fn is_known_commitment(&self, commitment: &Hash) -> bool {
+    fn is_known_commitment(&self, commitment: &DigestV1) -> bool {
         self.known.contains(commitment)
     }
 
-    fn anchor_allowed(&self, anchor: &Hash) -> bool {
+    fn anchor_allowed(&self, anchor: &DigestV1) -> bool {
         self.allowed.contains(anchor)
     }
 
@@ -92,44 +75,276 @@ impl ChainView for TestView {
     }
 }
 
-fn domain_key(tag: u64, domain: u8) -> Hash {
-    let mut out = [domain; 64];
-    out[..8].copy_from_slice(&tag.to_le_bytes());
-    out[8..16].copy_from_slice(&(domain as u64).to_le_bytes());
+fn test_digest(domain: u8, tag: u64) -> DigestV1 {
+    let mut preimage = Vec::with_capacity(24);
+    preimage.extend_from_slice(&[domain; 16]);
+    preimage.extend_from_slice(&tag.to_le_bytes());
+    let hash = Sha512::digest(&preimage);
+    let mut out = [0u32; 12];
+    for (index, word) in out.iter_mut().enumerate() {
+        let raw = u32::from_le_bytes(hash[index * 4..index * 4 + 4].try_into().unwrap());
+        *word = raw % KOALA_BEAR_MODULUS;
+    }
     out
 }
 
-fn proof_bytes(tag: u64, variant: u8) -> Vec<u8> {
-    let mut proof = vec![variant; CANONICAL_PROOF_BYTES];
-    proof[..8].copy_from_slice(&tag.to_le_bytes());
-    proof[8] = variant;
-    proof
-}
-
-fn base_tx(view: &TestView, tag: u64, fee: u64) -> Transaction {
-    Transaction {
-        version: TRANSACTION_VERSION,
-        chain_id: view.g_pool0,
-        anchor_root: view.root,
-        valid_until: view.tip_height.saturating_add(1_000),
-        fee,
-        nullifiers: [domain_key(tag, 0x11), domain_key(tag, 0x22)],
-        outputs: [
-            TxOutput {
-                commitment: domain_key(tag, 0x33),
-                ciphertext: Ciphertext([0x5A; CIPHERTEXT_LEN]),
-            },
-            TxOutput {
-                commitment: domain_key(tag, 0x44),
-                ciphertext: Ciphertext([0x6B; CIPHERTEXT_LEN]),
-            },
-        ],
-        proof: proof_bytes(tag, 1),
+fn normal_ct(tag: u64, which: u8) -> CiphertextV1 {
+    let mut ct = [0u8; CT_V1_LEN];
+    for (index, byte) in ct.iter_mut().enumerate() {
+        *byte = ((tag as usize).wrapping_mul(131)
+            + (which as usize).wrapping_mul(17)
+            + index.wrapping_mul(7)) as u8;
     }
+    ct[0] = 1;
+    ct[1] = tag as u8;
+    ct
 }
 
-fn item(view: &TestView, tag: u64, fee: u64) -> MempoolTx {
-    MempoolTx::normal(base_tx(view, tag, fee))
+fn put_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn zero_vals(out: &mut Vec<u8>, count: usize) {
+    out.resize(out.len() + count * 4, 0);
+}
+
+fn zero_challenges(out: &mut Vec<u8>, count: usize) {
+    zero_vals(out, count * 4);
+}
+
+fn zero_roots(out: &mut Vec<u8>, count: usize) {
+    out.resize(out.len() + count * 64, 0);
+}
+
+/// Build a syntactically canonical ProofV1 wire object without running the
+/// prover. `ProofV1::decode` accepts it; tests' counting verifier treats it as
+/// opaque, while `RealMempoolVerifierV1` still rejects it.
+fn synthetic_proof(
+    seed: u32,
+    input_pruned: u32,
+    commit_pruned: &[u32; 15],
+) -> Vec<u8> {
+    assert!(input_pruned <= 640);
+    assert!(commit_pruned.iter().all(|count| *count <= 640));
+    let mut body = Vec::new();
+    put_u32(&mut body, 15); // EXPECTED_DEGREE_BITS
+    put_u32(&mut body, 0); // ood_pow_witness
+    zero_roots(&mut body, 1); // trace cap at CAP_HEIGHT_INPUT=0
+    zero_roots(&mut body, 1); // quotient chunks cap
+    body.push(1); // random cap present
+    zero_roots(&mut body, 1);
+    put_u32(&mut body, 130); // trace_local WIDTH
+    zero_challenges(&mut body, 130);
+    body.push(1); // trace_next present
+    put_u32(&mut body, 130);
+    zero_challenges(&mut body, 130);
+    body.push(0); // preprocessed absent
+    put_u32(&mut body, 8); // EXPECTED_QUOTIENT_CHUNKS
+    for _ in 0..8 {
+        zero_challenges(&mut body, 4);
+    }
+    body.push(1); // random opened values present
+    put_u32(&mut body, 4);
+    zero_challenges(&mut body, 4);
+    put_u32(&mut body, 3); // hidden rounds
+    for (matrices, points) in [(1usize, 1usize), (1, 2), (8, 1)] {
+        put_u32(&mut body, matrices as u32);
+        for _ in 0..matrices {
+            put_u32(&mut body, points as u32);
+            for _ in 0..points {
+                zero_challenges(&mut body, 4);
+            }
+        }
+    }
+    put_u32(&mut body, 0); // batch_pow_witness
+    put_u32(&mut body, 15); // commit_phase_commits
+    for _ in 0..15 {
+        zero_roots(&mut body, 1);
+    }
+    put_u32(&mut body, 15); // commit_pow_witnesses
+    for _ in 0..15 {
+        put_u32(&mut body, 0);
+    }
+    put_u32(&mut body, 3); // input_openings
+    for batch in 0..3usize {
+        let widths: &[usize] = match batch {
+            0 => &[8],
+            1 => &[134], // WIDTH + NUM_RANDOM_CODEWORDS = 130 + 4
+            2 => &[8, 8, 8, 8, 8, 8, 8, 8],
+            _ => unreachable!(),
+        };
+        put_u32(&mut body, 40); // opened_values queries
+        for _ in 0..40 {
+            for width in widths {
+                zero_vals(&mut body, *width);
+            }
+        }
+        put_u32(&mut body, 40); // salts queries
+        for _ in 0..40 {
+            for _ in widths {
+                zero_vals(&mut body, 4);
+            }
+        }
+        put_u32(&mut body, input_pruned);
+        for _ in 0..input_pruned {
+            zero_roots(&mut body, 1);
+        }
+    }
+    put_u32(&mut body, 15); // commit_phase_openings
+    for round in 0..15 {
+        put_u32(&mut body, 40); // sibling queries
+        for _ in 0..40 {
+            zero_challenges(&mut body, 1);
+        }
+        put_u32(&mut body, 40); // commit salts queries
+        for _ in 0..40 {
+            zero_vals(&mut body, 4);
+        }
+        let pruned = commit_pruned[round];
+        put_u32(&mut body, pruned);
+        for _ in 0..pruned {
+            zero_roots(&mut body, 1);
+        }
+    }
+    put_u32(&mut body, 1); // final_poly
+    zero_challenges(&mut body, 1);
+    put_u32(&mut body, 0); // query_pow_witness
+    // First trace_local challenge coefficient: canonical and distinct per seed.
+    body[205..209].copy_from_slice(&(seed % KOALA_BEAR_MODULUS).to_le_bytes());
+    let mut out = Vec::with_capacity(13 + body.len());
+    out.extend_from_slice(b"GRAMV1P\0");
+    out.push(1);
+    put_u32(&mut out, body.len() as u32);
+    out.extend_from_slice(&body);
+    out
+}
+
+fn small_proof(seed: u32) -> Vec<u8> {
+    synthetic_proof(seed, 0, &[0u32; 15])
+}
+
+fn largest_proof(seed: u32) -> Vec<u8> {
+    let mut commit_pruned = [0u32; 15];
+    for slot in &mut commit_pruned[..8] {
+        *slot = 640;
+    }
+    commit_pruned[8] = 127;
+    synthetic_proof(seed, 640, &commit_pruned)
+}
+
+fn digest_fields(values: &DigestV1) -> [Val; 12] {
+    std::array::from_fn(|index| Val::new(values[index]))
+}
+
+fn digest_field(values: &[Val; 12]) -> DigestV1 {
+    let mut out = [0u32; 12];
+    for (slot, value) in out.iter_mut().zip(values.iter()) {
+        *slot = value.as_canonical_u32();
+    }
+    out
+}
+
+struct Fixture {
+    view: TestView,
+    ct0: CiphertextV1,
+    ct1: CiphertextV1,
+    ct_digest: DigestV1,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let view = TestView::new();
+        let ct0 = normal_ct(1, 0);
+        let ct1 = normal_ct(1, 1);
+        let ct_digest = ct_binding_digest_v1(&view.g_pool1, &ct0, &ct1).unwrap();
+        Self {
+            view,
+            ct0,
+            ct1,
+            ct_digest,
+        }
+    }
+
+    fn statement(&self, tag: u64, fee: u64) -> StatementV1 {
+        StatementV1 {
+            g_pool1: digest_fields(&self.view.g_pool1),
+            anchor_root: digest_fields(&self.view.root),
+            nf: [
+                digest_fields(&test_digest(0x11, tag)),
+                digest_fields(&test_digest(0x22, tag)),
+            ],
+            cm_out: [
+                digest_fields(&test_digest(0x33, tag)),
+                digest_fields(&test_digest(0x44, tag)),
+            ],
+            fee,
+            ct_binding_digest: digest_fields(&self.ct_digest),
+        }
+    }
+
+    fn item_with_proof(&self, tag: u64, fee: u64, proof: Vec<u8>) -> BlockTransaction {
+        BlockTransaction {
+            statement: self.statement(tag, fee),
+            ct0: self.ct0,
+            ct1: self.ct1,
+            proof,
+            exit_openings: None,
+        }
+    }
+
+    fn item(&self, tag: u64, fee: u64, proof_seed: u32) -> BlockTransaction {
+        self.item_with_proof(tag, fee, small_proof(proof_seed))
+    }
+
+    fn large_item(&self, tag: u64, fee: u64, proof_seed: u32) -> BlockTransaction {
+        self.item_with_proof(tag, fee, largest_proof(proof_seed))
+    }
+
+    fn exit_item(&self, tag: u64, fee: u64, proof_seed: u32) -> BlockTransaction {
+        let openings = [
+            ExitOpeningV1 {
+                value: 5,
+                pk: test_digest(0x71, 0),
+                rho: [1, 2, 3, 4],
+                rcm: [5, 6, 7, 8],
+            },
+            ExitOpeningV1 {
+                value: 7,
+                pk: test_digest(0x72, 0),
+                rho: [9, 10, 11, 12],
+                rcm: [13, 14, 15, 16],
+            },
+        ];
+        let cm0 = note_commitment_v1(
+            &self.view.g_pool1,
+            openings[0].value,
+            &openings[0].pk,
+            &openings[0].rho,
+            &openings[0].rcm,
+        )
+        .unwrap();
+        let cm1 = note_commitment_v1(
+            &self.view.g_pool1,
+            openings[1].value,
+            &openings[1].pk,
+            &openings[1].rho,
+            &openings[1].rcm,
+        )
+        .unwrap();
+        let ct0 = turnstile_exit_ciphertext_v1(&self.view.g_pool1, &openings).unwrap();
+        let ct1 = [0u8; CT_V1_LEN];
+        let ct_digest = ct_binding_digest_v1(&self.view.g_pool1, &ct0, &ct1).unwrap();
+        let mut statement = self.statement(tag, fee);
+        statement.cm_out = [digest_fields(&cm0), digest_fields(&cm1)];
+        statement.ct_binding_digest = digest_fields(&ct_digest);
+        BlockTransaction {
+            statement,
+            ct0,
+            ct1,
+            proof: small_proof(proof_seed),
+            exit_openings: Some(openings),
+        }
+    }
 }
 
 fn bulk_config() -> MempoolConfig {
@@ -160,55 +375,6 @@ fn token_snapshot(mempool: &Mempool, peer: RateKey) -> (Option<u32>, u32, usize)
     )
 }
 
-fn exit_openings(values: [u64; 2]) -> [ExitOpening; 2] {
-    [
-        ExitOpening {
-            value: values[0],
-            address: [0x71; 64],
-            rho: [0x81; 32],
-            rcm: [0x91; 32],
-        },
-        ExitOpening {
-            value: values[1],
-            address: [0x72; 64],
-            rho: [0x82; 32],
-            rcm: [0x92; 32],
-        },
-    ]
-}
-
-fn exit_item(
-    view: &TestView,
-    tag: u64,
-    fee: u64,
-    openings: &[ExitOpening; 2],
-) -> MempoolTx {
-    let mut tx = base_tx(view, tag, fee);
-    let commitment0 = note_commitment(
-        &view.g_pool0,
-        0,
-        0,
-        openings[0].value,
-        &openings[0].address,
-        &openings[0].rho,
-        &openings[0].rcm,
-    );
-    let commitment1 = note_commitment(
-        &view.g_pool0,
-        0,
-        0,
-        openings[1].value,
-        &openings[1].address,
-        &openings[1].rho,
-        &openings[1].rcm,
-    );
-    tx.outputs[0].commitment = commitment0;
-    tx.outputs[1].commitment = commitment1;
-    tx.outputs[0].ciphertext.0 = turnstile_exit_ciphertext(openings);
-    tx.outputs[1].ciphertext.0 = [0u8; CIPHERTEXT_LEN];
-    MempoolTx::turnstile_exit(tx, openings.clone())
-}
-
 fn synth_hash(domain: u8, index: u64) -> Hash {
     let mut preimage = Vec::with_capacity(16);
     preimage.extend_from_slice(&[domain; 8]);
@@ -219,7 +385,7 @@ fn synth_hash(domain: u8, index: u64) -> Hash {
 }
 
 #[test]
-fn defaults_match_the_phase_a3_caps() {
+fn defaults_match_v1_caps_and_template_overhead() {
     let config = MempoolConfig::default();
     assert_eq!(config.max_receipts, 8_192);
     assert_eq!(config.max_orphans, 512);
@@ -231,264 +397,333 @@ fn defaults_match_the_phase_a3_caps() {
     assert_eq!(config.global_refill_tokens, 32);
     assert_eq!(config.token_period_secs, 10);
     assert_eq!(config.reproof_cooldown_blocks, 6);
-    assert_eq!(MAX_REGULAR_TXS, 8);
-    assert_eq!(MAX_BLOCK_BYTES, 8 * 1024 * 1024);
+    assert_eq!(MAX_REGULAR_TXS, 16);
+    assert_eq!(MAX_TXS_PER_BLOCK, 16);
+    assert_eq!(MAX_PROOF_BYTES, 524_288);
+    assert_eq!(MAX_PROOF_V1_BYTES, 524_288);
+    assert_eq!(MAX_BLOCK_BYTES, 8_388_608);
+    assert_eq!(TEMPLATE_FIXED_OVERHEAD, 316 + 11_290 + 1);
+    assert_eq!(TEMPLATE_FIXED_OVERHEAD + 16 * (4 + TX_RECORD_FIXED_BYTES), 11_607 + 16 * 4_058);
 }
 
 #[test]
-fn normal_and_turnstile_exit_are_statically_checked_via_gram_pow_and_fee_range() {
-    let view = TestView::new();
+fn synthetic_proof_fixture_is_canonical_and_large_proof_respects_cap() {
+    let small = small_proof(7);
+    assert!(ProofV1::decode(&small).is_ok());
+    let large = largest_proof(9);
+    assert!(large.len() > 500_000, "large proof length {}", large.len());
+    assert!(large.len() <= MAX_PROOF_V1_BYTES, "large proof length {}", large.len());
+    assert!(ProofV1::decode(&large).is_ok());
+    assert_eq!(small.len(), 65_569);
+    assert_eq!(large.len(), 524_257);
+}
+
+#[test]
+fn real_verifier_direct_api_rejects_synthetic_non_proof() {
+    let fixture = Fixture::new();
+    let item = fixture.exit_item(1, 10, 99);
+    let proof = ProofV1::decode(&small_proof(1234)).unwrap();
+    assert_eq!(
+        RealMempoolVerifierV1.verify(&item.statement, &proof),
+        Err(ProofReject::Rejected)
+    );
+    assert_eq!(
+        MempoolProofVerifier::verify(&RealMempoolVerifierV1, &item.statement, &proof),
+        Err(ProofReject::Rejected)
+    );
+}
+
+#[test]
+fn statement_weight_and_binding_validation_are_checked_before_tokens() {
+    let fixture = Fixture::new();
+    let mut view = fixture.view.clone();
     let mut mempool = Mempool::new(bulk_config());
     let clock = ManualClock::new(0);
-    let verifier = CountingProofVerifier::new(AcceptAll);
     let peer = RateKey::new(1);
+    let verifier = CountingProofVerifier::new(AcceptAll);
 
-    let normal = item(&view, 1, 1);
-    assert_eq!(
+    let normal = fixture.item(1, 10, 1);
+    assert!(matches!(
         mempool
             .submit_and_verify(normal.clone(), &view, peer, &clock, &verifier)
             .unwrap(),
-        Admission::Accepted { txid: normal.txid() }
-    );
-    assert_eq!(verifier.calls(), 1);
-
-    let mut reserved = item(&view, 2, 10);
-    reserved.tx.outputs[0].ciphertext.0[..16].copy_from_slice(&EXIT_CT_MAGIC);
-    let before = token_snapshot(&mempool, peer);
-    assert!(matches!(
-        mempool.submit(reserved, &view, peer, &clock),
-        Err(MempoolError::Pow(_))
+        Admission::Accepted { .. }
     ));
-    assert_eq!(token_snapshot(&mempool, peer), before);
-
-    let openings = exit_openings([5, 7]);
-    let valid_exit = exit_item(&view, 3, 10, &openings);
-    assert_eq!(
+    let exit = fixture.exit_item(2, 11, 2);
+    assert!(matches!(
         mempool
-            .submit_and_verify(valid_exit.clone(), &view, peer, &clock, &verifier)
+            .submit_and_verify(exit.clone(), &view, peer, &clock, &verifier)
             .unwrap(),
-        Admission::Accepted {
-            txid: valid_exit.txid()
-        }
-    );
+        Admission::Accepted { .. }
+    ));
     assert_eq!(verifier.calls(), 2);
+    let accepted_txid = normal.txid().unwrap();
 
-    let mut bad_openings = valid_exit.clone();
-    bad_openings.exit_openings.as_mut().unwrap()[0].value += 1;
-    let before = token_snapshot(&mempool, peer);
-    assert!(matches!(
-        mempool.submit(bad_openings, &view, peer, &clock),
-        Err(MempoolError::Pow(_))
-    ));
-    assert_eq!(token_snapshot(&mempool, peer), before);
-
-    let mut bad_exit_tail = valid_exit.clone();
-    bad_exit_tail.tx.outputs[1].ciphertext.0[CIPHERTEXT_LEN - 1] = 1;
-    let before = token_snapshot(&mempool, peer);
-    assert!(matches!(
-        mempool.submit(bad_exit_tail, &view, peer, &clock),
-        Err(MempoolError::Pow(_))
-    ));
-    assert_eq!(token_snapshot(&mempool, peer), before);
-
-    let mut wrong_kind = item(&view, 4, 10);
-    wrong_kind.kind = TxKind::TurnstileExit;
-    wrong_kind.exit_openings = None;
-    assert_eq!(
-        mempool.submit(wrong_kind, &view, peer, &clock),
-        Err(MempoolError::InvalidTxKind)
-    );
-    let mut wrong_kind = item(&view, 5, 10);
-    wrong_kind.exit_openings = Some(openings);
-    assert_eq!(
-        mempool.submit(wrong_kind, &view, peer, &clock),
-        Err(MempoolError::InvalidTxKind)
-    );
-
-    for fee in [0u64, (u32::MAX as u64) + 1] {
-        let bad_fee = item(&view, 6 + fee, fee);
+    let cases: Vec<(&str, BlockTransaction, MempoolError)> = {
+        let wrong_pool = {
+            let mut item = fixture.item(3, 12, 3);
+            item.statement.g_pool1 = digest_fields(&test_digest(0x99, 3));
+            item
+        };
+        let equal_nf = {
+            let mut item = fixture.item(4, 12, 4);
+            item.statement.nf[1] = item.statement.nf[0];
+            item
+        };
+        let equal_cm = {
+            let mut item = fixture.item(5, 12, 5);
+            item.statement.cm_out[1] = item.statement.cm_out[0];
+            item
+        };
+        let zero_fee = {
+            let mut item = fixture.item(6, 12, 6);
+            item.statement.fee = 0;
+            item
+        };
+        let huge_fee = {
+            let mut item = fixture.item(7, 12, 7);
+            item.statement.fee = (u32::MAX as u64) + 1;
+            item
+        };
+        let wrong_ct_digest = {
+            let mut item = fixture.item(8, 12, 8);
+            item.statement.ct_binding_digest = digest_fields(&test_digest(0x98, 8));
+            item
+        };
+        let invalid_kind = {
+            let mut item = fixture.item(9, 12, 9);
+            item.ct0[0] = 2;
+            item
+        };
+        let normal_spurious_openings = {
+            let mut item = fixture.item(10, 12, 10);
+            item.exit_openings = exit.exit_openings.clone();
+            item
+        };
+        let exit_missing_openings = {
+            let mut item = exit.clone();
+            item.statement.nf = [
+                digest_fields(&test_digest(0x11, 90)),
+                digest_fields(&test_digest(0x22, 90)),
+            ];
+            item.exit_openings = None;
+            item
+        };
+        let exit_bad_openings = {
+            let mut item = exit.clone();
+            item.statement.nf = [
+                digest_fields(&test_digest(0x11, 91)),
+                digest_fields(&test_digest(0x22, 91)),
+            ];
+            item.exit_openings.as_mut().unwrap()[0].value += 1;
+            item
+        };
+        let bad_proof = {
+            let mut item = fixture.item(11, 12, 11);
+            item.proof = vec![0u8; 32];
+            item
+        };
+        let oversized_proof = {
+            let mut item = fixture.item(12, 12, 12);
+            item.proof = vec![0u8; MAX_PROOF_V1_BYTES + 1];
+            item
+        };
+        vec![
+            ("wrong_pool", wrong_pool, MempoolError::WrongPool),
+            (
+                "equal_nf",
+                equal_nf,
+                MempoolError::Statement(StatementError::NullifiersEqual),
+            ),
+            (
+                "equal_cm",
+                equal_cm,
+                MempoolError::Statement(StatementError::CommitmentsEqual),
+            ),
+            ("zero_fee", zero_fee, MempoolError::FeeOutOfRange(0)),
+            (
+                "huge_fee",
+                huge_fee,
+                MempoolError::FeeOutOfRange((u32::MAX as u64) + 1),
+            ),
+            (
+                "wrong_ct_digest",
+                wrong_ct_digest,
+                MempoolError::CtDigestMismatch,
+            ),
+            ("invalid_kind", invalid_kind, MempoolError::InvalidTxKind),
+            (
+                "normal_spurious_openings",
+                normal_spurious_openings,
+                MempoolError::InvalidTxKind,
+            ),
+            (
+                "exit_missing_openings",
+                exit_missing_openings,
+                MempoolError::InvalidTxKind,
+            ),
+            (
+                "exit_bad_openings",
+                exit_bad_openings,
+                MempoolError::Pow(gram_pow::PowError::InvalidExitCiphertext(
+                    "openings digest mismatch",
+                )),
+            ),
+            (
+                "bad_proof",
+                bad_proof,
+                MempoolError::ProofCodec(ProofError::BadMagic),
+            ),
+            (
+                "oversized_proof",
+                oversized_proof,
+                MempoolError::ProofTooLarge {
+                    actual: MAX_PROOF_V1_BYTES + 1,
+                    maximum: MAX_PROOF_V1_BYTES,
+                },
+            ),
+        ]
+    };
+    for (name, item, expected) in cases {
         let before = token_snapshot(&mempool, peer);
-        assert_eq!(
-            mempool.submit(bad_fee, &view, peer, &clock),
-            Err(MempoolError::FeeOutOfRange(fee))
-        );
-        assert_eq!(token_snapshot(&mempool, peer), before);
+        let result = mempool.submit(item, &view, peer, &clock);
+        assert_eq!(result, Err(expected), "case {name}");
+        assert_eq!(token_snapshot(&mempool, peer), before, "case {name}");
     }
 
-    for (tag, fee) in [(20u64, 1u64), (21, u32::MAX as u64)] {
-        let accepted = item(&view, tag, fee);
-        assert_eq!(
-            mempool
-                .submit_and_verify(accepted.clone(), &view, peer, &clock, &verifier)
-                .unwrap(),
-            Admission::Accepted { txid: accepted.txid() }
-        );
-    }
-    assert_eq!(verifier.calls(), 4);
-}
-
-#[test]
-fn invalid_shapes_canonical_checks_and_conflicts_do_not_charge_tokens() {
-    let mut view = TestView::new();
-    let mut mempool = Mempool::new(bulk_config());
-    let clock = ManualClock::new(0);
-    let peer = RateKey::new(2);
-    let verifier = CountingProofVerifier::new(AcceptAll);
-
-    let accepted = item(&view, 10, 10);
-    mempool
-        .submit_and_verify(accepted.clone(), &view, peer, &clock, &verifier)
-        .unwrap();
-    let accepted_txid = accepted.txid();
-
-    let mut wrong_chain = item(&view, 11, 10);
-    wrong_chain.tx.chain_id[0] ^= 1;
+    let spent = fixture.item(20, 12, 20);
+    view.spent.insert(digest_field(&spent.statement.nf[0]));
     let before = token_snapshot(&mempool, peer);
     assert_eq!(
-        mempool.submit(wrong_chain, &view, peer, &clock),
-        Err(MempoolError::WrongChain)
+        mempool.submit(spent.clone(), &view, peer, &clock),
+        Err(MempoolError::NullifierSpent(digest_field(
+            &spent.statement.nf[0]
+        )))
     );
     assert_eq!(token_snapshot(&mempool, peer), before);
+    view.spent.clear();
 
-    let mut short_proof = item(&view, 12, 10);
-    short_proof.tx.proof.pop();
-    let before = token_snapshot(&mempool, peer);
-    assert!(matches!(
-        mempool.submit(short_proof, &view, peer, &clock),
-        Err(MempoolError::ProofWireLength { .. })
-    ));
-    assert_eq!(token_snapshot(&mempool, peer), before);
-
-    let mut duplicate_nullifier = item(&view, 13, 10);
-    duplicate_nullifier.tx.nullifiers[1] = duplicate_nullifier.tx.nullifiers[0];
+    let known = fixture.item(21, 12, 21);
+    view.known.insert(digest_field(&known.statement.cm_out[0]));
     let before = token_snapshot(&mempool, peer);
     assert_eq!(
-        mempool.submit(duplicate_nullifier, &view, peer, &clock),
-        Err(MempoolError::Transaction(TxError::DuplicateNullifier))
+        mempool.submit(known.clone(), &view, peer, &clock),
+        Err(MempoolError::CommitmentKnown(digest_field(
+            &known.statement.cm_out[0]
+        )))
     );
     assert_eq!(token_snapshot(&mempool, peer), before);
+    view.known.clear();
 
-    let mut duplicate_commitment = item(&view, 14, 10);
-    duplicate_commitment.tx.outputs[1].commitment =
-        duplicate_commitment.tx.outputs[0].commitment;
+    let anchored = fixture.item(22, 12, 22);
+    let anchor = digest_field(&anchored.statement.anchor_root);
+    view.allowed.remove(&anchor);
     let before = token_snapshot(&mempool, peer);
     assert_eq!(
-        mempool.submit(duplicate_commitment, &view, peer, &clock),
-        Err(MempoolError::Transaction(TxError::DuplicateCommitment))
-    );
-    assert_eq!(token_snapshot(&mempool, peer), before);
-
-    let mut expired = item(&view, 15, 10);
-    expired.tx.valid_until = view.tip_height;
-    let before = token_snapshot(&mempool, peer);
-    assert!(matches!(
-        mempool.submit(expired, &view, peer, &clock),
-        Err(MempoolError::Expired { .. })
-    ));
-    assert_eq!(token_snapshot(&mempool, peer), before);
-
-    let mut bad_anchor = item(&view, 16, 10);
-    bad_anchor.tx.anchor_root = domain_key(0xDEAD, 0x77);
-    let before = token_snapshot(&mempool, peer);
-    assert_eq!(
-        mempool.submit(bad_anchor, &view, peer, &clock),
+        mempool.submit(anchored.clone(), &view, peer, &clock),
         Err(MempoolError::BadAnchor)
     );
     assert_eq!(token_snapshot(&mempool, peer), before);
+    view.allowed.insert(anchor);
 
-    let spent_item = item(&view, 17, 10);
-    view.spent.insert(spent_item.tx.nullifiers[0]);
+    let confirmed = fixture.item(23, 12, 23);
+    view.confirmed.insert(confirmed.txid().unwrap());
     let before = token_snapshot(&mempool, peer);
     assert_eq!(
-        mempool.submit(spent_item.clone(), &view, peer, &clock),
-        Err(MempoolError::NullifierSpent(spent_item.tx.nullifiers[0]))
+        mempool.submit(confirmed.clone(), &view, peer, &clock),
+        Err(MempoolError::AlreadyConfirmed(confirmed.txid().unwrap()))
     );
     assert_eq!(token_snapshot(&mempool, peer), before);
-    view.spent.remove(&spent_item.tx.nullifiers[0]);
+    view.confirmed.clear();
 
-    let known_item = item(&view, 18, 10);
-    view.known.insert(known_item.tx.outputs[0].commitment);
+    let mut nf_conflict = fixture.item(24, 12, 24);
+    nf_conflict.statement.nf[0] = normal.statement.nf[0];
     let before = token_snapshot(&mempool, peer);
     assert_eq!(
-        mempool.submit(known_item.clone(), &view, peer, &clock),
-        Err(MempoolError::CommitmentKnown(known_item.tx.outputs[0].commitment))
-    );
-    assert_eq!(token_snapshot(&mempool, peer), before);
-    view.known.remove(&known_item.tx.outputs[0].commitment);
-
-    let confirmed_item = item(&view, 19, 10);
-    view.confirmed.insert(confirmed_item.txid());
-    let before = token_snapshot(&mempool, peer);
-    assert_eq!(
-        mempool.submit(confirmed_item.clone(), &view, peer, &clock),
-        Err(MempoolError::AlreadyConfirmed(confirmed_item.txid()))
-    );
-    assert_eq!(token_snapshot(&mempool, peer), before);
-    view.confirmed.remove(&confirmed_item.txid());
-
-    let mut nf_conflict = item(&view, 22, 10);
-    nf_conflict.tx.nullifiers[0] = accepted.tx.nullifiers[0];
-    let before = token_snapshot(&mempool, peer);
-    assert_eq!(
-        mempool.submit(nf_conflict, &view, peer, &clock),
-        Err(MempoolError::NullifierConflict(accepted.tx.nullifiers[0]))
+        mempool.submit(nf_conflict.clone(), &view, peer, &clock),
+        Err(MempoolError::NullifierConflict(digest_field(
+            &normal.statement.nf[0]
+        )))
     );
     assert_eq!(token_snapshot(&mempool, peer), before);
 
-    let mut commitment_conflict = item(&view, 23, 10);
-    commitment_conflict.tx.outputs[0].commitment = accepted.tx.outputs[0].commitment;
+    let mut cm_conflict = fixture.item(25, 12, 25);
+    cm_conflict.statement.cm_out[0] = normal.statement.cm_out[0];
     let before = token_snapshot(&mempool, peer);
     assert_eq!(
-        mempool.submit(commitment_conflict, &view, peer, &clock),
-        Err(MempoolError::CommitmentConflict(
-            accepted.tx.outputs[0].commitment
-        ))
+        mempool.submit(cm_conflict.clone(), &view, peer, &clock),
+        Err(MempoolError::CommitmentConflict(digest_field(
+            &normal.statement.cm_out[0]
+        )))
     );
     assert_eq!(token_snapshot(&mempool, peer), before);
 
-    assert_eq!(mempool.accepted_count(), 1);
     assert!(mempool.is_accepted(&accepted_txid));
+    assert_eq!(mempool.accepted_count(), 2);
     assert_eq!(mempool.pending_count(), 0);
-    assert_eq!(mempool.queued_count(), 0);
-    assert_eq!(mempool.receipt_count(), 1);
 }
 
 #[test]
-fn receipt_key_is_the_exact_hash_tuple_and_changed_proof_bytes_miss_cache() {
-    let mut view = TestView::new();
+fn pending_mempool_effects_conflict_but_same_txid_reproof_is_allowed() {
+    let fixture = Fixture::new();
+    let view = fixture.view.clone();
+    let mut mempool = Mempool::new(MempoolConfig::default());
+    let clock = ManualClock::new(0);
+    let peer = RateKey::new(2);
+    let first = fixture.item(30, 10, 30);
+    let txid = first.txid().unwrap();
+    assert_eq!(
+        mempool.submit(first.clone(), &view, peer, &clock).unwrap(),
+        Admission::Queued { txid }
+    );
+    let before = token_snapshot(&mempool, peer);
+    let mut second = fixture.item(31, 10, 31);
+    second.statement.nf[0] = first.statement.nf[0];
+    assert!(matches!(
+        mempool.submit(second, &view, peer, &clock),
+        Err(MempoolError::NullifierConflict(_))
+    ));
+    assert_eq!(token_snapshot(&mempool, peer), before);
+    let mut third = fixture.item(32, 10, 32);
+    third.statement.cm_out[1] = first.statement.cm_out[1];
+    assert!(matches!(
+        mempool.submit(third, &view, peer, &clock),
+        Err(MempoolError::CommitmentConflict(_))
+    ));
+    assert_eq!(token_snapshot(&mempool, peer), before);
+
+    // Same-txid re-proof is not a self-conflict, but it must wait for the one
+    // outstanding job for that txid.
+    let mut reproof = first.clone();
+    reproof.proof = small_proof(300);
+    assert_eq!(
+        mempool.submit(reproof, &view, peer, &clock),
+        Err(MempoolError::ProofJobPending(txid))
+    );
+    assert_eq!(token_snapshot(&mempool, peer), before);
+}
+
+#[test]
+fn receipt_cache_is_exact_tuple_exact_bytes_and_resurrection_skips_verifier() {
+    let fixture = Fixture::new();
+    let mut view = fixture.view.clone();
     let mut mempool = Mempool::new(bulk_config());
     let clock = ManualClock::new(0);
     let peer = RateKey::new(3);
     let verifier = CountingProofVerifier::new(AcceptAll);
 
-    let mut original = item(&view, 30, 10);
-    let txid = original.txid();
-    let statement = original.tx.statement();
-    let mut expected_statement = [0u8; 64];
-    expected_statement.copy_from_slice(&Sha512::digest(statement));
-    let mut expected_proof = [0u8; 64];
-    expected_proof.copy_from_slice(&Sha512::digest(&original.tx.proof));
-    let key = ReceiptKey::for_transaction(txid, &original.tx);
-    assert_eq!(
-        key,
-        ReceiptKey::from_hashes(txid, expected_statement, expected_proof)
-    );
-    assert_ne!(
-        key,
-        ReceiptKey::from_hashes([0x99; 64], expected_statement, expected_proof)
-    );
-    assert_ne!(
-        key,
-        ReceiptKey::from_hashes(txid, [0x99; 64], expected_proof)
-    );
-    assert_ne!(
-        key,
-        ReceiptKey::from_hashes(txid, expected_statement, [0x99; 64])
-    );
-    assert_eq!(
-        key.txid, txid,
-        "the first tuple component is the proof-independent txid"
-    );
+    let mut original = fixture.item(40, 10, 40);
+    let txid = original.txid().unwrap();
+    let statement_bytes = original.statement.to_bytes().unwrap();
+    let mut statement_hash = [0u8; 64];
+    statement_hash.copy_from_slice(&Sha512::digest(statement_bytes));
+    let mut proof_hash = [0u8; 64];
+    proof_hash.copy_from_slice(&Sha512::digest(&original.proof));
+    let key = ReceiptKey::new(txid, &statement_bytes, &original.proof);
+    assert_eq!(key, ReceiptKey::from_hashes(txid, statement_hash, proof_hash));
+    assert_ne!(key, ReceiptKey::from_hashes(txid, [9u8; 64], proof_hash));
+    assert_ne!(key, ReceiptKey::from_hashes(txid, statement_hash, [9u8; 64]));
+    assert_ne!(key, ReceiptKey::from_hashes([9u8; 64], statement_hash, proof_hash));
 
     assert_eq!(
         mempool
@@ -499,7 +734,7 @@ fn receipt_key_is_the_exact_hash_tuple_and_changed_proof_bytes_miss_cache() {
     assert_eq!(verifier.calls(), 1);
     assert!(mempool.receipt_contains(&key));
 
-    let first_block = domain_key(0x1111, 0xBB);
+    let first_block = synth_hash(0x11, 1);
     let disconnected = mempool.on_block_disconnect(first_block, &[original.clone()]);
     assert_eq!(disconnected.stored, vec![txid]);
     assert_eq!(mempool.orphan_count(), 1);
@@ -508,8 +743,8 @@ fn receipt_key_is_the_exact_hash_tuple_and_changed_proof_bytes_miss_cache() {
     assert!(mempool.next_job().is_none());
     assert!(mempool.receipt_contains(&key));
 
-    // Exact cached bytes can re-enter through ordinary submission without a
-    // verifier call or any proof token. The stale orphan copy is consumed.
+    // Exact cached bytes re-enter through ordinary submission without a
+    // verifier call or proof token; the stale orphan copy is consumed.
     let before = token_snapshot(&mempool, peer);
     assert_eq!(
         mempool
@@ -521,8 +756,8 @@ fn receipt_key_is_the_exact_hash_tuple_and_changed_proof_bytes_miss_cache() {
     assert_eq!(token_snapshot(&mempool, peer), before);
     assert_eq!(mempool.orphan_count(), 0);
 
-    // The block-disconnect/resurrect path also avoids the verifier.
-    let second_block = domain_key(0x2222, 0xBB);
+    // Block disconnect/resurrection also avoids the verifier.
+    let second_block = synth_hash(0x22, 2);
     mempool.on_block_disconnect(second_block, &[original.clone()]);
     let resurrected = mempool.resurrect_block(&second_block, &view);
     assert_eq!(resurrected.resurrected, vec![txid]);
@@ -530,11 +765,11 @@ fn receipt_key_is_the_exact_hash_tuple_and_changed_proof_bytes_miss_cache() {
     assert_eq!(verifier.calls(), 1);
     assert!(mempool.is_accepted(&txid));
 
-    // A single changed proof byte changes the key, so it is a re-proof: after
-    // the six-block cooldown the verifier is invoked again.
+    // A different canonical ProofV1 object is a different key and is a real
+    // re-proof after the six-block cooldown.
     view.tip_height += 6;
-    original.tx.proof[8] ^= 1;
-    let changed_key = ReceiptKey::for_transaction(txid, &original.tx);
+    original.proof = small_proof(41);
+    let changed_key = ReceiptKey::new(txid, &statement_bytes, &original.proof);
     assert_ne!(changed_key, key);
     assert_eq!(changed_key.txid, key.txid);
     assert_eq!(changed_key.statement_sha512, key.statement_sha512);
@@ -551,71 +786,177 @@ fn receipt_key_is_the_exact_hash_tuple_and_changed_proof_bytes_miss_cache() {
 }
 
 #[test]
-fn repeated_shallow_reorgs_resurrect_from_cache_with_zero_extra_verifier_calls() {
-    let mut view = TestView::new();
+fn reproof_swaps_atomically_only_after_success_and_failure_preserves_old() {
+    let fixture = Fixture::new();
+    let mut view = fixture.view.clone();
+    let mut mempool = Mempool::new(MempoolConfig::default());
+    let clock = ManualClock::new(0);
+    let peer = RateKey::new(9);
+    let accept = CountingProofVerifier::new(AcceptAll);
+
+    let old_item = fixture.item(50, 10, 50);
+    let txid = old_item.txid().unwrap();
+    let old_key = ReceiptKey::new(
+        txid,
+        &old_item.statement.to_bytes().unwrap(),
+        &old_item.proof,
+    );
+    assert_eq!(
+        mempool
+            .submit_and_verify(old_item.clone(), &view, peer, &clock, &accept)
+            .unwrap(),
+        Admission::Accepted { txid }
+    );
+    assert_eq!(accept.calls(), 1);
+    assert_eq!(token_snapshot(&mempool, peer), (Some(7), 31, 0));
+    assert!(mempool.receipt_contains(&old_key));
+
+    let mut proof2 = old_item.clone();
+    proof2.proof = small_proof(51);
+    let key2 = ReceiptKey::new(txid, &old_item.statement.to_bytes().unwrap(), &proof2.proof);
+    assert_eq!(
+        mempool.submit(proof2.clone(), &view, peer, &clock),
+        Err(MempoolError::ReproofCooldown { next_height: 106 })
+    );
+    assert_eq!(token_snapshot(&mempool, peer), (Some(7), 31, 0));
+    assert!(mempool.is_accepted(&txid));
+    assert!(mempool.receipt_contains(&old_key));
+
+    view.tip_height = 106;
+    assert_eq!(
+        mempool.submit(proof2.clone(), &view, peer, &clock).unwrap(),
+        Admission::Queued { txid }
+    );
+    assert_eq!(token_snapshot(&mempool, peer), (Some(6), 30, 1));
+    assert!(mempool.is_accepted(&txid));
+    assert_eq!(
+        mempool.get_accepted(&txid).unwrap().proof,
+        old_item.proof,
+        "old accepted proof remains while replacement is pending"
+    );
+    assert_eq!(mempool.receipt_count(), 1);
+    assert!(mempool.receipt_contains(&old_key));
+    assert!(!mempool.receipt_contains(&key2));
+    assert_eq!(mempool.queued_count(), 1);
+    assert_eq!(mempool.peer_outstanding(peer), 1);
+
+    // Old proof cannot be cache-hit while a replacement job owns the txid.
+    assert_eq!(
+        mempool.submit(old_item.clone(), &view, peer, &clock),
+        Err(MempoolError::ProofJobPending(txid))
+    );
+    assert_eq!(
+        mempool.submit(proof2.clone(), &view, peer, &clock).unwrap(),
+        Admission::Duplicate { txid }
+    );
+    let job = mempool.next_job().unwrap();
+    assert_eq!(job.txid, txid);
+    assert_eq!(
+        mempool.finish_job(&txid, Err(ProofReject::Rejected), &view),
+        Err(MempoolError::ProofRejected(ProofReject::Rejected))
+    );
+    assert_eq!(token_snapshot(&mempool, peer), (Some(6), 30, 0));
+    assert!(mempool.is_accepted(&txid));
+    assert_eq!(mempool.get_accepted(&txid).unwrap().proof, old_item.proof);
+    assert_eq!(mempool.receipt_count(), 1);
+    assert!(mempool.receipt_contains(&old_key));
+    assert!(!mempool.receipt_contains(&key2));
+    assert_eq!(
+        mempool.submit(proof2.clone(), &view, peer, &clock),
+        Err(MempoolError::ReproofCooldown { next_height: 112 })
+    );
+
+    // Successful replacement at the next allowed height: old proof/receipt
+    // disappear in the same committed transition as the new one arrives.
+    view.tip_height = 112;
+    assert_eq!(
+        mempool
+            .submit_and_verify(proof2.clone(), &view, peer, &clock, &accept)
+            .unwrap(),
+        Admission::Accepted { txid }
+    );
+    assert_eq!(accept.calls(), 2);
+    assert_eq!(token_snapshot(&mempool, peer), (Some(5), 29, 0));
+    assert_eq!(mempool.get_accepted(&txid).unwrap().proof, proof2.proof);
+    assert_eq!(mempool.receipt_count(), 1);
+    assert!(mempool.receipt_contains(&key2));
+    assert!(!mempool.receipt_contains(&old_key));
+
+    // A failed third replacement leaves the second accepted proof and receipt
+    // intact, consumes its tokens, and still starts the six-block cooldown.
+    let mut proof3 = old_item.clone();
+    proof3.proof = small_proof(52);
+    let key3 = ReceiptKey::new(txid, &old_item.statement.to_bytes().unwrap(), &proof3.proof);
+    view.tip_height = 118;
+    assert_eq!(
+        mempool.submit(proof3.clone(), &view, peer, &clock).unwrap(),
+        Admission::Queued { txid }
+    );
+    assert_eq!(token_snapshot(&mempool, peer), (Some(4), 28, 1));
+    assert_eq!(mempool.get_accepted(&txid).unwrap().proof, proof2.proof);
+    assert!(mempool.receipt_contains(&key2));
+    let _third_job = mempool.next_job().unwrap();
+    assert_eq!(
+        mempool.finish_job(&txid, Err(ProofReject::Rejected), &view),
+        Err(MempoolError::ProofRejected(ProofReject::Rejected))
+    );
+    assert_eq!(token_snapshot(&mempool, peer), (Some(4), 28, 0));
+    assert!(mempool.is_accepted(&txid));
+    assert_eq!(mempool.get_accepted(&txid).unwrap().proof, proof2.proof);
+    assert_eq!(mempool.receipt_count(), 1);
+    assert!(mempool.receipt_contains(&key2));
+    assert!(!mempool.receipt_contains(&key3));
+    assert_eq!(
+        mempool.submit(proof3, &view, peer, &clock),
+        Err(MempoolError::ReproofCooldown { next_height: 124 })
+    );
+}
+
+#[test]
+fn repeated_shallow_reorgs_resurrect_cached_batch_with_zero_extra_verifier_calls() {
+    let fixture = Fixture::new();
+    let mut view = fixture.view.clone();
     let mut mempool = Mempool::new(bulk_config());
     let clock = ManualClock::new(0);
     let peer = RateKey::new(4);
     let verifier = CountingProofVerifier::new(AcceptAll);
 
-    // Three cached transactions make every shallow reorg a batch
-    // resurrection; fees are descending so the deterministic outcome order is
-    // also the original order.
     let txs = vec![
-        item(&view, 40, 30),
-        item(&view, 41, 20),
-        item(&view, 42, 10),
+        fixture.item(60, 30, 60),
+        fixture.item(61, 20, 61),
+        fixture.item(62, 10, 62),
     ];
-    let txids: Vec<Hash> = txs.iter().map(MempoolTx::txid).collect();
-    let mut expected_removed = txids.clone();
-    expected_removed.sort();
-    for tx in &txs {
-        assert_eq!(
+    let txids: Vec<Hash> = txs.iter().map(|item| item.txid().unwrap()).collect();
+    for item in &txs {
+        assert!(matches!(
             mempool
-                .submit_and_verify(tx.clone(), &view, peer, &clock, &verifier)
+                .submit_and_verify(item.clone(), &view, peer, &clock, &verifier)
                 .unwrap(),
-            Admission::Accepted { txid: tx.txid() }
-        );
+            Admission::Accepted { .. }
+        ));
     }
     assert_eq!(verifier.calls(), 3);
 
     let mut completed_reorgs = 0usize;
+    let mut anchor = view.root;
     for index in 0..25u64 {
-        let old_root = domain_key(0xE000 + index, 0xEE);
-        let alternate_root = domain_key(0xE100 + index, 0xEE);
-        let old_block = domain_key(0xE200 + index, 0xBB);
-
-        let mut old_view = view.clone();
-        old_view.tip_height += 1;
-        old_view.root = old_root;
-        old_view.allowed.insert(old_root);
-        old_view.confirmed.extend(txids.iter().copied());
-        for tx in &txs {
-            old_view.spent.extend(tx.tx.nullifiers);
-            old_view
-                .known
-                .extend(tx.tx.outputs.iter().map(|output| output.commitment));
-        }
-        let reconciled = mempool.reconcile(&old_view);
-        assert_eq!(reconciled.removed_accepted, expected_removed);
-        assert!(txids.iter().all(|txid| !mempool.is_accepted(txid)));
-
+        let alternate_root = test_digest(0xEE, 0x100 + index);
+        let old_block = synth_hash(0xE2, index);
         let disconnected = mempool.on_block_disconnect(old_block, &txs);
         assert_eq!(disconnected.stored, txids);
         assert_eq!(mempool.orphan_count(), 3);
         assert_eq!(mempool.pending_count(), 0);
-        assert_eq!(mempool.queued_count(), 0);
         assert!(mempool.next_job().is_none());
 
-        let mut new_view = view.clone();
-        new_view.tip_height += 1;
-        new_view.root = alternate_root;
-        new_view.allowed.insert(alternate_root);
+        view.tip_height += 1;
+        view.root = alternate_root;
+        view.allowed.insert(anchor);
+        view.allowed.insert(alternate_root);
         let calls_before = verifier.calls();
-        let resurrected = mempool.resurrect_block(&old_block, &new_view);
+        let resurrected = mempool.resurrect_block(&old_block, &view);
         assert!(
             resurrected.dropped.is_empty(),
-            "unexpected orphan drops: {:?}",
+            "unexpected drops {:?}",
             resurrected.dropped
         );
         assert_eq!(resurrected.resurrected, txids);
@@ -623,7 +964,7 @@ fn repeated_shallow_reorgs_resurrect_from_cache_with_zero_extra_verifier_calls()
         assert_eq!(verifier.calls(), 3);
         assert!(txids.iter().all(|txid| mempool.is_accepted(txid)));
         assert_eq!(mempool.orphan_count(), 0);
-        view = new_view;
+        anchor = alternate_root;
         completed_reorgs += 1;
     }
     assert_eq!(completed_reorgs, 25);
@@ -634,30 +975,29 @@ fn repeated_shallow_reorgs_resurrect_from_cache_with_zero_extra_verifier_calls()
 }
 
 #[test]
-fn orphan_resurrection_caps_32_per_block_and_orders_fee_rate_then_txid() {
-    let view = TestView::new();
+fn orphan_resurrection_caps_32_per_block_and_orders_exact_fee_rate_then_txid() {
+    let fixture = Fixture::new();
+    let view = fixture.view.clone();
     let mut mempool = Mempool::new(bulk_config());
     let clock = ManualClock::new(0);
     let peer = RateKey::new(5);
     let verifier = CountingProofVerifier::new(AcceptAll);
 
-    let items: Vec<MempoolTx> = (0..40u64)
-        .map(|index| item(&view, 100 + index, 1_000 + index * 7))
+    let items: Vec<BlockTransaction> = (0..40u64)
+        .map(|index| fixture.item(100 + index, 1_000 + index * 7, 100 + index as u32))
         .collect();
-    for entry in &items {
-        assert_eq!(
+    for item in &items {
+        assert!(matches!(
             mempool
-                .submit_and_verify(entry.clone(), &view, peer, &clock, &verifier)
+                .submit_and_verify(item.clone(), &view, peer, &clock, &verifier)
                 .unwrap(),
-            Admission::Accepted {
-                txid: entry.txid()
-            }
-        );
+            Admission::Accepted { .. }
+        ));
     }
     assert_eq!(verifier.calls(), 40);
     assert_eq!(mempool.accepted_count(), 40);
 
-    let block = domain_key(0x5151, 0xBB);
+    let block = synth_hash(0x51, 51);
     let disconnected = mempool.on_block_disconnect(block, &items);
     assert_eq!(disconnected.stored.len(), 40);
     assert_eq!(mempool.orphan_count(), 40);
@@ -665,17 +1005,15 @@ fn orphan_resurrection_caps_32_per_block_and_orders_fee_rate_then_txid() {
     assert_eq!(mempool.pending_count(), 0);
     assert!(mempool.next_job().is_none());
 
-    let mut ordered: Vec<(u64, Hash)> = items
+    let mut ordered: Vec<(u64, usize, Hash)> = items
         .iter()
-        .map(|entry| (entry.tx.fee, entry.txid()))
+        .map(|item| (item.statement.fee, tx_encoded_len(item), item.txid().unwrap()))
         .collect();
-    ordered.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
-    let expected: Vec<Hash> = ordered.iter().take(32).map(|pair| pair.1).collect();
-    let expected_over_budget: BTreeSet<Hash> = ordered
-        .iter()
-        .skip(32)
-        .map(|pair| pair.1)
-        .collect();
+    ordered.sort_by(|left, right| {
+        fee_rate_cmp(left.0, left.1, right.0, right.1, &left.2, &right.2)
+    });
+    let expected: Vec<Hash> = ordered.iter().take(32).map(|entry| entry.2).collect();
+    let expected_over: BTreeSet<Hash> = ordered.iter().skip(32).map(|entry| entry.2).collect();
 
     let calls_before = verifier.calls();
     let resurrected = mempool.resurrect_block(&block, &view);
@@ -684,61 +1022,69 @@ fn orphan_resurrection_caps_32_per_block_and_orders_fee_rate_then_txid() {
     assert_eq!(mempool.accepted_count(), 32);
     assert_eq!(mempool.orphan_count(), 0);
     assert_eq!(resurrected.dropped.len(), 8);
-    let over_budget: BTreeSet<Hash> = resurrected
+    let over: BTreeSet<Hash> = resurrected
         .dropped
         .iter()
         .filter(|drop| drop.reason == OrphanDropReason::OverBudget)
         .map(|drop| drop.txid)
         .collect();
-    assert_eq!(over_budget, expected_over_budget);
-    assert!(resurrected
-        .dropped
-        .iter()
-        .all(|drop| drop.reason == OrphanDropReason::OverBudget));
+    assert_eq!(over, expected_over);
 }
 
 #[test]
-fn orphan_pool_is_capped_at_512_with_deterministic_lru_eviction() {
-    let view = TestView::new();
+fn orphan_pool_retains_best_512_by_fee_rate_and_highest_txid_tie_break() {
+    let fixture = Fixture::new();
     let mut mempool = Mempool::new(MempoolConfig::default());
-    let items: Vec<MempoolTx> = (0..520u64)
-        .map(|index| item(&view, 2_000 + index, 10))
+    let items: Vec<BlockTransaction> = (0..520u64)
+        .map(|index| {
+            let fee = 1 + ((index * 37) % 41) * 10;
+            fixture.item(2_000 + index, fee, 2_000 + index as u32)
+        })
         .collect();
-    let block = domain_key(0xF000, 0xBB);
+    let block = synth_hash(0xF0, 0);
     let disconnected = mempool.on_block_disconnect(block, &items);
-    assert_eq!(disconnected.stored.len(), 520);
-    assert_eq!(disconnected.evicted.len(), 8);
-    let first_eight: Vec<Hash> = items[..8].iter().map(MempoolTx::txid).collect();
-    assert_eq!(disconnected.evicted, first_eight);
     assert_eq!(mempool.orphan_count(), 512);
     assert_eq!(mempool.pending_count(), 0);
     assert_eq!(mempool.queued_count(), 0);
     assert!(mempool.next_job().is_none());
-    for index in 0..8 {
-        assert!(!mempool.orphan_contains(&items[index].txid()));
-    }
-    for index in 8..520 {
-        assert!(mempool.orphan_contains(&items[index].txid()));
-    }
-    drop(items);
 
-    // Touch A so B, not A, is the deterministic LRU victim.
+    let mut ordered: Vec<(u64, usize, Hash)> = items
+        .iter()
+        .map(|item| (item.statement.fee, tx_encoded_len(item), item.txid().unwrap()))
+        .collect();
+    ordered.sort_by(|left, right| {
+        fee_rate_cmp(left.0, left.1, right.0, right.1, &left.2, &right.2)
+    });
+    let expected: BTreeSet<Hash> = ordered.iter().take(512).map(|entry| entry.2).collect();
+    let actual: BTreeSet<Hash> = mempool.orphan_pool.keys().copied().collect();
+    assert_eq!(actual, expected);
+    assert!(disconnected.stored.len() >= 512);
+
+    // Equal-fee tie: the highest txid is evicted. Insert in an order that
+    // exercises an eviction, not only a rejected candidate at the end.
     let mut small_config = MempoolConfig::default();
     small_config.max_orphans = 3;
     let mut small = Mempool::new(small_config);
-    let a = item(&view, 3_001, 10);
-    let b = item(&view, 3_002, 10);
-    let c = item(&view, 3_003, 10);
-    let d = item(&view, 3_004, 10);
-    small.on_block_disconnect(domain_key(1, 0xBB), &[a.clone(), b.clone(), c.clone()]);
-    let touched = small.on_block_disconnect(domain_key(2, 0xBB), &[a.clone()]);
-    assert_eq!(touched.stored, vec![a.txid()]);
-    let evicted = small.on_block_disconnect(domain_key(3, 0xBB), &[d.clone()]);
-    assert_eq!(evicted.evicted, vec![b.txid()]);
-    assert!(small.orphan_contains(&a.txid()));
-    assert!(!small.orphan_contains(&b.txid()));
-    assert!(small.orphan_contains(&c.txid()));
-    assert!(small.orphan_contains(&d.txid()));
+    let mut equal_fee: Vec<BlockTransaction> = (0..4u64)
+        .map(|index| fixture.item(3_000 + index, 10, 3_000 + index as u32))
+        .collect();
+    equal_fee.sort_by_key(|item| item.txid().unwrap());
+    let txids: Vec<Hash> = equal_fee.iter().map(|item| item.txid().unwrap()).collect();
+    let insertion = [2usize, 0, 3, 1];
+    let mut last_outcome = None;
+    for index in insertion {
+        last_outcome = Some(small.on_block_disconnect(
+            synth_hash(0xD0, index as u64),
+            &[equal_fee[index].clone()],
+        ));
+    }
+    let retained: BTreeSet<Hash> = small.orphan_pool.keys().copied().collect();
+    assert_eq!(retained, BTreeSet::from([txids[0], txids[1], txids[2]]));
+    assert!(last_outcome
+        .as_ref()
+        .unwrap()
+        .evicted
+        .contains(&txids[3]));
 }
 
 #[test]
@@ -756,8 +1102,6 @@ fn receipt_cache_is_capped_at_8192_with_deterministic_lru() {
     assert_eq!(mempool.receipt_count(), 8_192);
     assert!(mempool.receipt_contains(&key(0)));
     assert!(mempool.receipt_contains(&key(8_191)));
-
-    // Touch key 0 to make key 1 the deterministic LRU victim.
     assert!(mempool.touch_receipt(&key(0)));
     mempool.insert_receipt(key(8_192));
     assert_eq!(mempool.receipt_count(), 8_192);
@@ -776,32 +1120,30 @@ fn receipt_cache_is_capped_at_8192_with_deterministic_lru() {
 
 #[test]
 fn per_peer_budget_limits_eight_outstanding_and_refills_one_per_ten_seconds() {
-    let view = TestView::new();
+    let fixture = Fixture::new();
+    let view = fixture.view.clone();
     let mut mempool = Mempool::new(MempoolConfig::default());
     let mut clock = ManualClock::new(0);
     let peer = RateKey::new(7);
-    let items: Vec<MempoolTx> = (0..10u64)
-        .map(|index| item(&view, 300 + index, 10))
+    let items: Vec<BlockTransaction> = (0..10u64)
+        .map(|index| fixture.item(300 + index, 10, 300 + index as u32))
         .collect();
     let mut txids = Vec::new();
-    for entry in &items[..8] {
+    for item in &items[..8] {
+        let txid = item.txid().unwrap();
         assert_eq!(
-            mempool.submit(entry.clone(), &view, peer, &clock).unwrap(),
-            Admission::Queued {
-                txid: entry.txid()
-            }
+            mempool.submit(item.clone(), &view, peer, &clock).unwrap(),
+            Admission::Queued { txid }
         );
-        txids.push(entry.txid());
+        txids.push(txid);
     }
     assert_eq!(mempool.queued_count(), 8);
     assert_eq!(mempool.peer_outstanding(peer), 8);
     assert_eq!(peer_tokens(&mempool, peer), Some(0));
     assert_eq!(global_tokens(&mempool), 24);
-
     let before = token_snapshot(&mempool, peer);
     assert_eq!(
-        mempool
-            .submit(items[8].clone(), &view, peer, &clock),
+        mempool.submit(items[8].clone(), &view, peer, &clock),
         Err(MempoolError::PeerProofLimit { maximum: 8 })
     );
     assert_eq!(token_snapshot(&mempool, peer), before);
@@ -822,24 +1164,20 @@ fn per_peer_budget_limits_eight_outstanding_and_refills_one_per_ten_seconds() {
 
     let before = token_snapshot(&mempool, peer);
     assert_eq!(
-        mempool
-            .submit(items[8].clone(), &view, peer, &clock),
+        mempool.submit(items[8].clone(), &view, peer, &clock),
         Err(MempoolError::PeerRateLimited)
     );
     assert_eq!(token_snapshot(&mempool, peer), before);
     clock.advance_secs(9);
     assert_eq!(
-        mempool
-            .submit(items[8].clone(), &view, peer, &clock),
+        mempool.submit(items[8].clone(), &view, peer, &clock),
         Err(MempoolError::PeerRateLimited)
     );
     clock.advance_secs(1);
     assert_eq!(
-        mempool
-            .submit(items[8].clone(), &view, peer, &clock)
-            .unwrap(),
+        mempool.submit(items[8].clone(), &view, peer, &clock).unwrap(),
         Admission::Queued {
-            txid: items[8].txid()
+            txid: items[8].txid().unwrap()
         }
     );
     assert_eq!(peer_tokens(&mempool, peer), Some(0));
@@ -849,58 +1187,52 @@ fn per_peer_budget_limits_eight_outstanding_and_refills_one_per_ten_seconds() {
 
 #[test]
 fn global_budget_limits_32_proof_starts_per_ten_seconds_across_peers() {
-    let view = TestView::new();
+    let fixture = Fixture::new();
+    let view = fixture.view.clone();
     let mut mempool = Mempool::new(MempoolConfig::default());
     let mut clock = ManualClock::new(0);
-    let items: Vec<MempoolTx> = (0..40u64)
-        .map(|index| item(&view, 400 + index, 10))
+    let items: Vec<BlockTransaction> = (0..40u64)
+        .map(|index| fixture.item(400 + index, 10, 400 + index as u32))
         .collect();
     for peer_index in 0..4u64 {
         let peer = RateKey::new(100 + peer_index);
-        for j in 0..8usize {
-            let entry = &items[peer_index as usize * 8 + j];
+        for offset in 0..8usize {
+            let item = &items[peer_index as usize * 8 + offset];
             assert!(matches!(
-                mempool.submit(entry.clone(), &view, peer, &clock).unwrap(),
+                mempool.submit(item.clone(), &view, peer, &clock).unwrap(),
                 Admission::Queued { .. }
             ));
         }
     }
     assert_eq!(mempool.queued_count(), 32);
     assert_eq!(global_tokens(&mempool), 0);
-
     let peer5 = RateKey::new(200);
     let before = token_snapshot(&mempool, peer5);
     assert_eq!(
-        mempool
-            .submit(items[32].clone(), &view, peer5, &clock),
+        mempool.submit(items[32].clone(), &view, peer5, &clock),
         Err(MempoolError::GlobalRateLimited)
     );
     assert_eq!(token_snapshot(&mempool, peer5), before);
     assert_eq!(peer_tokens(&mempool, peer5), None);
     assert_eq!(mempool.tracked_peers(), 4);
-    for entry in &items[33..40] {
+    for item in &items[33..40] {
         assert_eq!(
-            mempool
-                .submit(entry.clone(), &view, peer5, &clock),
+            mempool.submit(item.clone(), &view, peer5, &clock),
             Err(MempoolError::GlobalRateLimited)
         );
     }
     assert_eq!(mempool.queued_count(), 32);
     assert_eq!(mempool.peer_outstanding(peer5), 0);
-
     clock.advance_secs(9);
     assert_eq!(
-        mempool
-            .submit(items[32].clone(), &view, peer5, &clock),
+        mempool.submit(items[32].clone(), &view, peer5, &clock),
         Err(MempoolError::GlobalRateLimited)
     );
     clock.advance_secs(1);
     assert_eq!(
-        mempool
-            .submit(items[32].clone(), &view, peer5, &clock)
-            .unwrap(),
+        mempool.submit(items[32].clone(), &view, peer5, &clock).unwrap(),
         Admission::Queued {
-            txid: items[32].txid()
+            txid: items[32].txid().unwrap()
         }
     );
     assert_eq!(global_tokens(&mempool), 31);
@@ -909,179 +1241,30 @@ fn global_budget_limits_32_proof_starts_per_ten_seconds_across_peers() {
 }
 
 #[test]
-fn reproof_has_one_outstanding_job_six_block_cooldown_global_charge_and_atomic_eviction() {
-    let mut view = TestView::new();
-    let mut mempool = Mempool::new(MempoolConfig::default());
-    let clock = ManualClock::new(0);
-    let peer = RateKey::new(9);
-    let unused_accept = CountingProofVerifier::new(AcceptAll);
-
-    let proof1 = item(&view, 500, 10);
-    let txid = proof1.txid();
-    let key1 = ReceiptKey::for_transaction(txid, &proof1.tx);
-    assert_eq!(
-        mempool.submit(proof1.clone(), &view, peer, &clock).unwrap(),
-        Admission::Queued { txid }
-    );
-    assert_eq!(token_snapshot(&mempool, peer), (Some(7), 31, 1));
-
-    // Exact retransmission while queued is a duplicate, not a second job.
-    assert_eq!(
-        mempool.submit(proof1.clone(), &view, peer, &clock).unwrap(),
-        Admission::Duplicate { txid }
-    );
-    assert_eq!(token_snapshot(&mempool, peer), (Some(7), 31, 1));
-
-    let mut proof2 = proof1.clone();
-    proof2.tx.proof[8] ^= 1;
-    let key2 = ReceiptKey::for_transaction(txid, &proof2.tx);
-    let before = token_snapshot(&mempool, peer);
-    assert_eq!(
-        mempool.submit(proof2.clone(), &view, peer, &clock),
-        Err(MempoolError::ProofJobPending(txid))
-    );
-    assert_eq!(token_snapshot(&mempool, peer), before);
-    assert_eq!(mempool.queued_count(), 1);
-    assert_eq!(mempool.pending_count(), 1);
-
-    let first_job = mempool.next_job().unwrap();
-    assert_eq!(first_job.txid, txid);
-    assert_eq!(mempool.in_flight_count(), 1);
-    let before = token_snapshot(&mempool, peer);
-    assert_eq!(
-        mempool.submit(proof2.clone(), &view, peer, &clock),
-        Err(MempoolError::ProofJobPending(txid))
-    );
-    assert_eq!(token_snapshot(&mempool, peer), before);
-
-    assert_eq!(
-        mempool.finish_job(&txid, Ok(()), &view).unwrap(),
-        Admission::Accepted { txid }
-    );
-    assert_eq!(mempool.accepted_count(), 1);
-    assert_eq!(mempool.pending_count(), 0);
-    assert_eq!(mempool.receipt_count(), 1);
-    assert!(mempool.receipt_contains(&key1));
-    assert_eq!(token_snapshot(&mempool, peer), (Some(7), 31, 0));
-
-    // Same canonical height is within the six-block cooldown. No tokens are
-    // consumed and the old accepted proof/receipt stay valid.
-    assert_eq!(
-        mempool.submit(proof2.clone(), &view, peer, &clock),
-        Err(MempoolError::ReproofCooldown { next_height: 106 })
-    );
-    assert_eq!(token_snapshot(&mempool, peer), (Some(7), 31, 0));
-    assert_eq!(mempool.receipt_count(), 1);
-    assert!(mempool.receipt_contains(&key1));
-    assert!(mempool.is_accepted(&txid));
-    for height in 101..106 {
-        view.tip_height = height;
-        assert_eq!(
-            mempool.submit(proof2.clone(), &view, peer, &clock),
-            Err(MempoolError::ReproofCooldown { next_height: 106 })
-        );
-        assert_eq!(token_snapshot(&mempool, peer), (Some(7), 31, 0));
-    }
-
-    view.tip_height = 106;
-    assert_eq!(
-        mempool.submit(proof2.clone(), &view, peer, &clock).unwrap(),
-        Admission::Queued { txid }
-    );
-    // One per-peer and one node-global token are charged at replacement.
-    assert_eq!(token_snapshot(&mempool, peer), (Some(6), 30, 1));
-    assert!(!mempool.is_accepted(&txid));
-    assert_eq!(mempool.accepted_count(), 0);
-    assert_eq!(mempool.receipt_count(), 0);
-    assert!(!mempool.receipt_contains(&key1));
-    assert_eq!(mempool.queued_count(), 1);
-    assert_eq!(mempool.peer_outstanding(peer), 1);
-
-    // The old proof cannot re-enter while the replacement is outstanding.
-    let before = token_snapshot(&mempool, peer);
-    assert_eq!(
-        mempool.submit(proof1.clone(), &view, peer, &clock),
-        Err(MempoolError::ProofJobPending(txid))
-    );
-    assert_eq!(token_snapshot(&mempool, peer), before);
-    assert_eq!(
-        mempool.submit(proof2.clone(), &view, peer, &clock).unwrap(),
-        Admission::Duplicate { txid }
-    );
-
-    let second_job = mempool.next_job().unwrap();
-    assert_eq!(second_job.txid, txid);
-    assert_eq!(second_job.proof, proof2.tx.proof);
-    assert_eq!(
-        mempool.finish_job(&txid, Ok(()), &view).unwrap(),
-        Admission::Accepted { txid }
-    );
-    assert_eq!(mempool.receipt_count(), 1);
-    assert!(mempool.receipt_contains(&key2));
-    assert!(!mempool.receipt_contains(&key1));
-    assert_eq!(token_snapshot(&mempool, peer), (Some(6), 30, 0));
-
-    // A rejected replacement still consumes its proof tokens and leaves no
-    // accepted/old proof behind; the failed attempt still starts the cooldown.
-    let mut proof3 = proof2.clone();
-    proof3.tx.proof[100] ^= 1;
-    let key3 = ReceiptKey::for_transaction(txid, &proof3.tx);
-    view.tip_height = 112;
-    let reject = CountingProofVerifier::new(RejectAll);
-    assert_eq!(
-        mempool.submit_and_verify(proof3.clone(), &view, peer, &clock, &reject),
-        Err(MempoolError::ProofRejected(ProofVerifyError::Rejected))
-    );
-    assert_eq!(reject.calls(), 1);
-    assert_eq!(token_snapshot(&mempool, peer), (Some(5), 29, 0));
-    assert_eq!(mempool.accepted_count(), 0);
-    assert_eq!(mempool.pending_count(), 0);
-    assert_eq!(mempool.receipt_count(), 0);
-    assert!(!mempool.receipt_contains(&key2));
-    assert!(!mempool.receipt_contains(&key3));
-    assert_eq!(mempool.peer_outstanding(peer), 0);
-
-    assert_eq!(
-        mempool.submit(proof2.clone(), &view, peer, &clock),
-        Err(MempoolError::ReproofCooldown { next_height: 118 })
-    );
-    assert_eq!(token_snapshot(&mempool, peer), (Some(5), 29, 0));
-    view.tip_height = 118;
-    assert_eq!(
-        mempool
-            .submit_and_verify(proof2.clone(), &view, peer, &clock, &unused_accept)
-            .unwrap(),
-        Admission::Accepted { txid }
-    );
-    assert_eq!(unused_accept.calls(), 1);
-    assert_eq!(token_snapshot(&mempool, peer), (Some(4), 28, 0));
-    assert!(mempool.receipt_contains(&key2));
-    assert_eq!(mempool.receipt_count(), 1);
-}
-
-#[test]
-fn resurrection_drops_spent_known_conflicting_confirmed_and_anchor_orphaned_txs() {
-    let mut view = TestView::new();
+fn resurrection_drops_canonical_spent_known_anchor_confirmed_and_accepted_conflicts() {
+    let fixture = Fixture::new();
+    let mut view = fixture.view.clone();
     let mut mempool = Mempool::new(bulk_config());
     let clock = ManualClock::new(0);
     let peer = RateKey::new(10);
     let verifier = CountingProofVerifier::new(AcceptAll);
 
-    let a = item(&view, 600, 10);
-    let b = item(&view, 601, 11);
-    let mut c = item(&view, 602, 12);
-    c.tx.anchor_root = domain_key(0xCAFE, 0x77);
-    view.allowed.insert(c.tx.anchor_root);
-    let d = item(&view, 603, 13);
-    let e = item(&view, 604, 14);
-    let f = item(&view, 605, 15);
-    let g = item(&view, 606, 16);
-    let h = item(&view, 607, 17);
+    let a = fixture.item(600, 10, 600);
+    let b = fixture.item(601, 11, 601);
+    let mut c = fixture.item(602, 12, 602);
+    let special_anchor = test_digest(0xCA, 602);
+    c.statement.anchor_root = digest_fields(&special_anchor);
+    view.allowed.insert(special_anchor);
+    let d = fixture.item(603, 13, 603);
+    let e = fixture.item(604, 14, 604);
+    let f = fixture.item(605, 15, 605);
+    let g = fixture.item(606, 16, 606);
+    let h = fixture.item(607, 17, 607);
     let all = [&a, &b, &c, &d, &e, &f, &g, &h];
-    for entry in all {
+    for item in all {
         assert!(matches!(
             mempool
-                .submit_and_verify((*entry).clone(), &view, peer, &clock, &verifier)
+                .submit_and_verify((*item).clone(), &view, peer, &clock, &verifier)
                 .unwrap(),
             Admission::Accepted { .. }
         ));
@@ -1089,7 +1272,7 @@ fn resurrection_drops_spent_known_conflicting_confirmed_and_anchor_orphaned_txs(
     assert_eq!(verifier.calls(), 8);
     assert_eq!(mempool.accepted_count(), 8);
 
-    let block = domain_key(0x6161, 0xBB);
+    let block = synth_hash(0x61, 61);
     let disconnected = mempool.on_block_disconnect(
         block,
         &[
@@ -1106,40 +1289,42 @@ fn resurrection_drops_spent_known_conflicting_confirmed_and_anchor_orphaned_txs(
     assert_eq!(disconnected.stored.len(), 8);
     assert_eq!(mempool.orphan_count(), 8);
     assert_eq!(mempool.accepted_count(), 0);
-    assert_eq!(mempool.pending_count(), 0);
     assert!(mempool.next_job().is_none());
 
-    view.spent.insert(a.tx.nullifiers[0]);
-    view.known.insert(b.tx.outputs[0].commitment);
-    view.allowed.remove(&c.tx.anchor_root);
-    view.confirmed.insert(d.txid());
+    view.spent.insert(digest_field(&a.statement.nf[0]));
+    view.known.insert(digest_field(&b.statement.cm_out[0]));
+    view.allowed
+        .remove(&digest_field(&c.statement.anchor_root));
+    view.confirmed.insert(d.txid().unwrap());
 
-    // Accepted-pool collisions under the new tip.
-    let mut accepted_nf = item(&view, 650, 20);
-    accepted_nf.tx.nullifiers[0] = e.tx.nullifiers[0];
+    let mut accepted_nf = fixture.item(650, 20, 650);
+    accepted_nf.statement.nf[0] = e.statement.nf[0];
     assert!(matches!(
         mempool
             .submit_and_verify(accepted_nf, &view, peer, &clock, &verifier)
             .unwrap(),
         Admission::Accepted { .. }
     ));
-    let mut accepted_commitment = item(&view, 651, 21);
-    accepted_commitment.tx.outputs[0].commitment = f.tx.outputs[0].commitment;
+    let mut accepted_cm = fixture.item(651, 21, 651);
+    accepted_cm.statement.cm_out[0] = f.statement.cm_out[0];
     assert!(matches!(
         mempool
-            .submit_and_verify(accepted_commitment, &view, peer, &clock, &verifier)
+            .submit_and_verify(accepted_cm, &view, peer, &clock, &verifier)
             .unwrap(),
         Admission::Accepted { .. }
     ));
-    assert_eq!(mempool.accepted_count(), 2);
     assert_eq!(verifier.calls(), 10);
-
-    // A cached-order test with one intentionally missing receipt.
-    let g_key = ReceiptKey::for_transaction(g.txid(), &g.tx);
+    let g_txid = g.txid().unwrap();
+    let g_key = ReceiptKey::new(
+        g_txid,
+        &g.statement.to_bytes().unwrap(),
+        &g.proof,
+    );
     assert!(mempool.receipts.remove(&g_key).is_some());
+
     let calls_before = verifier.calls();
     let outcome = mempool.resurrect_block(&block, &view);
-    assert_eq!(outcome.resurrected, vec![h.txid()]);
+    assert_eq!(outcome.resurrected, vec![h.txid().unwrap()]);
     assert_eq!(verifier.calls(), calls_before);
     assert_eq!(mempool.orphan_count(), 0);
     assert_eq!(mempool.accepted_count(), 3);
@@ -1150,138 +1335,164 @@ fn resurrection_drops_spent_known_conflicting_confirmed_and_anchor_orphaned_txs(
         .collect();
     assert_eq!(reasons.len(), 7);
     assert_eq!(
-        reasons.get(&a.txid()),
+        reasons.get(&a.txid().unwrap()),
         Some(&OrphanDropReason::NullifierSpent)
     );
     assert_eq!(
-        reasons.get(&b.txid()),
+        reasons.get(&b.txid().unwrap()),
         Some(&OrphanDropReason::CommitmentKnown)
     );
     assert_eq!(
-        reasons.get(&c.txid()),
+        reasons.get(&c.txid().unwrap()),
         Some(&OrphanDropReason::AnchorNotAllowed)
     );
     assert_eq!(
-        reasons.get(&d.txid()),
+        reasons.get(&d.txid().unwrap()),
         Some(&OrphanDropReason::AlreadyConfirmed)
     );
     assert_eq!(
-        reasons.get(&e.txid()),
+        reasons.get(&e.txid().unwrap()),
         Some(&OrphanDropReason::NullifierConflict)
     );
     assert_eq!(
-        reasons.get(&f.txid()),
+        reasons.get(&f.txid().unwrap()),
         Some(&OrphanDropReason::CommitmentConflict)
     );
     assert_eq!(
-        reasons.get(&g.txid()),
+        reasons.get(&g_txid),
         Some(&OrphanDropReason::NoCachedReceipt)
     );
 }
 
 #[test]
-fn template_selects_top_eight_by_fee_rate_then_txid_and_guards_effects_and_bytes() {
-    let view = TestView::new();
+fn template_selects_up_to_16_exact_fee_rate_tie_order() {
+    let fixture = Fixture::new();
+    let view = fixture.view.clone();
     let mut mempool = Mempool::new(bulk_config());
     let clock = ManualClock::new(0);
     let peer = RateKey::new(11);
     let verifier = CountingProofVerifier::new(AcceptAll);
-    let fees = [100u64, 95, 95, 90, 80, 70, 60, 50, 40, 30];
+    let fees = [
+        160u64, 150, 150, 140, 130, 120, 110, 100, 90, 80, 70, 60, 50, 40, 30, 20,
+    ];
     let mut items = Vec::new();
     for (index, fee) in fees.into_iter().enumerate() {
-        let entry = item(&view, 700 + index as u64, fee);
+        let item = fixture.item(700 + index as u64, fee, 700 + index as u32);
         assert!(matches!(
             mempool
-                .submit_and_verify(entry.clone(), &view, peer, &clock, &verifier)
+                .submit_and_verify(item.clone(), &view, peer, &clock, &verifier)
                 .unwrap(),
             Admission::Accepted { .. }
         ));
-        items.push(entry);
+        items.push(item);
     }
-    assert_eq!(mempool.accepted_count(), 10);
-    let mut ordered: Vec<(u64, Hash)> = items
+    assert_eq!(mempool.accepted_count(), 16);
+    let mut ordered: Vec<(u64, usize, Hash)> = items
         .iter()
-        .map(|entry| (entry.tx.fee, entry.txid()))
+        .map(|item| (item.statement.fee, tx_encoded_len(item), item.txid().unwrap()))
         .collect();
-    ordered.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
-    let expected: Vec<Hash> = ordered.iter().map(|pair| pair.1).collect();
-
+    ordered.sort_by(|left, right| {
+        fee_rate_cmp(left.0, left.1, right.0, right.1, &left.2, &right.2)
+    });
+    let expected: Vec<Hash> = ordered.iter().map(|entry| entry.2).collect();
     let template = mempool.template();
-    assert_eq!(template.len(), 8);
-    let template_ids: Vec<Hash> = template.iter().map(MempoolTx::txid).collect();
-    assert_eq!(template_ids, expected[..8]);
-    let equal_fee_ids: Vec<Hash> = items[1..3].iter().map(MempoolTx::txid).collect();
-    let positions: Vec<usize> = equal_fee_ids
+    assert_eq!(template.len(), 16);
+    assert_eq!(
+        template
+            .iter()
+            .map(|item| item.txid().unwrap())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert!(template_block_size_upper_bound(&template) <= MAX_BLOCK_BYTES);
+    let equal_fee = [items[1].txid().unwrap(), items[2].txid().unwrap()];
+    let ids: Vec<Hash> = template.iter().map(|item| item.txid().unwrap()).collect();
+    assert_eq!(
+        ids.iter().position(|id| id == &equal_fee[0])
+            < ids.iter().position(|id| id == &equal_fee[1]),
+        equal_fee[0] < equal_fee[1]
+    );
+}
+
+#[test]
+fn template_size_accounts_for_worst_case_coinbase_and_record_framing() {
+    let fixture = Fixture::new();
+    let view = fixture.view.clone();
+    let mut mempool = Mempool::new(bulk_config());
+    let clock = ManualClock::new(0);
+    let peer = RateKey::new(12);
+    let verifier = CountingProofVerifier::new(AcceptAll);
+    let mut items = Vec::new();
+    for index in 0..16u64 {
+        let item = fixture.large_item(800 + index, 1_000 - index, 800 + index as u32);
+        assert!(item.proof.len() <= MAX_PROOF_V1_BYTES);
+        assert!(matches!(
+            mempool
+                .submit_and_verify(item.clone(), &view, peer, &clock, &verifier)
+                .unwrap(),
+            Admission::Accepted { .. }
+        ));
+        items.push(item);
+    }
+    assert_eq!(mempool.accepted_count(), 16);
+    let template = mempool.template();
+    assert_eq!(template.len(), 15);
+    let total = template_block_size_upper_bound(&template);
+    assert!(total <= MAX_BLOCK_BYTES);
+    assert!(template_block_size_upper_bound(&items) > MAX_BLOCK_BYTES);
+    assert_eq!(
+        template_block_size_upper_bound(&items),
+        TEMPLATE_FIXED_OVERHEAD + 16 * (4 + tx_encoded_len(&items[0]))
+    );
+    let ids: Vec<Hash> = template.iter().map(|item| item.txid().unwrap()).collect();
+    let expected: Vec<Hash> = items[..15]
         .iter()
-        .map(|txid| template_ids.iter().position(|candidate| candidate == txid).unwrap())
+        .map(|item| item.txid().unwrap())
         .collect();
-    assert_eq!(
-        positions[0] < positions[1],
-        equal_fee_ids[0] < equal_fee_ids[1]
-    );
-    let mut nullifiers = BTreeSet::new();
-    let mut commitments = BTreeSet::new();
-    for entry in &template {
-        for nullifier in &entry.tx.nullifiers {
-            assert!(nullifiers.insert(*nullifier));
-        }
-        for output in &entry.tx.outputs {
-            assert!(commitments.insert(output.commitment));
-        }
-    }
+    assert_eq!(ids, expected);
+}
 
-    let encoded_len = items[0].encoded_len();
-    assert_eq!(
-        mempool
-            .select_for_block_with_limits(8, encoded_len * 2)
-            .iter()
-            .map(MempoolTx::txid)
-            .collect::<Vec<_>>(),
-        expected[..2]
-    );
-    assert_eq!(
-        mempool
-            .select_for_block_with_limits(3, usize::MAX)
-            .iter()
-            .map(MempoolTx::txid)
-            .collect::<Vec<_>>(),
-        expected[..3]
-    );
-    assert!(mempool
-        .select_for_block_with_limits(8, encoded_len - 1)
-        .is_empty());
+#[cfg(feature = "test-utils")]
+#[test]
+fn storage_chain_view_adapter_reads_genesis_and_empty_sets() {
+    use gram_pow::{Header, GENESIS_TIME, MAX_TARGET};
+    use gram_storage::{empty_state_root, Storage, ValidationMode};
 
-    // White-box: insert an accepted entry that collides with the first
-    // fee-rate candidate. The template's own effect guard must skip the older
-    // colliding candidate and still be conflict-free.
-    let mut colliding = item(&view, 799, 1_000_000);
-    let original_top = &items[0];
-    colliding.tx.nullifiers[0] = original_top.tx.nullifiers[0];
-    let colliding_txid = colliding.txid();
-    mempool.accepted.insert(
-        colliding_txid,
-        AcceptedEntry {
-            txid: colliding_txid,
-            encoded_len: colliding.encoded_len(),
-            item: colliding.clone(),
-        },
+    let chain = gram_pow::mainnet_chain_id(GENESIS_TIME).unwrap();
+    let dir = std::env::temp_dir().join("gram-mempool-v13-storage-view");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("view-{}.redb", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut storage = Storage::open_with_mode(
+        &path,
+        chain,
+        Some(empty_state_root(&chain)),
+        ValidationMode::SkipPow,
+    )
+    .unwrap();
+    let header = Header::new(
+        chain,
+        0,
+        [0u8; 64],
+        GENESIS_TIME,
+        MAX_TARGET,
+        empty_state_root(&chain),
+        gram_pow::tx_merkle_root(&[]),
     );
-    mempool.accepted_bytes = mempool
-        .accepted_bytes
-        .saturating_add(colliding.encoded_len());
-    let guarded = mempool.template();
-    let guarded_ids: Vec<Hash> = guarded.iter().map(MempoolTx::txid).collect();
-    assert!(guarded_ids.contains(&colliding_txid));
-    assert!(!guarded_ids.contains(&original_top.txid()));
-    assert_eq!(guarded.len(), 8);
-    let mut guarded_nullifiers = BTreeSet::new();
-    let mut guarded_commitments = BTreeSet::new();
-    for entry in &guarded {
-        for nullifier in &entry.tx.nullifiers {
-            assert!(guarded_nullifiers.insert(*nullifier));
-        }
-        for output in &entry.tx.outputs {
-            assert!(guarded_commitments.insert(output.commitment));
-        }
-    }
+    storage
+        .initialize_genesis_with_time(&header, 0, GENESIS_TIME)
+        .unwrap();
+    let view = &storage;
+    assert_eq!(ChainStateView::g_pool1(view), storage.g_pool1());
+    assert_eq!(ChainStateView::tip_height(view), 0);
+    let root = storage.state().unwrap().commitment_root;
+    assert!(ChainStateView::anchor_allowed(view, &root));
+    assert!(!ChainStateView::is_nullifier_spent(
+        view,
+        &test_digest(1, 0)
+    ));
+    assert!(!ChainStateView::is_known_commitment(view, &root));
+    assert!(!ChainStateView::is_confirmed_txid(view, &[0x55u8; 64]));
+    drop(storage);
+    let _ = std::fs::remove_file(&path);
 }

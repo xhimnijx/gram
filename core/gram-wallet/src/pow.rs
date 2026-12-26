@@ -1,47 +1,50 @@
-//! Phase A3: reorg-safe PoW wallet state.
+//! Phase V1-3 reorg-safe `pool_v1` wallet state.
 //!
-//! This module is deliberately independent of any proving backend.  It scans
-//! canonical `gram-storage::BlockBody` values, keeps the complete pool_v0
-//! commitment log (so witnesses can be rebuilt after a reorg), tracks coinbase
-//! maturity plus wallet confirmation policy, and keeps outgoing transactions as
-//! reservations whose anchor can be refreshed through a pluggable `TxProver`.
-//!
-//! The wallet never verifies STARK proofs or PoW itself: it consumes blocks
-//! already accepted by `gram-storage`, and verifies the parts needed for its
-//! own accounting (coinbase openings, exit ciphertext magic/digest, Normal
-//! ciphertext prefix, commitment values and duplicate nullifiers).
+//! The wallet consumes canonical `gram-storage` blocks, keeps the complete
+//! depth-32 Poseidon1 commitment log (so witnesses can be rebuilt after any
+//! reorg), tracks public coinbase openings, Normal outputs, nullifier spends,
+//! activations, exits and pending spends, and asks a pluggable prover for a
+//! fresh `pool_v1` proof whenever an anchor is orphaned or ages out of the
+//! 2,000-block window.  `RealSpendProverV1` calls the frozen
+//! `gram_circuit_v1::prove_spend_v1` directly; there is no mock default.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
-use gram_crypto::{os_random, CryptoError};
-use gram_note::{note_commitment, nullifier, path_root, NoteTree};
+use gram_circuit_v1::native::{hash_leaf_v1, hash_node_v1, WitnessV1};
+use gram_circuit_v1::types::{StatementV1, Val, FEE_MAX};
+use gram_circuit_v1::{prove_spend_v1, MAX_PROOF_V1_BYTES};
+use gram_crypto::os_random;
 use gram_pow::{
-    add_work, block_work, exit_openings_digest, pool_context, turnstile_exit_ciphertext,
-    validate_coinbase, validate_normal_ciphertext, validate_turnstile_exit, ExitOpening,
-    ANCHOR_WINDOW, EXIT_CT_MAGIC, MATURITY_BLOCKS,
+    add_work, block_work, classify_tx_kind_v1, ct_binding_digest_v1,
+    exit_openings_digest_v1, hash_pool_v1, note_commitment_v1,
+    turnstile_exit_ciphertext_v1, validate_coinbase, validate_normal_ciphertext_v1,
+    validate_turnstile_exit_v1, DigestV1, ExitOpeningV1, TxKindV1, ANCHOR_WINDOW,
+    CT_V1_LEN, MATURITY_BLOCKS,
 };
-use gram_storage::{BlockBody, TxKind};
-use gram_tx::{h_ct, Transaction};
+use gram_storage::{commitment_empty_roots, BlockBody, BlockTransaction, TxKind};
 use gram_types::Hash;
+use p3_field::PrimeCharacteristicRing;
 use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
 
-use crate::{encrypt_note, AddressBundle, WalletError, WalletKeys, CIPHERTEXT_LEN};
+use crate::{
+    canonical_words_v1, digest_to_field_v1, encrypt_note_v1, field_to_digest_v1,
+    fresh_dummy_input_v1, value_limbs_v1, words_to_field_v1, AddressBundle, DummyInputV1,
+    EncryptedNoteV1, ScanTelemetry, WalletError, WalletKeys,
+};
 
-/// Default wallet confirmation threshold for ordinary notes (Spec §6.1).
 pub const DEFAULT_NORMAL_CONFIRMATIONS: u64 = 6;
-/// The wallet MUST additionally wait six canonical confirmations after the
-/// protocol coinbase activation block before offering a coinbase note.
 pub const COINBASE_WALLET_CONFIRMATIONS: u64 = 6;
+pub const COINBASE_ACTIVATION_DELAY: u64 = MATURITY_BLOCKS;
 
 const WALLET_STATE_TABLE: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("gram-wallet/v1/pow_state");
 const WALLET_STATE_KEY: &[u8] = b"state";
-const STATE_MAGIC: &[u8] = b"GRAMWALLETPOW1";
+const STATE_MAGIC: &[u8] = b"GRAMWALLETPOWV1";
 
 // ---------------------------------------------------------------------------
-// Errors
+// Errors and public model
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,8 +56,8 @@ pub enum PowWalletError {
     UnknownParent(Hash),
     MissingAncestor { have: Option<u64>, need: u64 },
     InvalidBlock(String),
-    NoteNotFound(Hash),
-    NoteNotSpendable(Hash),
+    NoteNotFound(DigestV1),
+    NoteNotSpendable(DigestV1),
     DuplicateInput,
     InvalidSpend(String),
     Prover(String),
@@ -71,16 +74,15 @@ impl fmt::Display for PowWalletError {
             Self::Wallet(error) => write!(f, "wallet: {error}"),
             Self::NoTip => write!(f, "wallet has not scanned a block"),
             Self::InvalidConfiguration(message) => write!(f, "invalid configuration: {message}"),
-            Self::InvalidContext => write!(f, "keys are not bound to this chain's g_pool0"),
+            Self::InvalidContext => write!(f, "keys are not bound to this chain's g_pool1"),
             Self::UnknownParent(parent) => write!(f, "unknown parent block {parent:02x?}"),
-            Self::MissingAncestor { have, need } => write!(
-                f,
-                "missing ancestor: wallet at height {have:?}, block requires parent height {need}"
-            ),
+            Self::MissingAncestor { have, need } => {
+                write!(f, "missing ancestor: wallet at height {have:?}, block requires parent {need}")
+            }
             Self::InvalidBlock(message) => write!(f, "invalid block: {message}"),
-            Self::NoteNotFound(note) => write!(f, "note {note:02x?} is not canonical"),
-            Self::NoteNotSpendable(note) => write!(f, "note {note:02x?} is not spendable"),
-            Self::DuplicateInput => write!(f, "the two inputs must be distinct notes"),
+            Self::NoteNotFound(note) => write!(f, "note {note:?} is not canonical"),
+            Self::NoteNotSpendable(note) => write!(f, "note {note:?} is not spendable"),
+            Self::DuplicateInput => write!(f, "inputs must be distinct notes/nullifiers"),
             Self::InvalidSpend(message) => write!(f, "invalid spend: {message}"),
             Self::Prover(message) => write!(f, "prover: {message}"),
             Self::InvalidProverTransaction(message) => {
@@ -95,15 +97,13 @@ impl fmt::Display for PowWalletError {
 }
 
 impl std::error::Error for PowWalletError {}
-
 impl From<WalletError> for PowWalletError {
     fn from(value: WalletError) -> Self {
         Self::Wallet(value)
     }
 }
-
-impl From<CryptoError> for PowWalletError {
-    fn from(value: CryptoError) -> Self {
+impl From<gram_crypto::CryptoError> for PowWalletError {
+    fn from(value: gram_crypto::CryptoError) -> Self {
         Self::Wallet(WalletError::Crypto(value))
     }
 }
@@ -111,10 +111,6 @@ impl From<CryptoError> for PowWalletError {
 fn corrupt(message: impl Into<String>) -> PowWalletError {
     PowWalletError::CorruptState(message.into())
 }
-
-// ---------------------------------------------------------------------------
-// Public data model
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoteOrigin {
@@ -129,7 +125,6 @@ impl NoteOrigin {
             Self::Coinbase => 1,
         }
     }
-
     fn from_u8(value: u8) -> Result<Self, PowWalletError> {
         match value {
             0 => Ok(Self::Normal),
@@ -141,63 +136,39 @@ impl NoteOrigin {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WalletNote {
-    pub commitment: Hash,
-    pub nullifier: Hash,
+    pub commitment: DigestV1,
+    pub nullifier: DigestV1,
     pub value: u64,
-    pub address: Hash,
-    pub address_index: u32,
-    pub rho: [u8; 32],
-    pub rcm: [u8; 32],
+    pub pk: DigestV1,
+    pub rho: [u32; 4],
+    pub rcm: [u32; 4],
     pub created_height: u64,
     pub output_index: u8,
     pub origin: NoteOrigin,
-    /// Normal transaction id, or CoinbaseV1 id for a coinbase output.
     pub created_by_txid: Hash,
-}
-
-pub const COINBASE_ACTIVATION_DELAY: u64 = MATURITY_BLOCKS;
-
-impl WalletNote {
-    pub fn activation_height(&self) -> Option<u64> {
-        match self.origin {
-            NoteOrigin::Normal => None,
-            NoteOrigin::Coinbase => Some(self.created_height + COINBASE_ACTIVATION_DELAY),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoteStatus {
-    /// A canonical Normal note that has not reached the configured threshold.
     Unconfirmed { confirmations: u64, required: u64 },
-    /// A canonical coinbase note that is not yet wallet-spendable. Before its
-    /// activation height `activation_confirmations` is zero.
     ImmatureCoinbase {
         confirmations: u64,
         activation_height: u64,
         activation_confirmations: u64,
         required_activation_confirmations: u64,
     },
-    /// Time/confirmation-mature, unspent and not reserved by a pending tx.
     Spendable,
-    /// Time/confirmation-mature, unspent, but locked by a pending outgoing tx.
     Reserved { txid: Hash },
-    Spent { spend_height: u64, nullifier: Hash },
+    Spent { spend_height: u64, nullifier: DigestV1 },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WalletBalances {
-    /// All canonical unspent notes, including immature/unconfirmed/reserved.
     pub total: u128,
-    /// Strictly spendable and unreserved notes.
     pub spendable: u128,
-    /// Time/confirmation-mature unspent notes, including pending reservations.
     pub mature: u128,
-    /// Canonical unspent Normal notes below the confirmation threshold.
     pub unconfirmed: u128,
-    /// Canonical unspent coinbase notes that are not yet wallet-spendable.
     pub immature: u128,
-    /// Time/confirmation-mature notes locked by pending outgoing transactions.
     pub reserved: u128,
 }
 
@@ -219,20 +190,19 @@ pub struct ReorgInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoinbasePublicOutput {
     pub value: u64,
-    pub address: Hash,
-    pub rho: [u8; 32],
-    pub rcm: [u8; 32],
-    pub commitment: Hash,
-    pub address_index: Option<u32>,
-    pub ciphertext_hash: Hash,
+    pub pk: DigestV1,
+    pub rho: [u32; 4],
+    pub rcm: [u32; 4],
+    pub commitment: DigestV1,
+    pub owned: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActivationEvent {
     pub created_height: u64,
     pub at_height: u64,
-    pub commitments: [Hash; 2],
-    pub leaf_indices: [u64; 2],
+    pub commitments: Vec<DigestV1>,
+    pub leaf_indices: Vec<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -240,94 +210,41 @@ pub struct ExitRecord {
     pub txid: Hash,
     pub height: u64,
     pub exit_value: u64,
-    pub openings_digest: Hash,
-    pub nullifiers: [Hash; 2],
-    pub commitments: [Hash; 2],
-    pub openings: [ExitOpening; 2],
+    pub openings_digest: DigestV1,
+    pub nullifiers: [DigestV1; 2],
+    pub commitments: [DigestV1; 2],
+    pub openings: [ExitOpeningV1; 2],
 }
 
-/// Everything the wallet retains for one scanned canonical height.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScannedHeight {
     pub height: u64,
     pub block_id: Hash,
     pub parent_id: Hash,
-    /// `block_work(target)` of this header (zero for the genesis record).
     pub block_work: [u8; 32],
     pub cumulative_work: [u8; 32],
-    /// Number of leaves in the pool_v0 commitment tree after this block.
     pub commitment_count: u64,
-    /// Root of the pool_v0 commitment tree after this block.
-    pub commitment_root: Hash,
-    /// Leaves appended by this block in consensus order: activated coinbase
-    /// outputs first, then Normal outputs in transaction/output order.
-    pub commitments: Vec<Hash>,
-    /// Wallet-owned notes created in this block (Normal and CoinbaseV1).
-    pub created_notes: Vec<Hash>,
-    /// All CoinbaseV1 public outputs created at this height (genesis: empty).
+    pub commitment_root: DigestV1,
+    pub commitments: Vec<DigestV1>,
+    pub created_notes: Vec<DigestV1>,
     pub coinbase_outputs: Vec<CoinbasePublicOutput>,
     pub activations: Vec<ActivationEvent>,
-    /// All regular-transaction nullifiers spent in this block.
-    pub nullifiers: Vec<Hash>,
+    pub nullifiers: Vec<DigestV1>,
     pub txids: Vec<Hash>,
     pub exits: Vec<ExitRecord>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NoteOpening {
-    pub value: u64,
-    pub address: Hash,
-    pub rho: [u8; 32],
-    pub rcm: [u8; 32],
-}
-
-impl NoteOpening {
-    fn from_exit(opening: &ExitOpening) -> Self {
-        Self {
-            value: opening.value,
-            address: opening.address,
-            rho: opening.rho,
-            rcm: opening.rcm,
-        }
-    }
-
-    fn to_exit(self) -> ExitOpening {
-        ExitOpening {
-            value: self.value,
-            address: self.address,
-            rho: self.rho,
-            rcm: self.rcm,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DropReason {
-    pub kind: DropReasonKind,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropReasonKind {
-    InputSpentCanonical {
-        nullifier: Hash,
-        spent_height: u64,
-    },
-    InputNoteGone {
-        note: Hash,
-    },
-    InputNotActivated {
-        note: Hash,
-    },
+    ConflictConfirmedSpent { nullifier: DigestV1, spent_height: u64 },
+    InputNoteGone { note: DigestV1 },
+    InputNotActivated { note: DigestV1 },
     CancelledByWallet,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PendingStatus {
-    /// In flight; proof is bound to `anchor_root` at `anchor_height`.
     Pending,
-    /// A reorg or expiry invalidated the anchor/proof and no valid replacement
-    /// could be produced yet. The old proof is retained only as history and
-    /// must never be broadcast.
     NeedsReproof { at_height: u64 },
     Confirmed { height: u64, block_id: Hash },
     Dropped { at_height: u64, reason: DropReasonKind },
@@ -340,103 +257,51 @@ impl PendingStatus {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReservedInput {
-    pub note: Hash,
-    pub nullifier: Hash,
+pub struct PendingInputV1 {
+    pub is_dummy: bool,
+    pub note: DigestV1,
+    pub nullifier: DigestV1,
     pub value: u64,
+    pub pk: DigestV1,
+    pub rho: [u32; 4],
+    pub rcm: [u32; 4],
+    pub sk: [u32; 4],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingOutgoing {
     pub txid: Hash,
     pub kind: TxKind,
-    /// The exact current transaction (including the proof). When status is
-    /// `NeedsReproof` this is the stale transaction and must not be broadcast.
-    pub tx: Transaction,
-    pub anchor_root: Hash,
+    pub tx: BlockTransaction,
+    pub anchor_root: DigestV1,
     pub anchor_height: u64,
-    pub inputs: [ReservedInput; 2],
-    pub output_openings: [NoteOpening; 2],
+    pub inputs: [PendingInputV1; 2],
+    pub output_openings: [ExitOpeningV1; 2],
     pub fee: u64,
-    pub valid_until: u64,
     pub status: PendingStatus,
     pub created_at_height: u64,
-    /// Previous txids replaced by reproof, oldest first.
     pub lineage: Vec<Hash>,
     pub reproof_count: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WalletEvent {
-    BlockConnected {
-        height: u64,
-        block_id: Hash,
-    },
-    Reorg {
-        info: ReorgInfo,
-    },
-    NoteCreated {
-        commitment: Hash,
-        origin: NoteOrigin,
-        height: u64,
-        value: u64,
-    },
-    NoteOrphaned {
-        commitment: Hash,
-        created_height: u64,
-    },
-    NoteActivated {
-        created_height: u64,
-        at_height: u64,
-        commitments: [Hash; 2],
-    },
-    NullifierSpent {
-        nullifier: Hash,
-        height: u64,
-    },
-    NoteSpent {
-        commitment: Hash,
-        nullifier: Hash,
-        height: u64,
-    },
-    NoteRestored {
-        commitment: Hash,
-        nullifier: Hash,
-        orphaned_spend_height: u64,
-    },
-    ExitClaimed {
-        txid: Hash,
-        height: u64,
-        exit_value: u64,
-    },
-    PendingConfirmed {
-        txid: Hash,
-        height: u64,
-    },
-    PendingDropped {
-        txid: Hash,
-        at_height: u64,
-        reason: DropReasonKind,
-    },
-    PendingRequeued {
-        txid: Hash,
-        orphaned_at_height: u64,
-    },
-    PendingReproved {
-        old_txid: Hash,
-        new_txid: Hash,
-        anchor_root: Hash,
-        anchor_height: u64,
-    },
-    PendingNeedsReproof {
-        txid: Hash,
-        at_height: u64,
-        reason: String,
-    },
-    PendingCancelled {
-        txid: Hash,
-        at_height: u64,
-    },
+    BlockConnected { height: u64, block_id: Hash },
+    Reorg { info: ReorgInfo },
+    NoteCreated { commitment: DigestV1, origin: NoteOrigin, height: u64, value: u64 },
+    NoteOrphaned { commitment: DigestV1, created_height: u64 },
+    NoteActivated { created_height: u64, at_height: u64, commitments: Vec<DigestV1> },
+    NullifierSpent { nullifier: DigestV1, height: u64 },
+    NoteSpent { commitment: DigestV1, nullifier: DigestV1, height: u64 },
+    NoteRestored { commitment: DigestV1, nullifier: DigestV1, orphaned_spend_height: u64 },
+    ExitClaimed { txid: Hash, height: u64, exit_value: u64 },
+    PendingConfirmed { txid: Hash, height: u64 },
+    PendingDropped { txid: Hash, at_height: u64, reason: DropReasonKind },
+    ConflictConfirmedSpent { txid: Hash, nullifier: DigestV1, spent_height: u64 },
+    PendingRequeued { txid: Hash, orphaned_at_height: u64 },
+    PendingReproved { old_txid: Hash, new_txid: Hash, anchor_root: DigestV1, anchor_height: u64 },
+    PendingNeedsReproof { txid: Hash, at_height: u64, reason: String },
+    PendingCancelled { txid: Hash, at_height: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -445,115 +310,340 @@ pub struct ScanOutcome {
     pub height: u64,
     pub reorg: Option<ReorgInfo>,
     pub events: Vec<WalletEvent>,
-    /// True when this exact block was already canonical in the wallet.
     pub already_known: bool,
+    pub telemetry: ScanTelemetry,
 }
 
 // ---------------------------------------------------------------------------
-// Prover boundary and witness requests
+// Prover boundary
 // ---------------------------------------------------------------------------
 
-/// A fresh depth-32 membership witness against the wallet's current canonical
-/// commitment root. `root == path_root(g_pool0, note, leaf_index, path)`.
-pub type SpendWitness = TxWitnessInput;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxWitnessInputV1 {
+    pub is_dummy: bool,
+    pub note: DigestV1,
+    pub value: u64,
+    pub pk: DigestV1,
+    pub rho: [u32; 4],
+    pub rcm: [u32; 4],
+    pub sk: [u32; 4],
+    pub nullifier: DigestV1,
+    pub leaf_index: Option<u64>,
+    pub path: [DigestV1; 32],
+    pub root: DigestV1,
+}
+
+pub type SpendWitnessV1 = TxWitnessInputV1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TxWitnessInput {
-    pub note: Hash,
+pub struct TxOutputSpecV1 {
     pub value: u64,
-    pub address: Hash,
-    pub address_index: u32,
-    pub rho: [u8; 32],
-    pub rcm: [u8; 32],
-    pub nullifier: Hash,
-    pub leaf_index: u64,
-    pub path: [Hash; 32],
-    pub root: Hash,
+    pub pk: DigestV1,
+    pub rho: [u32; 4],
+    pub rcm: [u32; 4],
+    pub commitment: DigestV1,
+    pub ciphertext: [u8; CT_V1_LEN],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TxOutputSpec {
-    pub value: u64,
-    pub address: Hash,
-    pub rho: [u8; 32],
-    pub rcm: [u8; 32],
-    pub commitment: Hash,
-    pub ciphertext: [u8; CIPHERTEXT_LEN],
-}
-
-/// Complete local witness request. `TxProver` is a boundary: production builds
-/// call the real shielded prover, while tests may evaluate the same witness
-/// relation natively without r0vm. The wallet never uses a proving backend.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TxProveRequest {
-    pub g_pool0: Hash,
+pub struct TxProveRequestV1 {
+    pub g_chain: Hash,
+    pub g_pool1: DigestV1,
     pub kind: TxKind,
-    pub anchor_root: Hash,
+    pub anchor_root: DigestV1,
     pub anchor_height: u64,
-    pub valid_until: u64,
     pub fee: u64,
-    pub inputs: [TxWitnessInput; 2],
-    pub outputs: [TxOutputSpec; 2],
+    pub inputs: [TxWitnessInputV1; 2],
+    pub outputs: [TxOutputSpecV1; 2],
 }
 
 pub trait TxProver {
-    /// Produce a transaction whose proof is bound to the exact anchor and
-    /// witness in `request`. Implementations MUST NOT return a proof for an
-    /// older statement when `anchor_root` was refreshed.
-    fn prove(&self, request: &TxProveRequest) -> Result<Transaction, PowWalletError>;
+    fn prove(&self, request: &TxProveRequestV1) -> Result<BlockTransaction, PowWalletError>;
 }
 
-/// Caller-supplied recipient and value for a Normal output. Fresh rho/rcm and
-/// ML-KEM ciphertext encryption are generated by the wallet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpendInputV1 {
+    Note(DigestV1),
+    Dummy,
+}
+
 #[derive(Clone, Debug)]
-pub struct NormalOutput {
+pub struct NormalOutputV1 {
     pub recipient: AddressBundle,
     pub value: u64,
 }
 
-// ---------------------------------------------------------------------------
-// Persisted state (private)
-// ---------------------------------------------------------------------------
+pub fn statement_and_witness_v1(
+    request: &TxProveRequestV1,
+) -> Result<(StatementV1, WitnessV1), PowWalletError> {
+    let g_field = digest_to_field_v1(&request.g_pool1)?;
+    let anchor_root = digest_to_field_v1(&request.anchor_root)?;
+    let mut nf = [[Val::ZERO; 12]; 2];
+    let mut cm_out = [[Val::ZERO; 12]; 2];
+    for index in 0..2 {
+        nf[index] = digest_to_field_v1(&request.inputs[index].nullifier)?;
+        cm_out[index] = digest_to_field_v1(&request.outputs[index].commitment)?;
+    }
+    let ct_digest = ct_binding_digest_v1(
+        &request.g_pool1,
+        &request.outputs[0].ciphertext,
+        &request.outputs[1].ciphertext,
+    )
+    .map_err(|error| PowWalletError::InvalidBlock(format!("ct digest: {error}")))?;
+    let ct_binding_digest = digest_to_field_v1(&ct_digest)?;
+    let statement = StatementV1 {
+        g_pool1: g_field,
+        anchor_root,
+        nf,
+        cm_out,
+        fee: request.fee,
+        ct_binding_digest,
+    };
+    statement
+        .validate()
+        .map_err(|error| PowWalletError::InvalidSpend(format!("statement: {error}")))?;
 
-#[derive(Clone, Debug)]
-struct WalletState {
-    chain_id: Hash,
-    g_pool0: Hash,
-    normal_confirmations: u64,
-    scanned: BTreeMap<u64, ScannedHeight>,
-    notes: BTreeMap<Hash, WalletNote>,
-    nullifier_spends: BTreeMap<Hash, u64>,
-    commitment_log: Vec<Hash>,
-    outgoing: BTreeMap<Hash, PendingOutgoing>,
-    last_common_ancestor: Option<Checkpoint>,
-}
-
-impl WalletState {
-    fn new(chain_id: Hash, g_pool0: Hash, normal_confirmations: u64) -> Self {
-        Self {
-            chain_id,
-            g_pool0,
-            normal_confirmations,
-            scanned: BTreeMap::new(),
-            notes: BTreeMap::new(),
-            nullifier_spends: BTreeMap::new(),
-            commitment_log: Vec::new(),
-            outgoing: BTreeMap::new(),
-            last_common_ancestor: None,
+    let mut sk = [[Val::ZERO; 4]; 2];
+    let mut rho_in = [[Val::ZERO; 4]; 2];
+    let mut rcm_in = [[Val::ZERO; 4]; 2];
+    let mut pk_in = [[Val::ZERO; 12]; 2];
+    let mut v_in = [[Val::ZERO; 4]; 2];
+    let mut is_dummy = [Val::ZERO; 2];
+    let mut pos_bits = [[Val::ZERO; 32]; 2];
+    let mut siblings = [[[Val::ZERO; 12]; 32]; 2];
+    for index in 0..2 {
+        let input = &request.inputs[index];
+        sk[index] = words_to_field_v1(&input.sk)?;
+        rho_in[index] = words_to_field_v1(&input.rho)?;
+        rcm_in[index] = words_to_field_v1(&input.rcm)?;
+        pk_in[index] = digest_to_field_v1(&input.pk)?;
+        v_in[index] = value_limbs_v1(input.value);
+        is_dummy[index] = Val::new(if input.is_dummy { 1 } else { 0 });
+        if !input.is_dummy {
+            let leaf_index = input
+                .leaf_index
+                .ok_or_else(|| PowWalletError::InvalidSpend("real input missing leaf index".into()))?;
+            for level in 0..32usize {
+                pos_bits[index][level] =
+                    Val::new(if ((leaf_index >> level) & 1) != 0 { 1 } else { 0 });
+                siblings[index][level] = digest_to_field_v1(&input.path[level])?;
+            }
         }
     }
-
-    fn tip_height(&self) -> Option<u64> {
-        self.scanned.keys().next_back().copied()
+    let mut pk_out = [[Val::ZERO; 12]; 2];
+    let mut rho_out = [[Val::ZERO; 4]; 2];
+    let mut rcm_out = [[Val::ZERO; 4]; 2];
+    let mut v_out = [[Val::ZERO; 4]; 2];
+    for index in 0..2 {
+        let output = &request.outputs[index];
+        pk_out[index] = digest_to_field_v1(&output.pk)?;
+        rho_out[index] = words_to_field_v1(&output.rho)?;
+        rcm_out[index] = words_to_field_v1(&output.rcm)?;
+        v_out[index] = value_limbs_v1(output.value);
     }
+    let witness = WitnessV1 {
+        g_chain: request.g_chain,
+        sk,
+        rho_in: [rho_in[0], rho_in[1]],
+        rcm_in,
+        pk_in,
+        v_in,
+        is_dummy,
+        pos_bits,
+        siblings,
+        pk_out,
+        rho_out,
+        rcm_out,
+        v_out,
+        fee: value_limbs_v1(request.fee),
+        ct: [
+            request.outputs[0].ciphertext.to_vec(),
+            request.outputs[1].ciphertext.to_vec(),
+        ],
+    };
+    Ok((statement, witness))
+}
 
-    fn tip_record(&self) -> Option<&ScannedHeight> {
-        self.tip_height().and_then(|h| self.scanned.get(&h))
+fn exit_openings_from_request(request: &TxProveRequestV1) -> [ExitOpeningV1; 2] {
+    std::array::from_fn(|index| ExitOpeningV1 {
+        value: request.outputs[index].value,
+        pk: request.outputs[index].pk,
+        rho: request.outputs[index].rho,
+        rcm: request.outputs[index].rcm,
+    })
+}
+
+/// Production wallet prover: directly calls the frozen Plonky3
+/// `prove_spend_v1`. Every call builds a fresh hiding proof; no mock path exists
+/// in default builds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RealSpendProverV1;
+
+impl TxProver for RealSpendProverV1 {
+    fn prove(&self, request: &TxProveRequestV1) -> Result<BlockTransaction, PowWalletError> {
+        let (statement, witness) = statement_and_witness_v1(request)?;
+        let proof = prove_spend_v1(&statement, &witness)
+            .map_err(|error| PowWalletError::Prover(error.to_string()))?;
+        let ct0 = request.outputs[0].ciphertext;
+        let ct1 = request.outputs[1].ciphertext;
+        let exit_openings = match request.kind {
+            TxKind::Normal => None,
+            TxKind::TurnstileExit => Some(exit_openings_from_request(request)),
+        };
+        Ok(BlockTransaction {
+            statement,
+            ct0,
+            ct1,
+            proof: proof.encode(),
+            exit_openings,
+        })
+    }
+}
+
+/// Test/fast prover gated behind `cfg(test)` or the non-default `test-utils`
+/// feature. It still validates the relation but produces a placeholder proof;
+/// storage's real verifier will reject it. Never compiled in production builds.
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FastMockSpendProverV1;
+
+#[cfg(any(test, feature = "test-utils"))]
+impl TxProver for FastMockSpendProverV1 {
+    fn prove(&self, request: &TxProveRequestV1) -> Result<BlockTransaction, PowWalletError> {
+        let (statement, witness) = statement_and_witness_v1(request)?;
+        gram_circuit_v1::native::relation_v1(&statement, &witness)
+            .map_err(|error| PowWalletError::Prover(format!("mock relation: {error}")))?;
+        let exit_openings = match request.kind {
+            TxKind::Normal => None,
+            TxKind::TurnstileExit => Some(exit_openings_from_request(request)),
+        };
+        Ok(BlockTransaction {
+            statement,
+            ct0: request.outputs[0].ciphertext,
+            ct1: request.outputs[1].ciphertext,
+            proof: b"wallet-test-mock-proof".to_vec(),
+            exit_openings,
+        })
     }
 }
 
 // ---------------------------------------------------------------------------
-// Small canonical binary codec for the durable snapshot
+// Poseidon1 depth-32 commitment tree
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct CommitmentTreeV1 {
+    g_field: [Val; 12],
+    zeros: [DigestV1; 33],
+    nodes: [BTreeMap<u64, DigestV1>; 33],
+    filled: u64,
+    root: DigestV1,
+}
+
+impl CommitmentTreeV1 {
+    fn new(g_pool1: &DigestV1) -> Result<Self, PowWalletError> {
+        Ok(Self {
+            g_field: digest_to_field_v1(g_pool1)?,
+            zeros: commitment_empty_roots(g_pool1),
+            nodes: std::array::from_fn(|_| BTreeMap::new()),
+            filled: 0,
+            root: commitment_empty_roots(g_pool1)[32],
+        })
+    }
+
+    fn len(&self) -> u64 {
+        self.filled
+    }
+
+    fn root(&self) -> DigestV1 {
+        self.root
+    }
+
+    fn append(&mut self, commitment: &DigestV1) -> Result<(u64, DigestV1), PowWalletError> {
+        if self.filled >= (1u64 << 32) {
+            return Err(PowWalletError::InvalidBlock("commitment tree full".into()));
+        }
+        let index = self.filled;
+        let mut current = field_to_digest_v1(&hash_leaf_v1(
+            &self.g_field,
+            &digest_to_field_v1(commitment)?,
+        ));
+        self.nodes[0].insert(index, current);
+        for level in 0..32usize {
+            let sibling_index = (index >> level) ^ 1;
+            let sibling = self.nodes[level]
+                .get(&sibling_index)
+                .copied()
+                .unwrap_or(self.zeros[level]);
+            let (left, right) = if ((index >> level) & 1) == 0 {
+                (current, sibling)
+            } else {
+                (sibling, current)
+            };
+            current = field_to_digest_v1(&hash_node_v1(
+                &self.g_field,
+                level as u32,
+                &digest_to_field_v1(&left)?,
+                &digest_to_field_v1(&right)?,
+            ));
+            self.nodes[level + 1].insert(index >> (level + 1), current);
+        }
+        self.filled += 1;
+        self.root = current;
+        Ok((index, current))
+    }
+
+    fn path(&self, index: u64) -> Result<[DigestV1; 32], PowWalletError> {
+        if index >= self.filled {
+            return Err(corrupt("commitment path index out of range"));
+        }
+        let mut path = [[0u32; 12]; 32];
+        for level in 0..32usize {
+            let sibling_index = (index >> level) ^ 1;
+            path[level] = self.nodes[level]
+                .get(&sibling_index)
+                .copied()
+                .unwrap_or(self.zeros[level]);
+        }
+        Ok(path)
+    }
+}
+
+fn rebuild_tree(state: &WalletState) -> Result<CommitmentTreeV1, PowWalletError> {
+    let mut tree = CommitmentTreeV1::new(&state.g_pool1)?;
+    for commitment in &state.commitment_log {
+        tree.append(commitment)?;
+    }
+    if let Some(tip) = state.tip_height() {
+        let record = state
+            .scanned
+            .get(&tip)
+            .ok_or_else(|| corrupt("tip record missing"))?;
+        if record.commitment_count != state.commitment_log.len() as u64
+            || record.commitment_root != tree.root()
+        {
+            return Err(corrupt("commitment log does not match the scanned tip root/count"));
+        }
+        for (index, (height, record)) in state.scanned.iter().enumerate() {
+            if *height != index as u64 {
+                return Err(corrupt("scanned heights are not a contiguous genesis-based prefix"));
+            }
+            if *height > 0 {
+                let parent = state
+                    .scanned
+                    .get(&(*height - 1))
+                    .ok_or_else(|| corrupt("scanned parent link missing"))?;
+                if parent.block_id != record.parent_id {
+                    return Err(corrupt("scanned parent link mismatch"));
+                }
+            }
+        }
+    }
+    Ok(tree)
+}
+
+// ---------------------------------------------------------------------------
+// Durable snapshot codec
 // ---------------------------------------------------------------------------
 
 struct Writer {
@@ -564,36 +654,22 @@ impl Writer {
     fn new() -> Self {
         Self { bytes: Vec::new() }
     }
-
     fn u8(&mut self, value: u8) {
         self.bytes.push(value);
     }
-
     fn u32(&mut self, value: u32) {
         self.bytes.extend_from_slice(&value.to_le_bytes());
     }
-
     fn u64(&mut self, value: u64) {
         self.bytes.extend_from_slice(&value.to_le_bytes());
     }
-
     fn raw(&mut self, value: &[u8]) {
         self.bytes.extend_from_slice(value);
     }
-
-    fn fixed<const N: usize>(&mut self, value: &[u8; N]) {
-        self.raw(value);
-    }
-
-    fn hash(&mut self, value: &Hash) {
-        self.fixed(value);
-    }
-
     fn bytes(&mut self, value: &[u8]) {
         self.u32(value.len() as u32);
         self.raw(value);
     }
-
     fn opt<T: Encode>(&mut self, value: &Option<T>) {
         match value {
             None => self.u8(0),
@@ -603,14 +679,12 @@ impl Writer {
             }
         }
     }
-
     fn vec<T: Encode>(&mut self, values: &[T]) {
         self.u32(values.len() as u32);
         for value in values {
             value.encode(self);
         }
     }
-
     fn map<K: Encode, V: Encode>(&mut self, values: &BTreeMap<K, V>) {
         self.u32(values.len() as u32);
         for (key, value) in values {
@@ -629,11 +703,9 @@ impl<'a> Reader<'a> {
     fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, at: 0 }
     }
-
     fn remaining(&self) -> usize {
         self.bytes.len().saturating_sub(self.at)
     }
-
     fn take(&mut self, len: usize) -> Result<&'a [u8], PowWalletError> {
         let end = self
             .at
@@ -646,30 +718,18 @@ impl<'a> Reader<'a> {
         self.at = end;
         Ok(out)
     }
-
     fn u8(&mut self) -> Result<u8, PowWalletError> {
         Ok(self.take(1)?[0])
     }
-
     fn u32(&mut self) -> Result<u32, PowWalletError> {
-        let bytes = self.take(4)?;
-        Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
-
     fn u64(&mut self) -> Result<u64, PowWalletError> {
-        let bytes = self.take(8)?;
-        Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
-
     fn fixed<const N: usize>(&mut self) -> Result<[u8; N], PowWalletError> {
-        let bytes = self.take(N)?;
-        Ok(bytes.try_into().unwrap())
+        Ok(self.take(N)?.try_into().unwrap())
     }
-
-    fn hash(&mut self) -> Result<Hash, PowWalletError> {
-        self.fixed::<64>()
-    }
-
     fn bytes(&mut self) -> Result<Vec<u8>, PowWalletError> {
         let len = self.u32()? as usize;
         if len > self.remaining() {
@@ -677,7 +737,6 @@ impl<'a> Reader<'a> {
         }
         Ok(self.take(len)?.to_vec())
     }
-
     fn count(&mut self) -> Result<usize, PowWalletError> {
         let count = self.u32()? as usize;
         if count > 10_000_000 {
@@ -685,7 +744,6 @@ impl<'a> Reader<'a> {
         }
         Ok(count)
     }
-
     fn opt<T: Decode>(&mut self) -> Result<Option<T>, PowWalletError> {
         match self.u8()? {
             0 => Ok(None),
@@ -693,7 +751,6 @@ impl<'a> Reader<'a> {
             _ => Err(corrupt("invalid option tag")),
         }
     }
-
     fn vec<T: Decode>(&mut self) -> Result<Vec<T>, PowWalletError> {
         let count = self.count()?;
         let mut out = Vec::with_capacity(count.min(4096));
@@ -702,7 +759,6 @@ impl<'a> Reader<'a> {
         }
         Ok(out)
     }
-
     fn map<K: Decode + Ord, V: Decode>(&mut self) -> Result<BTreeMap<K, V>, PowWalletError> {
         let count = self.count()?;
         let mut out = BTreeMap::new();
@@ -715,7 +771,6 @@ impl<'a> Reader<'a> {
         }
         Ok(out)
     }
-
     fn finish(&self) -> Result<(), PowWalletError> {
         if self.at == self.bytes.len() {
             Ok(())
@@ -728,23 +783,19 @@ impl<'a> Reader<'a> {
 trait Encode {
     fn encode(&self, w: &mut Writer);
 }
-
 trait Decode: Sized {
     fn decode(r: &mut Reader<'_>) -> Result<Self, PowWalletError>;
 }
-
-macro_rules! impl_codec_u8 {
-    ($($ty:ty),* $(,)?) => { $(
-        impl Encode for $ty {
-            fn encode(&self, w: &mut Writer) { w.u8(*self); }
-        }
-        impl Decode for $ty {
-            fn decode(r: &mut Reader<'_>) -> Result<Self, PowWalletError> { r.u8() }
-        }
-    )* };
+impl Encode for u8 {
+    fn encode(&self, w: &mut Writer) {
+        w.u8(*self);
+    }
 }
-impl_codec_u8!(u8);
-
+impl Decode for u8 {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, PowWalletError> {
+        r.u8()
+    }
+}
 impl Encode for u32 {
     fn encode(&self, w: &mut Writer) {
         w.u32(*self);
@@ -798,21 +849,26 @@ impl<T: Decode, const N: usize> Decode for [T; N] {
         for _ in 0..N {
             values.push(T::decode(r)?);
         }
-        values
-            .try_into()
-            .map_err(|_| corrupt("fixed array length mismatch"))
+        values.try_into().map_err(|_| corrupt("fixed array length mismatch"))
     }
+}
+
+fn decode_digest(r: &mut Reader<'_>) -> Result<DigestV1, PowWalletError> {
+    let digest = <DigestV1 as Decode>::decode(r)?;
+    if digest.iter().any(|word| *word >= gram_pow::KOALA_BEAR_MODULUS) {
+        return Err(corrupt("non-canonical digest word in snapshot"));
+    }
+    Ok(digest)
 }
 
 impl Encode for WalletNote {
     fn encode(&self, w: &mut Writer) {
-        w.hash(&self.commitment);
-        w.hash(&self.nullifier);
+        w.hash_v1(&self.commitment);
+        w.hash_v1(&self.nullifier);
         w.u64(self.value);
-        w.hash(&self.address);
-        w.u32(self.address_index);
-        w.fixed(&self.rho);
-        w.fixed(&self.rcm);
+        w.hash_v1(&self.pk);
+        w.fixed4(&self.rho);
+        w.fixed4(&self.rcm);
         w.u64(self.created_height);
         w.u8(self.output_index);
         w.u8(self.origin.to_u8());
@@ -822,17 +878,16 @@ impl Encode for WalletNote {
 impl Decode for WalletNote {
     fn decode(r: &mut Reader<'_>) -> Result<Self, PowWalletError> {
         Ok(Self {
-            commitment: r.hash()?,
-            nullifier: r.hash()?,
+            commitment: decode_digest(r)?,
+            nullifier: decode_digest(r)?,
             value: r.u64()?,
-            address: r.hash()?,
-            address_index: r.u32()?,
-            rho: r.fixed::<32>()?,
-            rcm: r.fixed::<32>()?,
+            pk: decode_digest(r)?,
+            rho: r.fixed4()?,
+            rcm: r.fixed4()?,
             created_height: r.u64()?,
             output_index: r.u8()?,
             origin: NoteOrigin::from_u8(r.u8()?)?,
-            created_by_txid: r.hash()?,
+            created_by_txid: <Hash as Decode>::decode(r)?,
         })
     }
 }
@@ -840,25 +895,26 @@ impl Decode for WalletNote {
 impl Encode for CoinbasePublicOutput {
     fn encode(&self, w: &mut Writer) {
         w.u64(self.value);
-        w.hash(&self.address);
-        w.fixed(&self.rho);
-        w.fixed(&self.rcm);
-        w.hash(&self.commitment);
-        w.opt(&self.address_index);
-        w.hash(&self.ciphertext_hash);
+        w.hash_v1(&self.pk);
+        w.fixed4(&self.rho);
+        w.fixed4(&self.rcm);
+        w.hash_v1(&self.commitment);
+        w.u8(if self.owned { 1 } else { 0 });
     }
 }
 impl Decode for CoinbasePublicOutput {
     fn decode(r: &mut Reader<'_>) -> Result<Self, PowWalletError> {
-        Ok(Self {
-            value: r.u64()?,
-            address: r.hash()?,
-            rho: r.fixed::<32>()?,
-            rcm: r.fixed::<32>()?,
-            commitment: r.hash()?,
-            address_index: r.opt()?,
-            ciphertext_hash: r.hash()?,
-        })
+        let value = r.u64()?;
+        let pk = decode_digest(r)?;
+        let rho = r.fixed4()?;
+        let rcm = r.fixed4()?;
+        let commitment = decode_digest(r)?;
+        let owned = match r.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(corrupt("invalid owned flag")),
+        };
+        Ok(Self { value, pk, rho, rcm, commitment, owned })
     }
 }
 
@@ -866,8 +922,8 @@ impl Encode for ActivationEvent {
     fn encode(&self, w: &mut Writer) {
         w.u64(self.created_height);
         w.u64(self.at_height);
-        self.commitments.encode(w);
-        self.leaf_indices.encode(w);
+        w.vec(&self.commitments);
+        w.vec(&self.leaf_indices);
     }
 }
 impl Decode for ActivationEvent {
@@ -875,27 +931,27 @@ impl Decode for ActivationEvent {
         Ok(Self {
             created_height: r.u64()?,
             at_height: r.u64()?,
-            commitments: <[Hash; 2] as Decode>::decode(r)?,
-            leaf_indices: <[u64; 2] as Decode>::decode(r)?,
+            commitments: r.vec_digest()?,
+            leaf_indices: r.vec()?,
         })
     }
 }
 
-impl Encode for ExitOpening {
+impl Encode for ExitOpeningV1 {
     fn encode(&self, w: &mut Writer) {
         w.u64(self.value);
-        w.hash(&self.address);
-        w.fixed(&self.rho);
-        w.fixed(&self.rcm);
+        w.hash_v1(&self.pk);
+        w.fixed4(&self.rho);
+        w.fixed4(&self.rcm);
     }
 }
-impl Decode for ExitOpening {
+impl Decode for ExitOpeningV1 {
     fn decode(r: &mut Reader<'_>) -> Result<Self, PowWalletError> {
         Ok(Self {
             value: r.u64()?,
-            address: r.hash()?,
-            rho: r.fixed::<32>()?,
-            rcm: r.fixed::<32>()?,
+            pk: decode_digest(r)?,
+            rho: r.fixed4()?,
+            rcm: r.fixed4()?,
         })
     }
 }
@@ -905,22 +961,24 @@ impl Encode for ExitRecord {
         w.hash(&self.txid);
         w.u64(self.height);
         w.u64(self.exit_value);
-        w.hash(&self.openings_digest);
-        self.nullifiers.encode(w);
-        self.commitments.encode(w);
-        self.openings.encode(w);
+        w.hash_v1(&self.openings_digest);
+        w.hash_v1(&self.nullifiers[0]);
+        w.hash_v1(&self.nullifiers[1]);
+        w.hash_v1(&self.commitments[0]);
+        w.hash_v1(&self.commitments[1]);
+        w.encode_openings(&self.openings);
     }
 }
 impl Decode for ExitRecord {
     fn decode(r: &mut Reader<'_>) -> Result<Self, PowWalletError> {
         Ok(Self {
-            txid: r.hash()?,
+            txid: <Hash as Decode>::decode(r)?,
             height: r.u64()?,
             exit_value: r.u64()?,
-            openings_digest: r.hash()?,
-            nullifiers: <[Hash; 2] as Decode>::decode(r)?,
-            commitments: <[Hash; 2] as Decode>::decode(r)?,
-            openings: <[ExitOpening; 2] as Decode>::decode(r)?,
+            openings_digest: decode_digest(r)?,
+            nullifiers: [decode_digest(r)?, decode_digest(r)?],
+            commitments: [decode_digest(r)?, decode_digest(r)?],
+            openings: r.decode_openings()?,
         })
     }
 }
@@ -933,7 +991,7 @@ impl Encode for ScannedHeight {
         w.fixed(&self.block_work);
         w.fixed(&self.cumulative_work);
         w.u64(self.commitment_count);
-        w.hash(&self.commitment_root);
+        w.hash_v1(&self.commitment_root);
         w.vec(&self.commitments);
         w.vec(&self.created_notes);
         w.vec(&self.coinbase_outputs);
@@ -947,89 +1005,81 @@ impl Decode for ScannedHeight {
     fn decode(r: &mut Reader<'_>) -> Result<Self, PowWalletError> {
         Ok(Self {
             height: r.u64()?,
-            block_id: r.hash()?,
-            parent_id: r.hash()?,
+            block_id: <Hash as Decode>::decode(r)?,
+            parent_id: <Hash as Decode>::decode(r)?,
             block_work: r.fixed()?,
             cumulative_work: r.fixed()?,
             commitment_count: r.u64()?,
-            commitment_root: r.hash()?,
-            commitments: r.vec()?,
-            created_notes: r.vec()?,
+            commitment_root: decode_digest(r)?,
+            commitments: r.vec_digest()?,
+            created_notes: r.vec_digest()?,
             coinbase_outputs: r.vec()?,
             activations: r.vec()?,
-            nullifiers: r.vec()?,
+            nullifiers: r.vec_digest()?,
             txids: r.vec()?,
             exits: r.vec()?,
         })
     }
 }
 
-impl Encode for NoteOpening {
+impl Encode for PendingInputV1 {
     fn encode(&self, w: &mut Writer) {
+        w.u8(if self.is_dummy { 1 } else { 0 });
+        w.hash_v1(&self.note);
+        w.hash_v1(&self.nullifier);
         w.u64(self.value);
-        w.hash(&self.address);
-        w.fixed(&self.rho);
-        w.fixed(&self.rcm);
+        w.hash_v1(&self.pk);
+        w.fixed4(&self.rho);
+        w.fixed4(&self.rcm);
+        w.fixed4(&self.sk);
     }
 }
-impl Decode for NoteOpening {
+impl Decode for PendingInputV1 {
     fn decode(r: &mut Reader<'_>) -> Result<Self, PowWalletError> {
+        let is_dummy = match r.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(corrupt("invalid dummy flag")),
+        };
         Ok(Self {
+            is_dummy,
+            note: decode_digest(r)?,
+            nullifier: decode_digest(r)?,
             value: r.u64()?,
-            address: r.hash()?,
-            rho: r.fixed::<32>()?,
-            rcm: r.fixed::<32>()?,
-        })
-    }
-}
-
-impl Encode for ReservedInput {
-    fn encode(&self, w: &mut Writer) {
-        w.hash(&self.note);
-        w.hash(&self.nullifier);
-        w.u64(self.value);
-    }
-}
-impl Decode for ReservedInput {
-    fn decode(r: &mut Reader<'_>) -> Result<Self, PowWalletError> {
-        Ok(Self {
-            note: r.hash()?,
-            nullifier: r.hash()?,
-            value: r.u64()?,
+            pk: decode_digest(r)?,
+            rho: r.fixed4()?,
+            rcm: r.fixed4()?,
+            sk: r.fixed4()?,
         })
     }
 }
 
 fn encode_drop_reason(reason: &DropReasonKind, w: &mut Writer) {
     match reason {
-        DropReasonKind::InputSpentCanonical {
-            nullifier,
-            spent_height,
-        } => {
+        DropReasonKind::ConflictConfirmedSpent { nullifier, spent_height } => {
             w.u8(0);
-            w.hash(nullifier);
+            w.hash_v1(nullifier);
             w.u64(*spent_height);
         }
         DropReasonKind::InputNoteGone { note } => {
             w.u8(1);
-            w.hash(note);
+            w.hash_v1(note);
         }
         DropReasonKind::InputNotActivated { note } => {
             w.u8(2);
-            w.hash(note);
+            w.hash_v1(note);
         }
         DropReasonKind::CancelledByWallet => w.u8(3),
     }
 }
-
 fn decode_drop_reason(r: &mut Reader<'_>) -> Result<DropReasonKind, PowWalletError> {
     match r.u8()? {
-        0 => Ok(DropReasonKind::InputSpentCanonical {
-            nullifier: r.hash()?,
+        0 => Ok(DropReasonKind::ConflictConfirmedSpent {
+            nullifier: decode_digest(r)?,
             spent_height: r.u64()?,
         }),
-        1 => Ok(DropReasonKind::InputNoteGone { note: r.hash()? }),
-        2 => Ok(DropReasonKind::InputNotActivated { note: r.hash()? }),
+        1 => Ok(DropReasonKind::InputNoteGone { note: decode_digest(r)? }),
+        2 => Ok(DropReasonKind::InputNotActivated { note: decode_digest(r)? }),
         3 => Ok(DropReasonKind::CancelledByWallet),
         _ => Err(corrupt("unknown drop reason")),
     }
@@ -1060,12 +1110,10 @@ impl Decode for PendingStatus {
     fn decode(r: &mut Reader<'_>) -> Result<Self, PowWalletError> {
         match r.u8()? {
             0 => Ok(Self::Pending),
-            1 => Ok(Self::NeedsReproof {
-                at_height: r.u64()?,
-            }),
+            1 => Ok(Self::NeedsReproof { at_height: r.u64()? }),
             2 => Ok(Self::Confirmed {
                 height: r.u64()?,
-                block_id: r.hash()?,
+                block_id: <Hash as Decode>::decode(r)?,
             }),
             3 => Ok(Self::Dropped {
                 at_height: r.u64()?,
@@ -1076,18 +1124,6 @@ impl Decode for PendingStatus {
     }
 }
 
-impl Encode for Transaction {
-    fn encode(&self, w: &mut Writer) {
-        w.bytes(&self.encode());
-    }
-}
-impl Decode for Transaction {
-    fn decode(r: &mut Reader<'_>) -> Result<Self, PowWalletError> {
-        let bytes = r.bytes()?;
-        Transaction::decode(&bytes).map_err(|error| corrupt(format!("transaction: {error}")))
-    }
-}
-
 impl Encode for PendingOutgoing {
     fn encode(&self, w: &mut Writer) {
         w.hash(&self.txid);
@@ -1095,13 +1131,13 @@ impl Encode for PendingOutgoing {
             TxKind::Normal => 0,
             TxKind::TurnstileExit => 1,
         });
-        <Transaction as Encode>::encode(&self.tx, w);
-        w.hash(&self.anchor_root);
+        encode_transaction(&self.tx, w);
+        w.hash_v1(&self.anchor_root);
         w.u64(self.anchor_height);
-        self.inputs.encode(w);
-        self.output_openings.encode(w);
+        w.encode_pending_input(&self.inputs[0]);
+        w.encode_pending_input(&self.inputs[1]);
+        w.encode_openings(&self.output_openings);
         w.u64(self.fee);
-        w.u64(self.valid_until);
         self.status.encode(w);
         w.u64(self.created_at_height);
         w.vec(&self.lineage);
@@ -1110,23 +1146,22 @@ impl Encode for PendingOutgoing {
 }
 impl Decode for PendingOutgoing {
     fn decode(r: &mut Reader<'_>) -> Result<Self, PowWalletError> {
-        let txid = r.hash()?;
+        let txid = <Hash as Decode>::decode(r)?;
         let kind = match r.u8()? {
             0 => TxKind::Normal,
             1 => TxKind::TurnstileExit,
-            _ => return Err(corrupt("unknown outgoing transaction kind")),
+            _ => return Err(corrupt("unknown outgoing kind")),
         };
-        let tx = <Transaction as Decode>::decode(r)?;
+        let tx = decode_transaction(r)?;
         Ok(Self {
             txid,
             kind,
             tx,
-            anchor_root: r.hash()?,
+            anchor_root: decode_digest(r)?,
             anchor_height: r.u64()?,
-            inputs: <[ReservedInput; 2] as Decode>::decode(r)?,
-            output_openings: <[NoteOpening; 2] as Decode>::decode(r)?,
+            inputs: [r.decode_pending_input()?, r.decode_pending_input()?],
+            output_openings: r.decode_openings()?,
             fee: r.u64()?,
-            valid_until: r.u64()?,
             status: PendingStatus::decode(r)?,
             created_at_height: r.u64()?,
             lineage: r.vec()?,
@@ -1145,15 +1180,144 @@ impl Decode for Checkpoint {
     fn decode(r: &mut Reader<'_>) -> Result<Self, PowWalletError> {
         Ok(Self {
             height: r.u64()?,
-            block_id: r.hash()?,
+            block_id: <Hash as Decode>::decode(r)?,
         })
     }
 }
 
-impl Encode for WalletState {
-    fn encode(&self, w: &mut Writer) {
+fn encode_transaction(tx: &BlockTransaction, w: &mut Writer) {
+    let statement = tx.statement.to_bytes().expect("canonical statement in wallet");
+    w.raw(&statement);
+    w.raw(&tx.ct0);
+    w.raw(&tx.ct1);
+    w.bytes(&tx.proof);
+    w.opt(&tx.exit_openings);
+}
+fn decode_transaction(r: &mut Reader<'_>) -> Result<BlockTransaction, PowWalletError> {
+    let statement_bytes = r.take(gram_circuit_v1::STATEMENT_V1_BYTES)?;
+    let statement = StatementV1::from_bytes(statement_bytes)
+        .map_err(|error| corrupt(format!("statement: {error}")))?;
+    let ct0: [u8; CT_V1_LEN] = r.fixed()?;
+    let ct1: [u8; CT_V1_LEN] = r.fixed()?;
+    let proof = r.bytes()?;
+    let exit_openings: Option<[ExitOpeningV1; 2]> = r.opt()?;
+    Ok(BlockTransaction {
+        statement,
+        ct0,
+        ct1,
+        proof,
+        exit_openings,
+    })
+}
+
+trait ReaderExt {
+    fn fixed4(&mut self) -> Result<[u32; 4], PowWalletError>;
+    fn vec_digest(&mut self) -> Result<Vec<DigestV1>, PowWalletError>;
+    fn decode_openings(&mut self) -> Result<[ExitOpeningV1; 2], PowWalletError>;
+    fn decode_pending_input(&mut self) -> Result<PendingInputV1, PowWalletError>;
+}
+impl<'a> ReaderExt for Reader<'a> {
+    fn fixed4(&mut self) -> Result<[u32; 4], PowWalletError> {
+        let words = <[u32; 4] as Decode>::decode(self)?;
+        if words.iter().any(|word| *word >= gram_pow::KOALA_BEAR_MODULUS) {
+            return Err(corrupt("non-canonical words in snapshot"));
+        }
+        Ok(words)
+    }
+    fn vec_digest(&mut self) -> Result<Vec<DigestV1>, PowWalletError> {
+        let count = self.count()?;
+        let mut out = Vec::with_capacity(count.min(4096));
+        for _ in 0..count {
+            out.push(decode_digest(self)?);
+        }
+        Ok(out)
+    }
+    fn decode_openings(&mut self) -> Result<[ExitOpeningV1; 2], PowWalletError> {
+        Ok([
+            <ExitOpeningV1 as Decode>::decode(self)?,
+            <ExitOpeningV1 as Decode>::decode(self)?,
+        ])
+    }
+    fn decode_pending_input(&mut self) -> Result<PendingInputV1, PowWalletError> {
+        PendingInputV1::decode(self)
+    }
+}
+
+trait WriterExt {
+    fn hash(&mut self, value: &Hash);
+    fn hash_v1(&mut self, value: &DigestV1);
+    fn fixed(&mut self, value: &[u8]) ;
+    fn fixed4(&mut self, value: &[u32; 4]);
+    fn encode_openings(&mut self, openings: &[ExitOpeningV1; 2]);
+    fn encode_pending_input(&mut self, input: &PendingInputV1);
+}
+impl WriterExt for Writer {
+    fn hash(&mut self, value: &Hash) {
+        self.raw(value);
+    }
+    fn hash_v1(&mut self, value: &DigestV1) {
+        for word in value {
+            self.u32(*word);
+        }
+    }
+    fn fixed(&mut self, value: &[u8]) {
+        self.raw(value);
+    }
+    fn fixed4(&mut self, value: &[u32; 4]) {
+        for word in value {
+            self.u32(*word);
+        }
+    }
+    fn encode_openings(&mut self, openings: &[ExitOpeningV1; 2]) {
+        <ExitOpeningV1 as Encode>::encode(&openings[0], self);
+        <ExitOpeningV1 as Encode>::encode(&openings[1], self);
+    }
+    fn encode_pending_input(&mut self, input: &PendingInputV1) {
+        input.encode(self);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct WalletState {
+    chain_id: Hash,
+    g_pool1: DigestV1,
+    normal_confirmations: u64,
+    scanned: BTreeMap<u64, ScannedHeight>,
+    notes: BTreeMap<DigestV1, WalletNote>,
+    nullifier_spends: BTreeMap<DigestV1, u64>,
+    commitment_log: Vec<DigestV1>,
+    outgoing: BTreeMap<Hash, PendingOutgoing>,
+    last_common_ancestor: Option<Checkpoint>,
+}
+
+impl WalletState {
+    fn new(chain_id: Hash, g_pool1: DigestV1, normal_confirmations: u64) -> Self {
+        Self {
+            chain_id,
+            g_pool1,
+            normal_confirmations,
+            scanned: BTreeMap::new(),
+            notes: BTreeMap::new(),
+            nullifier_spends: BTreeMap::new(),
+            commitment_log: Vec::new(),
+            outgoing: BTreeMap::new(),
+            last_common_ancestor: None,
+        }
+    }
+    fn tip_height(&self) -> Option<u64> {
+        self.scanned.keys().next_back().copied()
+    }
+    fn tip_record(&self) -> Option<&ScannedHeight> {
+        self.tip_height().and_then(|height| self.scanned.get(&height))
+    }
+}
+
+impl WalletState {
+    fn encode_snapshot(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.raw(STATE_MAGIC);
         w.hash(&self.chain_id);
-        w.hash(&self.g_pool0);
+        w.hash_v1(&self.g_pool1);
         w.u64(self.normal_confirmations);
         w.map(&self.scanned);
         w.map(&self.notes);
@@ -1161,35 +1325,41 @@ impl Encode for WalletState {
         w.vec(&self.commitment_log);
         w.map(&self.outgoing);
         w.opt(&self.last_common_ancestor);
+        w.bytes
     }
-}
-
-impl WalletState {
     fn decode_snapshot(bytes: &[u8]) -> Result<Self, PowWalletError> {
         if !bytes.starts_with(STATE_MAGIC) {
             return Err(corrupt("wallet snapshot magic mismatch"));
         }
         let mut r = Reader::new(&bytes[STATE_MAGIC.len()..]);
         let state = Self {
-            chain_id: r.hash()?,
-            g_pool0: r.hash()?,
+            chain_id: <Hash as Decode>::decode(&mut r)?,
+            g_pool1: decode_digest(&mut r)?,
             normal_confirmations: r.u64()?,
             scanned: r.map()?,
             notes: r.map()?,
             nullifier_spends: r.map()?,
-            commitment_log: r.vec()?,
+            commitment_log: r.vec_digest()?,
             outgoing: r.map()?,
             last_common_ancestor: r.opt()?,
         };
         r.finish()?;
         Ok(state)
     }
+}
 
-    fn encode_snapshot(&self) -> Vec<u8> {
+// Implement Encode/Decode for WalletState fields by reusing helper functions.
+impl Encode for WalletState {
+    fn encode(&self, w: &mut Writer) {
+        w.raw(&self.encode_snapshot()[STATE_MAGIC.len()..]);
+    }
+}
+impl Decode for WalletState {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, PowWalletError> {
         let mut w = Writer::new();
         w.raw(STATE_MAGIC);
-        self.encode(&mut w);
-        w.bytes
+        w.raw(&r.bytes[r.at..]);
+        Self::decode_snapshot(&w.bytes)
     }
 }
 
@@ -1197,22 +1367,19 @@ impl WalletState {
 // PowWallet
 // ---------------------------------------------------------------------------
 
-/// Reorg-safe PoW wallet.  Constructors taking a path persist a full,
-/// checksum-free canonical snapshot in redb with `Durability::Immediate` after
-/// every accepted block/pending mutation.  In-memory constructors are useful
-/// for long property tests and callers that persist elsewhere.
 pub struct PowWallet {
     keys: WalletKeys,
     state: WalletState,
-    tree: NoteTree,
+    tree: CommitmentTreeV1,
     db: Option<Database>,
+    telemetry: ScanTelemetry,
 }
 
 impl fmt::Debug for PowWallet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PowWallet")
             .field("chain_id", &self.state.chain_id)
-            .field("g_pool0", &self.state.g_pool0)
+            .field("g_pool1", &self.state.g_pool1)
             .field("tip_height", &self.state.tip_height())
             .field("normal_confirmations", &self.state.normal_confirmations)
             .field("notes", &self.state.notes.len())
@@ -1222,36 +1389,67 @@ impl fmt::Debug for PowWallet {
     }
 }
 
+fn validate_threshold(value: u64) -> Result<(), PowWalletError> {
+    if value == 0 {
+        Err(PowWalletError::InvalidConfiguration(
+            "normal confirmation threshold must be at least one".into(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+fn validate_fee(fee: u64) -> Result<(), PowWalletError> {
+    if fee == 0 || fee > FEE_MAX {
+        Err(PowWalletError::InvalidSpend(format!("fee {fee} outside [1, 2^32-1]")))
+    } else {
+        Ok(())
+    }
+}
+fn persist<E: fmt::Display>(error: E) -> PowWalletError {
+    PowWalletError::Persistence(error.to_string())
+}
+
+fn read_db_snapshot(db: &Database) -> Result<Option<Vec<u8>>, PowWalletError> {
+    let read = db.begin_read().map_err(persist)?;
+    match read.open_table(WALLET_STATE_TABLE) {
+        Ok(table) => {
+            let value = table
+                .get(WALLET_STATE_KEY)
+                .map_err(persist)?
+                .map(|guard| guard.value().to_vec());
+            Ok(value)
+        }
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(error) => Err(persist(error)),
+    }
+}
+
 impl PowWallet {
-    /// In-memory wallet with the default six-confirmation threshold.
     pub fn new(chain_id: Hash, keys: WalletKeys) -> Result<Self, PowWalletError> {
         Self::with_confirmations(chain_id, keys, DEFAULT_NORMAL_CONFIRMATIONS)
     }
 
-    /// In-memory wallet with a configurable Normal spend threshold (>= 1).
-    /// Coinbase notes always require at least six confirmations on activation
-    /// and therefore use `max(6, normal_confirmations)`.
     pub fn with_confirmations(
         chain_id: Hash,
         keys: WalletKeys,
         normal_confirmations: u64,
     ) -> Result<Self, PowWalletError> {
-        let g_pool0 = pool_context(&chain_id, 0);
-        if keys.g != g_pool0 {
+        let g_pool1 = hash_pool_v1(&chain_id);
+        if keys.g_chain != chain_id || keys.g_pool1 != g_pool1 {
             return Err(PowWalletError::InvalidContext);
         }
         validate_threshold(normal_confirmations)?;
-        let state = WalletState::new(chain_id, g_pool0, normal_confirmations);
-        let tree = NoteTree::new(g_pool0);
+        let state = WalletState::new(chain_id, g_pool1, normal_confirmations);
+        let tree = CommitmentTreeV1::new(&g_pool1)?;
         Ok(Self {
             keys,
             state,
             tree,
             db: None,
+            telemetry: ScanTelemetry::default(),
         })
     }
 
-    /// Open or create a durable wallet at `path` (default threshold six).
     pub fn open(
         path: impl AsRef<Path>,
         chain_id: Hash,
@@ -1260,42 +1458,35 @@ impl PowWallet {
         Self::open_with_confirmations(path, chain_id, keys, DEFAULT_NORMAL_CONFIRMATIONS)
     }
 
-    /// Open or create a durable wallet. An existing snapshot keeps its stored
-    /// state; `normal_confirmations` becomes the active threshold.
     pub fn open_with_confirmations(
         path: impl AsRef<Path>,
         chain_id: Hash,
         keys: WalletKeys,
         normal_confirmations: u64,
     ) -> Result<Self, PowWalletError> {
-        let g_pool0 = pool_context(&chain_id, 0);
-        if keys.g != g_pool0 {
+        let g_pool1 = hash_pool_v1(&chain_id);
+        if keys.g_chain != chain_id || keys.g_pool1 != g_pool1 {
             return Err(PowWalletError::InvalidContext);
         }
         validate_threshold(normal_confirmations)?;
         let db = Database::create(path).map_err(persist)?;
         let existing = read_db_snapshot(&db)?;
-        let (mut state, fresh) = match existing {
-            Some(bytes) => (WalletState::decode_snapshot(&bytes)?, false),
-            None => (
-                WalletState::new(chain_id, g_pool0, normal_confirmations),
-                true,
-            ),
+        let mut state = match existing {
+            Some(bytes) => WalletState::decode_snapshot(&bytes)?,
+            None => WalletState::new(chain_id, g_pool1, normal_confirmations),
         };
-        if state.chain_id != chain_id || state.g_pool0 != g_pool0 {
+        if state.chain_id != chain_id || state.g_pool1 != g_pool1 {
             return Err(corrupt("wallet snapshot is bound to a different chain"));
         }
-        if !fresh {
-            state.normal_confirmations = normal_confirmations;
-        }
+        state.normal_confirmations = normal_confirmations;
         let tree = rebuild_tree(&state)?;
         let wallet = Self {
             keys,
             state,
             tree,
             db: Some(db),
+            telemetry: ScanTelemetry::default(),
         };
-        let _ = fresh;
         wallet.persist()?;
         Ok(wallet)
     }
@@ -1320,54 +1511,47 @@ impl PowWallet {
     pub fn chain_id(&self) -> Hash {
         self.state.chain_id
     }
-
-    pub fn g_pool0(&self) -> Hash {
-        self.state.g_pool0
+    pub fn g_pool1(&self) -> DigestV1 {
+        self.state.g_pool1
     }
-
     pub fn keys(&self) -> &WalletKeys {
         &self.keys
     }
-
     pub fn normal_confirmations(&self) -> u64 {
         self.state.normal_confirmations
     }
-
-    /// Adjust the Normal confirmation threshold (>= 1) and persist it.
     pub fn set_normal_confirmations(&mut self, value: u64) -> Result<(), PowWalletError> {
         validate_threshold(value)?;
         self.state.normal_confirmations = value;
         self.persist()
     }
-
+    pub fn scan_telemetry(&self) -> ScanTelemetry {
+        self.telemetry
+    }
+    pub fn reset_scan_telemetry(&mut self) {
+        self.telemetry = ScanTelemetry::default();
+    }
     pub fn tip_height(&self) -> Option<u64> {
         self.state.tip_height()
     }
-
     pub fn tip_block_id(&self) -> Option<Hash> {
         self.state.tip_record().map(|record| record.block_id)
     }
-
     pub fn last_common_ancestor(&self) -> Option<Checkpoint> {
         self.state.last_common_ancestor
     }
-
     pub fn scanned_height(&self, height: u64) -> Option<&ScannedHeight> {
         self.state.scanned.get(&height)
     }
-
     pub fn scanned_heights(&self) -> impl Iterator<Item = (u64, &ScannedHeight)> {
         self.state.scanned.iter().map(|(height, record)| (*height, record))
     }
-
-    pub fn note(&self, commitment: &Hash) -> Option<&WalletNote> {
+    pub fn note(&self, commitment: &DigestV1) -> Option<&WalletNote> {
         self.state.notes.get(commitment)
     }
-
     pub fn notes(&self) -> impl Iterator<Item = &WalletNote> {
         self.state.notes.values()
     }
-
     pub fn exit_record(&self, txid: &Hash) -> Option<&ExitRecord> {
         self.state
             .scanned
@@ -1375,64 +1559,51 @@ impl PowWallet {
             .flat_map(|record| record.exits.iter())
             .find(|record| record.txid == *txid)
     }
-
     pub fn exit_records(&self) -> impl Iterator<Item = &ExitRecord> {
-        self.state
-            .scanned
-            .values()
-            .flat_map(|record| record.exits.iter())
+        self.state.scanned.values().flat_map(|record| record.exits.iter())
     }
-
-    /// Complete canonical pool_v0 commitment log (all leaves, not just ours).
-    pub fn commitment_log(&self) -> &[Hash] {
+    pub fn commitment_log(&self) -> &[DigestV1] {
         &self.state.commitment_log
     }
-
-    pub fn commitment_root(&self) -> Hash {
+    pub fn commitment_root(&self) -> DigestV1 {
         self.tree.root()
     }
-
-    pub fn commitment_path(&self, index: u64) -> Option<[Hash; 32]> {
+    pub fn commitment_path(&self, index: u64) -> Option<[DigestV1; 32]> {
         if index >= self.tree.len() {
             return None;
         }
         self.tree.path(index).ok()
     }
-
-    pub fn commitment_root_at(&self, height: u64) -> Option<Hash> {
-        self.state.scanned.get(&height).map(|r| r.commitment_root)
+    pub fn commitment_root_at(&self, height: u64) -> Option<DigestV1> {
+        self.state.scanned.get(&height).map(|record| record.commitment_root)
     }
-
-    /// `tip_h - block_h + 1`; zero for a future or orphan height.
     pub fn confirmations(&self, block_height: u64) -> u64 {
         match self.state.tip_height() {
             Some(tip) if block_height <= tip => tip - block_height + 1,
             _ => 0,
         }
     }
-
-    fn find_leaf(&self, commitment: &Hash) -> Option<u64> {
+    fn find_leaf(&self, commitment: &DigestV1) -> Option<u64> {
         self.state
             .commitment_log
             .iter()
             .position(|leaf| leaf == commitment)
             .map(|index| index as u64)
     }
-
-    fn reservation_for(&self, commitment: &Hash) -> Option<Hash> {
+    fn reservation_for(&self, commitment: &DigestV1) -> Option<Hash> {
         for (txid, outgoing) in &self.state.outgoing {
             if outgoing.status.reserves()
-                && outgoing.inputs.iter().any(|input| input.note == *commitment)
+                && outgoing
+                    .inputs
+                    .iter()
+                    .any(|input| !input.is_dummy && input.note == *commitment)
             {
                 return Some(*txid);
             }
         }
         None
     }
-
-    /// Strict wallet status. Notes exist only while their creation block is on
-    /// the canonical chain, so there is no "orphan" status remaining here.
-    pub fn note_status(&self, commitment: &Hash) -> Option<NoteStatus> {
+    pub fn note_status(&self, commitment: &DigestV1) -> Option<NoteStatus> {
         let note = self.state.notes.get(commitment)?;
         if let Some(&spend_height) = self.state.nullifier_spends.get(&note.nullifier) {
             return Some(NoteStatus::Spent {
@@ -1474,13 +1645,10 @@ impl PowWallet {
         }
         Some(NoteStatus::Spendable)
     }
-
     pub fn balances(&self) -> WalletBalances {
         let mut balances = WalletBalances::default();
         for (commitment, note) in &self.state.notes {
-            let Some(status) = self.note_status(commitment) else {
-                continue;
-            };
+            let Some(status) = self.note_status(commitment) else { continue };
             let value = note.value as u128;
             match status {
                 NoteStatus::Spent { .. } => {}
@@ -1506,59 +1674,46 @@ impl PowWallet {
         }
         balances
     }
-
     pub fn total_balance(&self) -> u128 {
         self.balances().total
     }
-
-    /// Strictly spendable and unreserved balance.
     pub fn spendable_balance(&self) -> u128 {
         self.balances().spendable
     }
-
     pub fn mature_balance(&self) -> u128 {
         self.balances().mature
     }
-
     pub fn immature_balance(&self) -> u128 {
         self.balances().immature
     }
-
     pub fn unconfirmed_balance(&self) -> u128 {
         self.balances().unconfirmed
     }
-
     pub fn reserved_balance(&self) -> u128 {
         self.balances().reserved
     }
-
-    pub fn spendable_notes(&self) -> Vec<Hash> {
+    pub fn spendable_notes(&self) -> Vec<DigestV1> {
         self.state
             .notes
             .keys()
-            .filter(|commitment| {
-                matches!(self.note_status(commitment), Some(NoteStatus::Spendable))
-            })
+            .filter(|commitment| matches!(self.note_status(commitment), Some(NoteStatus::Spendable)))
             .copied()
             .collect()
     }
-
     pub fn pending(&self, txid: &Hash) -> Option<&PendingOutgoing> {
         self.state.outgoing.get(txid)
     }
-
     pub fn pending_outgoings(&self) -> impl Iterator<Item = &PendingOutgoing> {
         self.state.outgoing.values()
     }
-
-    pub fn pending_for_note(&self, commitment: &Hash) -> Option<Hash> {
+    pub fn pending_for_note(&self, commitment: &DigestV1) -> Option<Hash> {
         self.reservation_for(commitment)
     }
 
-    /// Build a depth-32 witness from the wallet's complete canonical log. This
-    /// does not impose confirmation policy, but does require that the note is
-    /// canonical and (for coinbase notes) has activated into the leaf set.
-    pub fn witness_for_note(&self, commitment: &Hash) -> Result<SpendWitness, PowWalletError> {
+    pub fn witness_for_note(
+        &self,
+        commitment: &DigestV1,
+    ) -> Result<SpendWitnessV1, PowWalletError> {
         let note = self
             .state
             .notes
@@ -1568,14 +1723,14 @@ impl PowWallet {
             .find_leaf(commitment)
             .ok_or(PowWalletError::NoteNotSpendable(*commitment))?;
         if leaf_index > u32::MAX as u64 {
-            return Err(corrupt("commitment leaf index exceeds the depth-32 path API"));
+            return Err(corrupt("commitment leaf index exceeds depth-32 path API"));
         }
         let path = self
             .tree
             .path(leaf_index)
             .map_err(|_| PowWalletError::NoteNotSpendable(*commitment))?;
         let root = self.tree.root();
-        if path_root(&self.state.g_pool0, commitment, leaf_index as u32, &path) != root {
+        if crate::path_root_v1(&self.state.g_pool1, commitment, leaf_index as u32, &path)? != root {
             return Err(corrupt("commitment log witness does not reproduce its root"));
         }
         if let Some(record) = self.state.tip_record() {
@@ -1583,29 +1738,28 @@ impl PowWallet {
                 return Err(corrupt("commitment log and scanned tip summary diverged"));
             }
         }
-        let _anchor_height = self.state.tip_height().ok_or(PowWalletError::NoTip)?;
-        Ok(TxWitnessInput {
+        let tip = self.state.tip_height().ok_or(PowWalletError::NoTip)?;
+        let _ = tip;
+        Ok(TxWitnessInputV1 {
+            is_dummy: false,
             note: note.commitment,
             value: note.value,
-            address: note.address,
-            address_index: note.address_index,
+            pk: note.pk,
             rho: note.rho,
             rcm: note.rcm,
+            sk: self.keys.sk,
             nullifier: note.nullifier,
-            leaf_index,
+            leaf_index: Some(leaf_index),
             path,
             root,
         })
     }
-
-    /// A strictly spendable, unreserved witness for immediate transaction
-    /// construction.
-    pub fn spendable_witness(&self, commitment: &Hash) -> Result<SpendWitness, PowWalletError> {
+    pub fn spendable_witness(
+        &self,
+        commitment: &DigestV1,
+    ) -> Result<SpendWitnessV1, PowWalletError> {
         match self.note_status(commitment) {
             Some(NoteStatus::Spendable) => self.witness_for_note(commitment),
-            Some(NoteStatus::Reserved { .. }) => {
-                Err(PowWalletError::NoteNotSpendable(*commitment))
-            }
             Some(_) => Err(PowWalletError::NoteNotSpendable(*commitment)),
             None => Err(PowWalletError::NoteNotFound(*commitment)),
         }
@@ -1613,10 +1767,6 @@ impl PowWallet {
 
     // -- scanning / rollback ------------------------------------------------
 
-    /// Scan a canonical block. If its parent is an earlier scanned height the
-    /// wallet automatically rolls back to the common ancestor, removes orphan
-    /// state, revalidates pending spends and (if required) asks `prover` for a
-    /// replacement transaction before appending this block.
     pub fn scan_block(
         &mut self,
         block: &BlockBody,
@@ -1632,6 +1782,7 @@ impl PowWallet {
                     reorg: None,
                     events: Vec::new(),
                     already_known: true,
+                    telemetry: ScanTelemetry::default(),
                 });
             }
         }
@@ -1642,12 +1793,9 @@ impl PowWallet {
         }
         let mut events = Vec::new();
         let mut reorg = None;
-
         if height == 0 {
             if block.header.parent_block_id != [0u8; 64] {
-                return Err(PowWalletError::InvalidBlock(
-                    "genesis parent must be all zero".into(),
-                ));
+                return Err(PowWalletError::InvalidBlock("genesis parent must be zero".into()));
             }
             if self.state.tip_height().is_some() {
                 return Err(PowWalletError::InvalidBlock(
@@ -1669,11 +1817,13 @@ impl PowWallet {
                 .get(&parent_height)
                 .map(|record| record.block_id == block.header.parent_block_id)
                 .unwrap_or(false);
-            let must_rollback = if parent_matches {
-                parent_height < tip
+            let rollback_height = if parent_matches {
+                if parent_height < tip {
+                    Some(parent_height)
+                } else {
+                    None
+                }
             } else {
-                // Walk the scanned canonical chain backwards to the common
-                // ancestor named by this block's parent id.
                 let common = (0..=parent_height)
                     .rev()
                     .find(|candidate| {
@@ -1685,39 +1835,20 @@ impl PowWallet {
                     })
                     .ok_or(PowWalletError::UnknownParent(block.header.parent_block_id))?;
                 if common != parent_height {
-                    return Err(PowWalletError::UnknownParent(
-                        block.header.parent_block_id,
-                    ));
+                    return Err(PowWalletError::UnknownParent(block.header.parent_block_id));
                 }
-                self.rollback_to_internal(common, &mut events)?;
-                reorg = self.state.last_common_ancestor.map(|checkpoint| ReorgInfo {
-                    from_height: events_reorg_from(&events),
-                    from_block_id: events_reorg_from_id(&events),
-                    common_ancestor_height: checkpoint.height,
-                    common_ancestor_id: checkpoint.block_id,
-                    disconnected_blocks: events_reorg_disconnected(&events),
-                });
-                // Rollback has already been recorded; revalidate below.
-                true
+                Some(common)
             };
-            if parent_matches && must_rollback {
-                self.rollback_to_internal(parent_height, &mut events)?;
-                reorg = Some(ReorgInfo {
-                    from_height: events_reorg_from(&events),
-                    from_block_id: events_reorg_from_id(&events),
-                    common_ancestor_height: parent_height,
-                    common_ancestor_id: block.header.parent_block_id,
-                    disconnected_blocks: events_reorg_disconnected(&events),
-                });
-            }
-            // A rollback (if any) was performed above. Revalidate pending
-            // spends against the new tip before attaching this block.
-            if reorg.is_some() {
+            if let Some(ancestor) = rollback_height {
+                if let Some(info) = self.rollback_to_internal(ancestor, &mut events)? {
+                    reorg = Some(info);
+                }
                 self.revalidate_pending(prover, &mut events);
             }
         }
-
         let prepared = self.prepare_block(block)?;
+        let telemetry = prepared.telemetry;
+        self.telemetry.add(&telemetry);
         self.apply_prepared(prepared, &mut events)?;
         self.revalidate_pending(prover, &mut events);
         self.persist()?;
@@ -1727,6 +1858,7 @@ impl PowWallet {
             reorg,
             events,
             already_known: false,
+            telemetry,
         })
     }
 
@@ -1734,15 +1866,13 @@ impl PowWallet {
         &mut self,
         ancestor_height: u64,
         events: &mut Vec<WalletEvent>,
-    ) -> Result<u64, PowWalletError> {
-        let old_tip_height = self
-            .state
-            .tip_height()
-            .ok_or(PowWalletError::NoTip)?;
+    ) -> Result<Option<ReorgInfo>, PowWalletError> {
+        let old_tip_height = self.state.tip_height().ok_or(PowWalletError::NoTip)?;
         if ancestor_height > old_tip_height {
-            return Err(PowWalletError::InvalidBlock(
-                "rollback target is above the tip".into(),
-            ));
+            return Err(PowWalletError::InvalidBlock("rollback target above tip".into()));
+        }
+        if ancestor_height == old_tip_height {
+            return Ok(None);
         }
         let from = self
             .state
@@ -1756,90 +1886,64 @@ impl PowWallet {
             .get(&ancestor_height)
             .ok_or_else(|| corrupt("ancestor record missing"))?
             .clone();
-        let disconnected = old_tip_height - ancestor_height;
-        if ancestor_height < old_tip_height {
-            for height in ((ancestor_height + 1)..=old_tip_height).rev() {
-                let Some(record) = self.state.scanned.remove(&height) else {
-                    return Err(corrupt("scanned height missing during rollback"));
-                };
-                for commitment in &record.nullifiers {
-                    if self.state.nullifier_spends.remove(commitment) == Some(height) {
-                        if let Some(note) = self
-                            .state
-                            .notes
-                            .values()
-                            .find(|note| note.nullifier == *commitment)
-                        {
-                            events.push(WalletEvent::NoteRestored {
-                                commitment: note.commitment,
-                                nullifier: note.nullifier,
-                                orphaned_spend_height: height,
-                            });
-                        }
-                    }
-                }
-                for commitment in &record.created_notes {
-                    self.state.notes.remove(commitment);
-                    events.push(WalletEvent::NoteOrphaned {
-                        commitment: *commitment,
-                        created_height: height,
-                    });
-                }
-                for txid in &record.txids {
-                    if let Some(outgoing) = self.state.outgoing.get_mut(txid) {
-                        if let PendingStatus::Confirmed {
-                            height: confirmed_height,
-                            ..
-                        } = outgoing.status
-                        {
-                            if confirmed_height > ancestor_height {
-                                outgoing.status = PendingStatus::Pending;
-                                events.push(WalletEvent::PendingRequeued {
-                                    txid: *txid,
-                                    orphaned_at_height: confirmed_height,
-                                });
-                            }
-                        }
-                    }
-                    // The txid in the record identifies the transaction; a
-                    // later reproof may have changed our map key, so scan for
-                    // any confirmed above the ancestor below as well.
-                }
-            }
-            self.state.commitment_log.truncate(ancestor.commitment_count as usize);
-            self.tree = rebuild_tree(&self.state)?;
-            for outgoing in self.state.outgoing.values_mut() {
-                if let PendingStatus::Confirmed { height, .. } = outgoing.status {
-                    if height > ancestor_height {
-                        outgoing.status = PendingStatus::Pending;
-                        events.push(WalletEvent::PendingRequeued {
-                            txid: outgoing.txid,
-                            orphaned_at_height: height,
+        for height in ((ancestor_height + 1)..=old_tip_height).rev() {
+            let Some(record) = self.state.scanned.remove(&height) else {
+                return Err(corrupt("scanned height missing during rollback"));
+            };
+            for nullifier in &record.nullifiers {
+                if self.state.nullifier_spends.remove(nullifier) == Some(height) {
+                    if let Some(note) = self
+                        .state
+                        .notes
+                        .values()
+                        .find(|note| note.nullifier == *nullifier)
+                    {
+                        events.push(WalletEvent::NoteRestored {
+                            commitment: note.commitment,
+                            nullifier: note.nullifier,
+                            orphaned_spend_height: height,
                         });
                     }
                 }
             }
-            self.state.last_common_ancestor = Some(Checkpoint {
-                height: ancestor_height,
-                block_id: ancestor.block_id,
-            });
-            events.push(WalletEvent::Reorg {
-                info: ReorgInfo {
-                    from_height: old_tip_height,
-                    from_block_id: from.block_id,
-                    common_ancestor_height: ancestor_height,
-                    common_ancestor_id: ancestor.block_id,
-                    disconnected_blocks: disconnected,
-                },
-            });
+            for commitment in &record.created_notes {
+                self.state.notes.remove(commitment);
+                events.push(WalletEvent::NoteOrphaned {
+                    commitment: *commitment,
+                    created_height: height,
+                });
+            }
         }
-        Ok(disconnected)
+        self.state.commitment_log.truncate(ancestor.commitment_count as usize);
+        self.tree = rebuild_tree(&self.state)?;
+        self.state.last_common_ancestor = Some(Checkpoint {
+            height: ancestor_height,
+            block_id: ancestor.block_id,
+        });
+        for outgoing in self.state.outgoing.values_mut() {
+            if let PendingStatus::Confirmed { height, .. } = outgoing.status {
+                if height > ancestor_height {
+                    outgoing.status = PendingStatus::Pending;
+                    events.push(WalletEvent::PendingRequeued {
+                        txid: outgoing.txid,
+                        orphaned_at_height: height,
+                    });
+                }
+            }
+        }
+        let info = ReorgInfo {
+            from_height: old_tip_height,
+            from_block_id: from.block_id,
+            common_ancestor_height: ancestor_height,
+            common_ancestor_id: ancestor.block_id,
+            disconnected_blocks: old_tip_height - ancestor_height,
+        };
+        events.push(WalletEvent::Reorg { info });
+        Ok(Some(info))
     }
 
-    fn anchor_valid_at_tip(&self, anchor_root: &Hash, anchor_height: u64) -> bool {
-        let Some(tip) = self.state.tip_height() else {
-            return false;
-        };
+    fn anchor_valid_at_tip(&self, anchor_root: &DigestV1, anchor_height: u64) -> bool {
+        let Some(tip) = self.state.tip_height() else { return false };
         if anchor_height > tip {
             return false;
         }
@@ -1854,10 +1958,28 @@ impl PowWallet {
             .unwrap_or(false)
     }
 
+    fn drop_pending(
+        &mut self,
+        txid: Hash,
+        at_height: u64,
+        reason: DropReasonKind,
+        events: &mut Vec<WalletEvent>,
+    ) {
+        if let Some(entry) = self.state.outgoing.get_mut(&txid) {
+            entry.status = PendingStatus::Dropped { at_height, reason };
+        }
+        events.push(WalletEvent::PendingDropped { txid, at_height, reason });
+        if let DropReasonKind::ConflictConfirmedSpent { nullifier, spent_height } = reason {
+            events.push(WalletEvent::ConflictConfirmedSpent {
+                txid,
+                nullifier,
+                spent_height,
+            });
+        }
+    }
+
     fn revalidate_pending(&mut self, prover: &dyn TxProver, events: &mut Vec<WalletEvent>) {
-        let Some(tip) = self.state.tip_height() else {
-            return;
-        };
+        let Some(tip) = self.state.tip_height() else { return };
         let keys: Vec<Hash> = self
             .state
             .outgoing
@@ -1866,75 +1988,56 @@ impl PowWallet {
             .map(|(txid, _)| *txid)
             .collect();
         for txid in keys {
-            let Some(outgoing) = self.state.outgoing.get(&txid).cloned() else {
-                continue;
-            };
+            let Some(outgoing) = self.state.outgoing.get(&txid).cloned() else { continue };
             if !outgoing.status.reserves() {
                 continue;
             }
-            // A canonically spent input always wins over a still-valid anchor.
-            if let Some(input) = outgoing.inputs.iter().find(|input| {
-                self.state.nullifier_spends.contains_key(&input.nullifier)
-            }) {
+            if let Some(input) = outgoing
+                .inputs
+                .iter()
+                .find(|input| self.state.nullifier_spends.contains_key(&input.nullifier))
+            {
                 let spent_height = self
                     .state
                     .nullifier_spends
                     .get(&input.nullifier)
                     .copied()
                     .unwrap_or(tip);
-                let reason = DropReasonKind::InputSpentCanonical {
-                    nullifier: input.nullifier,
-                    spent_height,
-                };
-                if let Some(entry) = self.state.outgoing.get_mut(&txid) {
-                    entry.status = PendingStatus::Dropped {
-                        at_height: tip,
-                        reason,
-                    };
-                }
-                events.push(WalletEvent::PendingDropped {
+                self.drop_pending(
                     txid,
-                    at_height: tip,
-                    reason,
-                });
-                continue;
-            }
-            if let Some(note) = outgoing
-                .inputs
-                .iter()
-                .find(|input| !self.state.notes.contains_key(&input.note))
-            {
-                let reason = DropReasonKind::InputNoteGone { note: note.note };
-                if let Some(entry) = self.state.outgoing.get_mut(&txid) {
-                    entry.status = PendingStatus::Dropped {
-                        at_height: tip,
-                        reason,
-                    };
-                }
-                events.push(WalletEvent::PendingDropped {
-                    txid,
-                    at_height: tip,
-                    reason,
-                });
+                    tip,
+                    DropReasonKind::ConflictConfirmedSpent {
+                        nullifier: input.nullifier,
+                        spent_height,
+                    },
+                    events,
+                );
                 continue;
             }
             if let Some(input) = outgoing
                 .inputs
                 .iter()
-                .find(|input| self.find_leaf(&input.note).is_none())
+                .find(|input| !input.is_dummy && !self.state.notes.contains_key(&input.note))
             {
-                let reason = DropReasonKind::InputNotActivated { note: input.note };
-                if let Some(entry) = self.state.outgoing.get_mut(&txid) {
-                    entry.status = PendingStatus::Dropped {
-                        at_height: tip,
-                        reason,
-                    };
-                }
-                events.push(WalletEvent::PendingDropped {
+                self.drop_pending(
                     txid,
-                    at_height: tip,
-                    reason,
-                });
+                    tip,
+                    DropReasonKind::InputNoteGone { note: input.note },
+                    events,
+                );
+                continue;
+            }
+            if let Some(input) = outgoing
+                .inputs
+                .iter()
+                .find(|input| !input.is_dummy && self.find_leaf(&input.note).is_none())
+            {
+                self.drop_pending(
+                    txid,
+                    tip,
+                    DropReasonKind::InputNotActivated { note: input.note },
+                    events,
+                );
                 continue;
             }
             let needs_reproof = match outgoing.status {
@@ -1979,57 +2082,60 @@ impl PowWallet {
         prover: &dyn TxProver,
         tip: u64,
     ) -> Result<PendingOutgoing, PowWalletError> {
-        let mut inputs = Vec::with_capacity(2);
+        let anchor_root = self.tree.root();
+        let mut inputs: Vec<TxWitnessInputV1> = Vec::with_capacity(2);
         for input in &outgoing.inputs {
-            inputs.push(self.witness_for_note(&input.note)?);
+            if input.is_dummy {
+                inputs.push(TxWitnessInputV1 {
+                    is_dummy: true,
+                    note: input.note,
+                    value: 0,
+                    pk: input.pk,
+                    rho: input.rho,
+                    rcm: input.rcm,
+                    sk: input.sk,
+                    nullifier: input.nullifier,
+                    leaf_index: None,
+                    path: [[0u32; 12]; 32],
+                    root: anchor_root,
+                });
+            } else {
+                let witness = self.witness_for_note(&input.note)?;
+                inputs.push(witness);
+            }
         }
-        let inputs: [TxWitnessInput; 2] = inputs
+        let inputs: [TxWitnessInputV1; 2] = inputs
             .try_into()
             .map_err(|_| corrupt("pending transaction does not have two inputs"))?;
-        let anchor_root = self.tree.root();
-        let valid_until = if outgoing.valid_until <= tip {
-            u64::MAX
-        } else {
-            outgoing.valid_until
-        };
-        let outputs: [TxOutputSpec; 2] = std::array::from_fn(|index| {
-            let opening = outgoing.output_openings[index];
-            TxOutputSpec {
-                value: opening.value,
-                address: opening.address,
-                rho: opening.rho,
-                rcm: opening.rcm,
-                commitment: outgoing.tx.outputs[index].commitment,
-                ciphertext: outgoing.tx.outputs[index].ciphertext.0,
-            }
+        let outputs: [TxOutputSpecV1; 2] = std::array::from_fn(|index| TxOutputSpecV1 {
+            value: outgoing.output_openings[index].value,
+            pk: outgoing.output_openings[index].pk,
+            rho: outgoing.output_openings[index].rho,
+            rcm: outgoing.output_openings[index].rcm,
+            commitment: field_to_digest_v1(&outgoing.tx.statement.cm_out[index]),
+            ciphertext: if index == 0 { outgoing.tx.ct0 } else { outgoing.tx.ct1 },
         });
-        let request = TxProveRequest {
-            g_pool0: self.state.g_pool0,
+        let request = TxProveRequestV1 {
+            g_chain: self.state.chain_id,
+            g_pool1: self.state.g_pool1,
             kind: outgoing.kind,
             anchor_root,
             anchor_height: tip,
-            valid_until,
             fee: outgoing.fee,
             inputs,
             outputs,
         };
-        let tx = prover
-            .prove(&request)
-            .map_err(|error| PowWalletError::Prover(error.to_string()))?;
+        let tx = prover.prove(&request)?;
         validate_prover_transaction(&request, &tx)?;
-        let txid = tx.txid();
+        let txid = tx
+            .txid()
+            .map_err(|error| PowWalletError::InvalidProverTransaction(error.to_string()))?;
         let anchor_changed = anchor_root != outgoing.anchor_root;
         if anchor_changed && txid == outgoing.txid {
             return Err(PowWalletError::InvalidProverTransaction(
                 "replacement txid did not change".into(),
             ));
         }
-        // A fresh witness/proof was still requested even when an orphaned
-        // anchor height happens to carry the same root hash as the new tip
-        // (no leaves changed on the branch). In that case the statement is
-        // identical and a deterministic prover may legitimately return the
-        // same bytes; the wallet did not reuse its stored proof. If the root
-        // actually changed, identical proof bytes are forbidden.
         if anchor_changed && tx.proof == outgoing.tx.proof {
             return Err(PowWalletError::ReusedProof);
         }
@@ -2042,9 +2148,8 @@ impl PowWallet {
             anchor_root,
             anchor_height: tip,
             inputs: outgoing.inputs,
-            output_openings: outgoing.output_openings,
+            output_openings: outgoing.output_openings.clone(),
             fee: outgoing.fee,
-            valid_until,
             status: PendingStatus::Pending,
             created_at_height: outgoing.created_at_height,
             lineage,
@@ -2055,17 +2160,18 @@ impl PowWallet {
     fn prepare_block(&self, block: &BlockBody) -> Result<PreparedBlock, PowWalletError> {
         let header = &block.header;
         let height = header.height;
-        let g_pool0 = self.state.g_pool0;
-        let mut commitments: Vec<Hash> = Vec::new();
+        let g_pool1 = self.state.g_pool1;
+        let mut telemetry = ScanTelemetry::default();
+        let mut commitments: Vec<DigestV1> = Vec::new();
         let mut created_notes: Vec<WalletNote> = Vec::new();
-        let mut created_note_ids: Vec<Hash> = Vec::new();
-        let mut nullifiers: Vec<Hash> = Vec::new();
-        let mut seen_nullifiers: HashSet<Hash> = HashSet::new();
+        let mut created_note_ids: Vec<DigestV1> = Vec::new();
+        let mut nullifiers: Vec<DigestV1> = Vec::new();
+        let mut seen_nullifiers: HashSet<DigestV1> = HashSet::new();
         let mut txids: Vec<Hash> = Vec::new();
         let mut exits: Vec<ExitRecord> = Vec::new();
         let mut coinbase_outputs: Vec<CoinbasePublicOutput> = Vec::new();
         let mut activations: Vec<ActivationEvent> = Vec::new();
-        let mut seen_created: HashSet<Hash> = HashSet::new();
+        let mut seen_created: HashSet<DigestV1> = HashSet::new();
         let (block_work_value, cumulative_work) = if height == 0 {
             ([0u8; 32], [0u8; 32])
         } else {
@@ -2091,33 +2197,36 @@ impl PowWallet {
             })?;
             let mut fees: u64 = 0;
             for entry in &block.transactions {
-                fees = fees
-                    .checked_add(entry.tx.fee)
-                    .ok_or_else(|| PowWalletError::InvalidBlock("fee total overflow".into()))?;
+                fees = fees.checked_add(entry.statement.fee).ok_or_else(|| {
+                    PowWalletError::InvalidBlock("fee total overflow".into())
+                })?;
             }
-            validate_coinbase(coinbase, &g_pool0, height, fees).map_err(|error| {
-                PowWalletError::InvalidBlock(format!("coinbase: {error}"))
-            })?;
-            let coinbase_id = coinbase.coinbase_id();
+            validate_coinbase(coinbase, &g_pool1, height, fees)
+                .map_err(|error| PowWalletError::InvalidBlock(format!("coinbase: {error}")))?;
+            let coinbase_id = coinbase
+                .coinbase_id()
+                .map_err(|error| PowWalletError::InvalidBlock(format!("coinbase id: {error}")))?;
             for (index, output) in coinbase.outputs.iter().enumerate() {
-                let index = index as u8;
-                let address_index = self
-                    .keys
-                    .addresses
-                    .iter()
-                    .position(|address| address.address == output.address)
-                    .map(|index| index as u32);
+                let commitment = note_commitment_v1(
+                    &g_pool1,
+                    output.value,
+                    &output.pk,
+                    &output.rho,
+                    &output.rcm,
+                )
+                .map_err(|error| {
+                    PowWalletError::InvalidBlock(format!("coinbase commitment: {error}"))
+                })?;
+                let owned = output.pk == self.keys.pk;
                 coinbase_outputs.push(CoinbasePublicOutput {
                     value: output.value,
-                    address: output.address,
+                    pk: output.pk,
                     rho: output.rho,
                     rcm: output.rcm,
-                    commitment: output.commitment,
-                    address_index,
-                    ciphertext_hash: h_ct(&g_pool0, index, &output.ciphertext),
+                    commitment,
+                    owned,
                 });
-                if let Some(address_index) = address_index {
-                    let commitment = output.commitment;
+                if owned {
                     if self.state.notes.contains_key(&commitment)
                         || !seen_created.insert(commitment)
                     {
@@ -2125,168 +2234,175 @@ impl PowWallet {
                             "duplicate wallet note commitment in block".into(),
                         ));
                     }
-                    let note = WalletNote {
+                    let nullifier = crate::nullifier_v1(&g_pool1, &self.keys.sk, &output.rho)?;
+                    created_note_ids.push(commitment);
+                    created_notes.push(WalletNote {
                         commitment,
-                        nullifier: nullifier(
-                            &g_pool0,
-                            &self.keys.addresses[address_index as usize].nk,
-                            &commitment,
-                        ),
+                        nullifier,
                         value: output.value,
-                        address: output.address,
-                        address_index,
+                        pk: output.pk,
                         rho: output.rho,
                         rcm: output.rcm,
                         created_height: height,
-                        output_index: index,
+                        output_index: index as u8,
                         origin: NoteOrigin::Coinbase,
                         created_by_txid: coinbase_id,
-                    };
-                    created_note_ids.push(commitment);
-                    created_notes.push(note);
+                    });
                 }
+                telemetry.coinbase_outputs += 1;
             }
         }
 
         if height > MATURITY_BLOCKS {
             let created_height = height - MATURITY_BLOCKS;
-            let created = self.state.scanned.get(&created_height).ok_or_else(|| {
-                corrupt("coinbase creation record missing at activation height")
-            })?;
-            if created.coinbase_outputs.len() != 2 {
+            let created = self
+                .state
+                .scanned
+                .get(&created_height)
+                .ok_or_else(|| corrupt("coinbase creation record missing at activation height"))?;
+            let activated: Vec<DigestV1> = created
+                .coinbase_outputs
+                .iter()
+                .map(|output| output.commitment)
+                .collect();
+            if activated.is_empty() {
                 return Err(PowWalletError::InvalidBlock(
-                    "coinbase creation does not have two public outputs".into(),
+                    "coinbase creation has no outputs".into(),
                 ));
             }
-            let activated: [Hash; 2] = [
-                created.coinbase_outputs[0].commitment,
-                created.coinbase_outputs[1].commitment,
-            ];
             let start = self.state.commitment_log.len() as u64 + commitments.len() as u64;
-            if start > u32::MAX as u64 {
+            if start + activated.len() as u64 > u32::MAX as u64 {
                 return Err(PowWalletError::InvalidBlock(
                     "commitment tree capacity exceeded".into(),
                 ));
             }
-            commitments.push(activated[0]);
-            commitments.push(activated[1]);
+            let leaf_indices: Vec<u64> =
+                (0..activated.len() as u64).map(|offset| start + offset).collect();
+            commitments.extend_from_slice(&activated);
             activations.push(ActivationEvent {
                 created_height,
                 at_height: height,
                 commitments: activated,
-                leaf_indices: [start, start + 1],
+                leaf_indices,
             });
         }
 
         for entry in &block.transactions {
-            let tx = &entry.tx;
-            if tx.version != 0 {
+            let statement = &entry.statement;
+            statement
+                .validate()
+                .map_err(|error| PowWalletError::InvalidBlock(format!("statement: {error}")))?;
+            if field_to_digest_v1(&statement.g_pool1) != g_pool1 {
                 return Err(PowWalletError::InvalidBlock(
-                    "unsupported transaction version".into(),
+                    "transaction statement g_pool1 mismatch".into(),
                 ));
             }
-            if tx.chain_id != g_pool0 {
+            let anchor_root = field_to_digest_v1(&statement.anchor_root);
+            if !self.anchor_allowed_for_block(height, &anchor_root) {
                 return Err(PowWalletError::InvalidBlock(
-                    "transaction chain id is not g_pool0".into(),
+                    "transaction anchor is not a canonical post-block root in the parent window"
+                        .into(),
                 ));
             }
-            if tx.valid_until < height {
-                return Err(PowWalletError::InvalidBlock(
-                    "transaction expired for this block".into(),
-                ));
-            }
-            tx.validate_shape().map_err(|error| {
-                PowWalletError::InvalidBlock(format!("transaction shape: {error}"))
-            })?;
-            if !self.anchor_allowed_for_block(height, &tx.anchor_root) {
-                return Err(PowWalletError::InvalidBlock(
-                    "transaction anchor is not a post-block root of the parent window".into(),
-                ));
-            }
-            let txid = tx.txid();
+            let kind = entry
+                .kind()
+                .map_err(|error| PowWalletError::InvalidBlock(error.to_string()))?;
+            let txid = entry
+                .txid()
+                .map_err(|error| PowWalletError::InvalidBlock(error.to_string()))?;
             txids.push(txid);
-            for nf in &tx.nullifiers {
-                if self.state.nullifier_spends.contains_key(nf) || !seen_nullifiers.insert(*nf) {
+            let tx_nullifiers = [field_to_digest_v1(&statement.nf[0]), field_to_digest_v1(&statement.nf[1])];
+            if tx_nullifiers[0] == tx_nullifiers[1] {
+                return Err(PowWalletError::InvalidBlock("duplicate nullifier in transaction".into()));
+            }
+            for nullifier in &tx_nullifiers {
+                if self.state.nullifier_spends.contains_key(nullifier)
+                    || !seen_nullifiers.insert(*nullifier)
+                {
                     return Err(PowWalletError::InvalidBlock(
                         "duplicate nullifier in block".into(),
                     ));
                 }
-                nullifiers.push(*nf);
+                nullifiers.push(*nullifier);
             }
-            match entry.kind {
+            match kind {
                 TxKind::Normal => {
-                    if entry.exit_openings.is_some() {
+                    if entry.exit_openings.is_some()
+                        || classify_tx_kind_v1(&entry.ct0, &entry.ct1) != TxKindV1::Normal
+                    {
                         return Err(PowWalletError::InvalidBlock(
-                            "Normal transaction carries exit openings".into(),
+                            "Normal transaction has wrong ciphertext layout/openings".into(),
                         ));
                     }
-                    for output in &tx.outputs {
-                        validate_normal_ciphertext(&output.ciphertext.0).map_err(|error| {
-                            PowWalletError::InvalidBlock(format!("Normal ciphertext: {error}"))
-                        })?;
-                    }
-                    for (index, output) in tx.outputs.iter().enumerate() {
-                        let index = index as u8;
-                        commitments.push(output.commitment);
-                        if let Ok(scanned) =
-                            self.keys
-                                .scan(index, &output.commitment, &output.ciphertext.0)
+                    validate_normal_ciphertext_v1(&entry.ct0).map_err(|error| {
+                        PowWalletError::InvalidBlock(format!("Normal ct0: {error}"))
+                    })?;
+                    validate_normal_ciphertext_v1(&entry.ct1).map_err(|error| {
+                        PowWalletError::InvalidBlock(format!("Normal ct1: {error}"))
+                    })?;
+                    for index in 0..2usize {
+                        let commitment = field_to_digest_v1(&statement.cm_out[index]);
+                        commitments.push(commitment);
+                        let ciphertext = if index == 0 { &entry.ct0 } else { &entry.ct1 };
+                        if let Ok(note) = self
+                            .keys
+                            .scan_normal(&commitment, ciphertext, &mut telemetry)
                         {
-                            let commitment = output.commitment;
-                            if self.state.notes.contains_key(&commitment)
-                                || !seen_created.insert(commitment)
+                            if self.state.notes.contains_key(&note.commitment)
+                                || !seen_created.insert(note.commitment)
                             {
                                 return Err(PowWalletError::InvalidBlock(
                                     "duplicate wallet note commitment in block".into(),
                                 ));
                             }
-                            let note = WalletNote {
-                                commitment,
-                                nullifier: scanned.nullifier,
-                                value: scanned.note.value,
-                                address: scanned.note.address,
-                                address_index: scanned.address_index,
-                                rho: scanned.note.rho,
-                                rcm: scanned.note.rcm,
+                            created_note_ids.push(note.commitment);
+                            created_notes.push(WalletNote {
+                                commitment: note.commitment,
+                                nullifier: note.nullifier,
+                                value: note.value,
+                                pk: note.pk,
+                                rho: note.rho,
+                                rcm: note.rcm,
                                 created_height: height,
-                                output_index: index,
+                                output_index: index as u8,
                                 origin: NoteOrigin::Normal,
                                 created_by_txid: txid,
-                            };
-                            created_note_ids.push(commitment);
-                            created_notes.push(note);
+                            });
                         }
                     }
                 }
                 TxKind::TurnstileExit => {
                     let openings = entry.exit_openings.as_ref().ok_or_else(|| {
-                        PowWalletError::InvalidBlock(
-                            "TurnstileExit is missing public exit openings".into(),
-                        )
+                        PowWalletError::InvalidBlock("TurnstileExit openings missing".into())
                     })?;
-                    let exit_value = validate_turnstile_exit(
-                        &g_pool0,
-                        &[tx.outputs[0].commitment, tx.outputs[1].commitment],
+                    let expected_commitments = [
+                        field_to_digest_v1(&statement.cm_out[0]),
+                        field_to_digest_v1(&statement.cm_out[1]),
+                    ];
+                    let exit_value = validate_turnstile_exit_v1(
+                        &g_pool1,
+                        &expected_commitments,
                         openings,
-                        &tx.outputs[0].ciphertext.0,
-                        &tx.outputs[1].ciphertext.0,
+                        &entry.ct0,
+                        &entry.ct1,
                     )
                     .map_err(|error| {
                         PowWalletError::InvalidBlock(format!("TurnstileExit: {error}"))
                     })?;
+                    let openings_digest = exit_openings_digest_v1(&g_pool1, openings)
+                        .map_err(|error| PowWalletError::InvalidBlock(error.to_string()))?;
                     exits.push(ExitRecord {
                         txid,
                         height,
                         exit_value,
-                        openings_digest: exit_openings_digest(openings),
-                        nullifiers: tx.nullifiers,
-                        commitments: [tx.outputs[0].commitment, tx.outputs[1].commitment],
-                        openings: openings.clone(),
+                        openings_digest,
+                        nullifiers: tx_nullifiers,
+                        commitments: expected_commitments,
+                        openings: (*openings).clone(),
                     });
                 }
             }
         }
-
         Ok(PreparedBlock {
             height,
             block_id: header.block_id(),
@@ -2301,10 +2417,11 @@ impl PowWallet {
             nullifiers,
             txids,
             exits,
+            telemetry,
         })
     }
 
-    fn anchor_allowed_for_block(&self, height: u64, anchor: &Hash) -> bool {
+    fn anchor_allowed_for_block(&self, height: u64, anchor: &DigestV1) -> bool {
         let lower = height.saturating_sub(ANCHOR_WINDOW as u64);
         (lower..height).any(|candidate| {
             self.state
@@ -2323,9 +2440,7 @@ impl PowWallet {
         let height = prepared.height;
         let block_id = prepared.block_id;
         for leaf in &prepared.commitments {
-            self.tree
-                .append(leaf)
-                .map_err(|_| PowWalletError::InvalidBlock("commitment tree full".into()))?;
+            self.tree.append(leaf)?;
             self.state.commitment_log.push(*leaf);
         }
         for note in &prepared.created_notes {
@@ -2344,7 +2459,7 @@ impl PowWallet {
             events.push(WalletEvent::NoteActivated {
                 created_height: activation.created_height,
                 at_height: height,
-                commitments: activation.commitments,
+                commitments: activation.commitments.clone(),
             });
         }
         for nullifier in &prepared.nullifiers {
@@ -2393,8 +2508,6 @@ impl PowWallet {
         if height == 0 && self.state.last_common_ancestor.is_none() {
             self.state.last_common_ancestor = Some(Checkpoint { height: 0, block_id });
         }
-
-        // Confirmations and conflicts caused by this block.
         let included: HashSet<Hash> = self
             .state
             .scanned
@@ -2409,9 +2522,7 @@ impl PowWallet {
             .map(|(txid, _)| *txid)
             .collect();
         for txid in keys {
-            let Some(outgoing) = self.state.outgoing.get(&txid).cloned() else {
-                continue;
-            };
+            let Some(outgoing) = self.state.outgoing.get(&txid).cloned() else { continue };
             if included.contains(&txid) {
                 if let Some(entry) = self.state.outgoing.get_mut(&txid) {
                     entry.status = PendingStatus::Confirmed { height, block_id };
@@ -2428,81 +2539,117 @@ impl PowWallet {
                     .get(&input.nullifier)
                     .copied()
                     .unwrap_or(height);
-                let reason = DropReasonKind::InputSpentCanonical {
-                    nullifier: input.nullifier,
-                    spent_height,
-                };
-                if let Some(entry) = self.state.outgoing.get_mut(&txid) {
-                    entry.status = PendingStatus::Dropped {
-                        at_height: height,
-                        reason,
-                    };
-                }
-                events.push(WalletEvent::PendingDropped {
+                self.drop_pending(
                     txid,
-                    at_height: height,
-                    reason,
-                });
+                    height,
+                    DropReasonKind::ConflictConfirmedSpent {
+                        nullifier: input.nullifier,
+                        spent_height,
+                    },
+                    events,
+                );
             }
         }
         events.push(WalletEvent::BlockConnected { height, block_id });
         Ok(())
     }
 
-    // -- outgoing transaction construction ----------------------------------
+    // -- spend construction -------------------------------------------------
 
-    fn input_for_spend(&self, commitment: &Hash) -> Result<(ReservedInput, SpendWitness), PowWalletError> {
-        let note = self
-            .state
-            .notes
-            .get(commitment)
-            .ok_or(PowWalletError::NoteNotFound(*commitment))?;
-        match self.note_status(commitment) {
-            Some(NoteStatus::Spendable) => {}
-            Some(NoteStatus::Reserved { .. }) => {
-                return Err(PowWalletError::NoteNotSpendable(*commitment))
+    fn input_for_spend(
+        &self,
+        input: SpendInputV1,
+    ) -> Result<(PendingInputV1, TxWitnessInputV1), PowWalletError> {
+        let anchor_root = self.tree.root();
+        match input {
+            SpendInputV1::Dummy => {
+                let dummy: DummyInputV1 = fresh_dummy_input_v1(self.state.chain_id)?;
+                let pending = PendingInputV1 {
+                    is_dummy: true,
+                    note: dummy.commitment,
+                    nullifier: dummy.nullifier,
+                    value: 0,
+                    pk: dummy.pk,
+                    rho: dummy.rho,
+                    rcm: dummy.rcm,
+                    sk: dummy.sk,
+                };
+                let witness = TxWitnessInputV1 {
+                    is_dummy: true,
+                    note: dummy.commitment,
+                    value: 0,
+                    pk: dummy.pk,
+                    rho: dummy.rho,
+                    rcm: dummy.rcm,
+                    sk: dummy.sk,
+                    nullifier: dummy.nullifier,
+                    leaf_index: None,
+                    path: [[0u32; 12]; 32],
+                    root: anchor_root,
+                };
+                Ok((pending, witness))
             }
-            Some(_) => return Err(PowWalletError::NoteNotSpendable(*commitment)),
-            None => return Err(PowWalletError::NoteNotFound(*commitment)),
+            SpendInputV1::Note(commitment) => {
+                let note = self
+                    .state
+                    .notes
+                    .get(&commitment)
+                    .ok_or(PowWalletError::NoteNotFound(commitment))?;
+                match self.note_status(&commitment) {
+                    Some(NoteStatus::Spendable) => {}
+                    Some(_) => return Err(PowWalletError::NoteNotSpendable(commitment)),
+                    None => return Err(PowWalletError::NoteNotFound(commitment)),
+                }
+                let witness = self.witness_for_note(&commitment)?;
+                let pending = PendingInputV1 {
+                    is_dummy: false,
+                    note: commitment,
+                    nullifier: note.nullifier,
+                    value: note.value,
+                    pk: note.pk,
+                    rho: note.rho,
+                    rcm: note.rcm,
+                    sk: self.keys.sk,
+                };
+                Ok((pending, witness))
+            }
         }
-        let witness = self.witness_for_note(commitment)?;
-        Ok((
-            ReservedInput {
-                note: note.commitment,
-                nullifier: note.nullifier,
-                value: note.value,
-            },
-            witness,
-        ))
     }
 
     fn prepare_inputs(
         &self,
-        inputs: [Hash; 2],
-    ) -> Result<([ReservedInput; 2], [TxWitnessInput; 2]), PowWalletError> {
-        if inputs[0] == inputs[1] {
+        inputs: [SpendInputV1; 2],
+    ) -> Result<([PendingInputV1; 2], [TxWitnessInputV1; 2]), PowWalletError> {
+        if let (SpendInputV1::Note(left), SpendInputV1::Note(right)) = (inputs[0], inputs[1]) {
+            if left == right {
+                return Err(PowWalletError::DuplicateInput);
+            }
+        }
+        let first = self.input_for_spend(inputs[0])?;
+        let second = self.input_for_spend(inputs[1])?;
+        if first.0.nullifier == second.0.nullifier {
             return Err(PowWalletError::DuplicateInput);
         }
-        let first = self.input_for_spend(&inputs[0])?;
-        let second = self.input_for_spend(&inputs[1])?;
-        if first.0.nullifier == second.0.nullifier {
+        if !first.0.is_dummy && !second.0.is_dummy && first.0.note == second.0.note {
             return Err(PowWalletError::DuplicateInput);
         }
         Ok(([first.0, second.0], [first.1, second.1]))
     }
 
-    /// Build, prove and reserve a Normal 2-in/2-out transaction. Both input
-    /// notes must be strictly spendable and unreserved; value is conserved
-    /// exactly (`sum(inputs) == sum(outputs) + fee`). Returns the pending
-    /// record keyed by its proof-independent txid.
+    fn fresh_opening_values(&self) -> Result<([u32; 4], [u32; 4]), PowWalletError> {
+        let rho_bytes = os_random::<16>()?;
+        let rcm_bytes = os_random::<16>()?;
+        Ok((canonical_words_v1(&rho_bytes), canonical_words_v1(&rcm_bytes)))
+    }
+
     pub fn create_normal_spend(
         &mut self,
         prover: &dyn TxProver,
-        inputs: [Hash; 2],
-        outputs: [NormalOutput; 2],
+        inputs: [SpendInputV1; 2],
+        outputs: [NormalOutputV1; 2],
         fee: u64,
-        valid_until: u64,
     ) -> Result<PendingOutgoing, PowWalletError> {
+        validate_fee(fee)?;
         let tip = self.state.tip_height().ok_or(PowWalletError::NoTip)?;
         let ([reserved, reserved2], witnesses) = self.prepare_inputs(inputs)?;
         let input_total = reserved
@@ -2515,67 +2662,62 @@ impl PowWallet {
             .ok_or_else(|| PowWalletError::InvalidSpend("output value overflow".into()))?;
         let needed = output_total
             .checked_add(fee)
-            .ok_or_else(|| PowWalletError::InvalidSpend("output plus fee overflow".into()))?;
+            .ok_or_else(|| PowWalletError::InvalidSpend("outputs+fee overflow".into()))?;
         if input_total != needed {
             return Err(PowWalletError::InvalidSpend(format!(
                 "inputs {input_total} do not equal outputs+fee {needed}"
             )));
         }
-        let g_pool0 = self.state.g_pool0;
-        let mut output_specs: Vec<TxOutputSpec> = Vec::with_capacity(2);
-        let mut output_openings: Vec<NoteOpening> = Vec::with_capacity(2);
-        for (index, output) in outputs.iter().enumerate() {
-            let rho = os_random::<32>()?;
-            let rcm = os_random::<32>()?;
-            let encrypted = encrypt_note(
-                &g_pool0,
-                index as u8,
-                &output.recipient,
-                output.value,
+        if outputs.iter().any(|output| output.value == 0) {
+            return Err(PowWalletError::InvalidSpend(
+                "wallet normal outputs must have value >= 1".into(),
+            ));
+        }
+        let g_pool1 = self.state.g_pool1;
+        let mut specs: Vec<TxOutputSpecV1> = Vec::with_capacity(2);
+        let mut openings: Vec<ExitOpeningV1> = Vec::with_capacity(2);
+        for output in &outputs {
+            output.recipient.validate(&g_pool1)?;
+            let (rho, rcm) = self.fresh_opening_values()?;
+            let encrypted: EncryptedNoteV1 =
+                encrypt_note_v1(&g_pool1, &output.recipient, output.value, &rho, &rcm)?;
+            openings.push(ExitOpeningV1 {
+                value: output.value,
+                pk: output.recipient.pk,
                 rho,
                 rcm,
-            )?;
-            validate_normal_ciphertext(&encrypted.ciphertext.0).map_err(|error| {
-                PowWalletError::InvalidSpend(format!("Normal ciphertext: {error}"))
-            })?;
-            let opening = NoteOpening {
+            });
+            specs.push(TxOutputSpecV1 {
                 value: output.value,
-                address: output.recipient.address,
-                rho,
-                rcm,
-            };
-            output_openings.push(opening);
-            output_specs.push(TxOutputSpec {
-                value: output.value,
-                address: output.recipient.address,
+                pk: output.recipient.pk,
                 rho,
                 rcm,
                 commitment: encrypted.commitment,
-                ciphertext: encrypted.ciphertext.0,
+                ciphertext: encrypted.ciphertext,
             });
         }
-        let output_specs: [TxOutputSpec; 2] = output_specs
+        let outputs: [TxOutputSpecV1; 2] = specs
             .try_into()
             .map_err(|_| corrupt("normal output count"))?;
-        let output_openings: [NoteOpening; 2] = output_openings
+        let output_openings: [ExitOpeningV1; 2] = openings
             .try_into()
             .map_err(|_| corrupt("normal opening count"))?;
         let anchor_root = self.tree.root();
-        let request = TxProveRequest {
-            g_pool0,
+        let request = TxProveRequestV1 {
+            g_chain: self.state.chain_id,
+            g_pool1,
             kind: TxKind::Normal,
             anchor_root,
             anchor_height: tip,
-            valid_until,
             fee,
             inputs: witnesses,
-            outputs: output_specs,
+            outputs,
         };
-        let tx = prover
-            .prove(&request)
-            .map_err(|error| PowWalletError::Prover(error.to_string()))?;
+        let tx = prover.prove(&request)?;
         validate_prover_transaction(&request, &tx)?;
-        let txid = tx.txid();
+        let txid = tx
+            .txid()
+            .map_err(|error| PowWalletError::InvalidProverTransaction(error.to_string()))?;
         if self.state.outgoing.contains_key(&txid) {
             return Err(PowWalletError::InvalidSpend(
                 "a pending transaction with this txid already exists".into(),
@@ -2590,7 +2732,6 @@ impl PowWallet {
             inputs: [reserved, reserved2],
             output_openings,
             fee,
-            valid_until,
             status: PendingStatus::Pending,
             created_at_height: tip,
             lineage: Vec::new(),
@@ -2601,20 +2742,16 @@ impl PowWallet {
         Ok(pending)
     }
 
-    /// Build, prove and reserve a TurnstileExit. Outputs are the two public
-    /// `ExitOpening`s; `outputs[0].ct` is the exact gram-pow magic/digest
-    /// pattern and `outputs[1].ct` is all zero. No exit output is added to the
-    /// wallet commitment log or counted as wallet balance.
     pub fn create_turnstile_exit(
         &mut self,
         prover: &dyn TxProver,
-        inputs: [Hash; 2],
-        openings: [ExitOpening; 2],
+        inputs: [SpendInputV1; 2],
+        openings: [ExitOpeningV1; 2],
         fee: u64,
-        valid_until: u64,
     ) -> Result<PendingOutgoing, PowWalletError> {
+        validate_fee(fee)?;
         let tip = self.state.tip_height().ok_or(PowWalletError::NoTip)?;
-        let g_pool0 = self.state.g_pool0;
+        let g_pool1 = self.state.g_pool1;
         let ([reserved, reserved2], witnesses) = self.prepare_inputs(inputs)?;
         let input_total = reserved
             .value
@@ -2626,72 +2763,59 @@ impl PowWallet {
             .ok_or_else(|| PowWalletError::InvalidSpend("exit value overflow".into()))?;
         let needed = exit_total
             .checked_add(fee)
-            .ok_or_else(|| PowWalletError::InvalidSpend("exit plus fee overflow".into()))?;
+            .ok_or_else(|| PowWalletError::InvalidSpend("exit+fee overflow".into()))?;
         if input_total != needed {
             return Err(PowWalletError::InvalidSpend(format!(
                 "inputs {input_total} do not equal exit+fee {needed}"
             )));
         }
-        let mut commitments = [ [0u8; 64]; 2 ];
-        let mut output_openings: Vec<NoteOpening> = Vec::with_capacity(2);
-        for (index, opening) in openings.iter().enumerate() {
-            commitments[index] = note_commitment(
-                &g_pool0,
-                0,
-                0,
-                opening.value,
-                &opening.address,
-                &opening.rho,
-                &opening.rcm,
-            );
-            output_openings.push(NoteOpening::from_exit(opening));
-        }
-        let output_openings: [NoteOpening; 2] = output_openings
-            .try_into()
-            .map_err(|_| corrupt("exit opening count"))?;
-        let ciphertext0 = turnstile_exit_ciphertext(&openings);
-        let ciphertext1 = [0u8; CIPHERTEXT_LEN];
-        validate_turnstile_exit(
-            &g_pool0,
-            &commitments,
-            &openings,
-            &ciphertext0,
-            &ciphertext1,
-        )
-        .map_err(|error| PowWalletError::InvalidSpend(format!("TurnstileExit: {error}")))?;
-        if ciphertext0[..16] != EXIT_CT_MAGIC || ciphertext1.iter().any(|byte| *byte != 0) {
-            return Err(PowWalletError::InvalidSpend(
-                "TurnstileExit ciphertext pattern mismatch".into(),
-            ));
-        }
-        let output_specs: [TxOutputSpec; 2] = std::array::from_fn(|index| TxOutputSpec {
+        let commitments = [
+            note_commitment_v1(
+                &g_pool1,
+                openings[0].value,
+                &openings[0].pk,
+                &openings[0].rho,
+                &openings[0].rcm,
+            )
+            .map_err(|error| PowWalletError::InvalidSpend(format!("opening 0: {error}")))?,
+            note_commitment_v1(
+                &g_pool1,
+                openings[1].value,
+                &openings[1].pk,
+                &openings[1].rho,
+                &openings[1].rcm,
+            )
+            .map_err(|error| PowWalletError::InvalidSpend(format!("opening 1: {error}")))?,
+        ];
+        let ct0 = turnstile_exit_ciphertext_v1(&g_pool1, &openings)
+            .map_err(|error| PowWalletError::InvalidSpend(format!("exit ciphertext: {error}")))?;
+        let ct1 = [0u8; CT_V1_LEN];
+        validate_turnstile_exit_v1(&g_pool1, &commitments, &openings, &ct0, &ct1)
+            .map_err(|error| PowWalletError::InvalidSpend(format!("TurnstileExit: {error}")))?;
+        let outputs: [TxOutputSpecV1; 2] = std::array::from_fn(|index| TxOutputSpecV1 {
             value: openings[index].value,
-            address: openings[index].address,
+            pk: openings[index].pk,
             rho: openings[index].rho,
             rcm: openings[index].rcm,
             commitment: commitments[index],
-            ciphertext: if index == 0 {
-                ciphertext0
-            } else {
-                ciphertext1
-            },
+            ciphertext: if index == 0 { ct0 } else { ct1 },
         });
         let anchor_root = self.tree.root();
-        let request = TxProveRequest {
-            g_pool0,
+        let request = TxProveRequestV1 {
+            g_chain: self.state.chain_id,
+            g_pool1,
             kind: TxKind::TurnstileExit,
             anchor_root,
             anchor_height: tip,
-            valid_until,
             fee,
             inputs: witnesses,
-            outputs: output_specs,
+            outputs,
         };
-        let tx = prover
-            .prove(&request)
-            .map_err(|error| PowWalletError::Prover(error.to_string()))?;
+        let tx = prover.prove(&request)?;
         validate_prover_transaction(&request, &tx)?;
-        let txid = tx.txid();
+        let txid = tx
+            .txid()
+            .map_err(|error| PowWalletError::InvalidProverTransaction(error.to_string()))?;
         if self.state.outgoing.contains_key(&txid) {
             return Err(PowWalletError::InvalidSpend(
                 "a pending transaction with this txid already exists".into(),
@@ -2704,9 +2828,8 @@ impl PowWallet {
             anchor_root,
             anchor_height: tip,
             inputs: [reserved, reserved2],
-            output_openings,
+            output_openings: openings,
             fee,
-            valid_until,
             status: PendingStatus::Pending,
             created_at_height: tip,
             lineage: Vec::new(),
@@ -2717,8 +2840,6 @@ impl PowWallet {
         Ok(pending)
     }
 
-    /// Cancel a still-unconfirmed pending spend, release its reservations and
-    /// keep an explicit terminal status/event.
     pub fn cancel_pending(&mut self, txid: &Hash) -> Result<WalletEvent, PowWalletError> {
         let tip = self.state.tip_height().ok_or(PowWalletError::NoTip)?;
         let outgoing = self
@@ -2743,7 +2864,6 @@ impl PowWallet {
         Ok(event)
     }
 
-    /// Attempt to replace a `NeedsReproof` pending transaction immediately.
     pub fn reprove_pending(
         &mut self,
         txid: &Hash,
@@ -2764,37 +2884,17 @@ impl PowWallet {
         let mut events = Vec::new();
         for input in &outgoing.inputs {
             if let Some(spent_height) = self.state.nullifier_spends.get(&input.nullifier) {
-                let reason = DropReasonKind::InputSpentCanonical {
+                let reason = DropReasonKind::ConflictConfirmedSpent {
                     nullifier: input.nullifier,
                     spent_height: *spent_height,
                 };
-                if let Some(entry) = self.state.outgoing.get_mut(txid) {
-                    entry.status = PendingStatus::Dropped {
-                        at_height: tip,
-                        reason,
-                    };
-                }
-                events.push(WalletEvent::PendingDropped {
-                    txid: *txid,
-                    at_height: tip,
-                    reason,
-                });
+                self.drop_pending(*txid, tip, reason, &mut events);
                 self.persist()?;
                 return Ok(events);
             }
-            if !self.state.notes.contains_key(&input.note) {
+            if !input.is_dummy && !self.state.notes.contains_key(&input.note) {
                 let reason = DropReasonKind::InputNoteGone { note: input.note };
-                if let Some(entry) = self.state.outgoing.get_mut(txid) {
-                    entry.status = PendingStatus::Dropped {
-                        at_height: tip,
-                        reason,
-                    };
-                }
-                events.push(WalletEvent::PendingDropped {
-                    txid: *txid,
-                    at_height: tip,
-                    reason,
-                });
+                self.drop_pending(*txid, tip, reason, &mut events);
                 self.persist()?;
                 return Ok(events);
             }
@@ -2814,138 +2914,74 @@ impl PowWallet {
     }
 }
 
-fn validate_threshold(value: u64) -> Result<(), PowWalletError> {
-    if value == 0 {
-        Err(PowWalletError::InvalidConfiguration(
-            "normal confirmation threshold must be at least one".into(),
-        ))
-    } else {
-        Ok(())
-    }
-}
-
-fn persist<E: fmt::Display>(error: E) -> PowWalletError {
-    PowWalletError::Persistence(error.to_string())
-}
-
-fn read_db_snapshot(db: &Database) -> Result<Option<Vec<u8>>, PowWalletError> {
-    let read = db.begin_read().map_err(persist)?;
-    match read.open_table(WALLET_STATE_TABLE) {
-        Ok(table) => {
-            let value = table
-                .get(WALLET_STATE_KEY)
-                .map_err(persist)?
-                .map(|guard| guard.value().to_vec());
-            Ok(value)
-        }
-        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
-        Err(error) => Err(persist(error)),
-    }
-}
-
-fn rebuild_tree(state: &WalletState) -> Result<NoteTree, PowWalletError> {
-    let mut tree = NoteTree::new(state.g_pool0);
-    for commitment in &state.commitment_log {
-        tree.append(commitment)
-            .map_err(|_| corrupt("commitment log exceeds the depth-32 tree capacity"))?;
-    }
-    if let Some(tip) = state.tip_height() {
-        let record = state
-            .scanned
-            .get(&tip)
-            .ok_or_else(|| corrupt("tip record missing"))?;
-        if record.commitment_count != state.commitment_log.len() as u64
-            || record.commitment_root != tree.root()
-        {
-            return Err(corrupt(
-                "commitment log does not match the scanned tip root/count",
-            ));
-        }
-        for (index, (height, record)) in state.scanned.iter().enumerate() {
-            if *height != index as u64 {
-                return Err(corrupt("scanned heights are not a contiguous genesis-based prefix"));
-            }
-            if *height > 0 {
-                let parent = state
-                    .scanned
-                    .get(&(*height - 1))
-                    .ok_or_else(|| corrupt("scanned parent link missing"))?;
-                if parent.block_id != record.parent_id {
-                    return Err(corrupt("scanned parent link mismatch"));
-                }
-            }
-        }
-    }
-    Ok(tree)
-}
-
 fn validate_prover_transaction(
-    request: &TxProveRequest,
-    tx: &Transaction,
+    request: &TxProveRequestV1,
+    tx: &BlockTransaction,
 ) -> Result<(), PowWalletError> {
     let rejects = |message: &str| PowWalletError::InvalidProverTransaction(message.into());
-    if tx.version != 0 {
-        return Err(rejects("unsupported version"));
+    if tx.proof.len() > MAX_PROOF_V1_BYTES {
+        return Err(rejects("proof exceeds MAX_PROOF_V1_BYTES"));
     }
-    if tx.chain_id != request.g_pool0 {
-        return Err(rejects("chain id is not g_pool0"));
+    let expected_ct_digest = ct_binding_digest_v1(
+        &request.g_pool1,
+        &request.outputs[0].ciphertext,
+        &request.outputs[1].ciphertext,
+    )
+    .map_err(|error| PowWalletError::InvalidProverTransaction(error.to_string()))?;
+    let expected = StatementV1 {
+        g_pool1: digest_to_field_v1(&request.g_pool1)?,
+        anchor_root: digest_to_field_v1(&request.anchor_root)?,
+        nf: [
+            digest_to_field_v1(&request.inputs[0].nullifier)?,
+            digest_to_field_v1(&request.inputs[1].nullifier)?,
+        ],
+        cm_out: [
+            digest_to_field_v1(&request.outputs[0].commitment)?,
+            digest_to_field_v1(&request.outputs[1].commitment)?,
+        ],
+        fee: request.fee,
+        ct_binding_digest: digest_to_field_v1(&expected_ct_digest)?,
+    };
+    if tx.statement != expected {
+        return Err(rejects("statement differs from the fresh request"));
     }
-    if tx.anchor_root != request.anchor_root {
-        return Err(rejects("anchor root differs from the fresh witness root"));
+    if tx.ct0 != request.outputs[0].ciphertext || tx.ct1 != request.outputs[1].ciphertext {
+        return Err(rejects("ciphertexts differ from the request"));
     }
-    if tx.valid_until != request.valid_until || tx.fee != request.fee {
-        return Err(rejects("fee or valid_until differs from the request"));
-    }
-    if tx.nullifiers[0] != request.inputs[0].nullifier
-        || tx.nullifiers[1] != request.inputs[1].nullifier
-    {
-        return Err(rejects("nullifiers differ from the input witnesses"));
-    }
-    for index in 0..2 {
-        if tx.outputs[index].commitment != request.outputs[index].commitment
-            || tx.outputs[index].ciphertext.0 != request.outputs[index].ciphertext
-        {
-            return Err(rejects("outputs differ from the request"));
-        }
-    }
-    tx.validate_shape()
-        .map_err(|error| PowWalletError::InvalidProverTransaction(error.to_string()))?;
     match request.kind {
         TxKind::Normal => {
-            if tx.outputs[0].ciphertext.0[..16] == EXIT_CT_MAGIC
-                || tx.outputs[1].ciphertext.0[..16] == EXIT_CT_MAGIC
-            {
-                return Err(rejects("Normal ciphertext has the exit magic"));
+            if tx.exit_openings.is_some() || classify_tx_kind_v1(&tx.ct0, &tx.ct1) != TxKindV1::Normal {
+                return Err(rejects("Normal layout/openings mismatch"));
             }
+            validate_normal_ciphertext_v1(&tx.ct0).map_err(|_| rejects("ct0 not Normal v1"))?;
+            validate_normal_ciphertext_v1(&tx.ct1).map_err(|_| rejects("ct1 not Normal v1"))?;
         }
         TxKind::TurnstileExit => {
-            let openings: [ExitOpening; 2] =
-                std::array::from_fn(|index| request.outputs[index].opening().to_exit());
-            validate_turnstile_exit(
-                &request.g_pool0,
+            if classify_tx_kind_v1(&tx.ct0, &tx.ct1) != TxKindV1::TurnstileExit {
+                return Err(rejects("TurnstileExit ciphertext layout mismatch"));
+            }
+            let openings = tx
+                .exit_openings
+                .as_ref()
+                .ok_or_else(|| rejects("TurnstileExit openings missing"))?;
+            let expected_openings = exit_openings_from_request(request);
+            if *openings != expected_openings {
+                return Err(rejects("TurnstileExit openings differ from request"));
+            }
+            validate_turnstile_exit_v1(
+                &request.g_pool1,
                 &[
-                    tx.outputs[0].commitment,
-                    tx.outputs[1].commitment,
+                    request.outputs[0].commitment,
+                    request.outputs[1].commitment,
                 ],
-                &openings,
-                &tx.outputs[0].ciphertext.0,
-                &tx.outputs[1].ciphertext.0,
+                openings,
+                &tx.ct0,
+                &tx.ct1,
             )
             .map_err(|error| PowWalletError::InvalidProverTransaction(error.to_string()))?;
         }
     }
     Ok(())
-}
-
-impl TxOutputSpec {
-    fn opening(&self) -> NoteOpening {
-        NoteOpening {
-            value: self.value,
-            address: self.address,
-            rho: self.rho,
-            rcm: self.rcm,
-        }
-    }
 }
 
 struct PreparedBlock {
@@ -2954,48 +2990,13 @@ struct PreparedBlock {
     parent_id: Hash,
     block_work: [u8; 32],
     cumulative_work: [u8; 32],
-    commitments: Vec<Hash>,
+    commitments: Vec<DigestV1>,
     created_notes: Vec<WalletNote>,
-    created_note_ids: Vec<Hash>,
+    created_note_ids: Vec<DigestV1>,
     coinbase_outputs: Vec<CoinbasePublicOutput>,
     activations: Vec<ActivationEvent>,
-    nullifiers: Vec<Hash>,
+    nullifiers: Vec<DigestV1>,
     txids: Vec<Hash>,
     exits: Vec<ExitRecord>,
-}
-
-// The small helper functions below extract reorg data from events emitted by
-// `rollback_to_internal`. Keeping it in one place avoids storing a second copy
-// of the reorg summary in the durable state.
-fn events_reorg_from(events: &[WalletEvent]) -> u64 {
-    events
-        .iter()
-        .rev()
-        .find_map(|event| match event {
-            WalletEvent::Reorg { info } => Some(info.from_height),
-            _ => None,
-        })
-        .unwrap_or(0)
-}
-
-fn events_reorg_from_id(events: &[WalletEvent]) -> Hash {
-    events
-        .iter()
-        .rev()
-        .find_map(|event| match event {
-            WalletEvent::Reorg { info } => Some(info.from_block_id),
-            _ => None,
-        })
-        .unwrap_or([0u8; 64])
-}
-
-fn events_reorg_disconnected(events: &[WalletEvent]) -> u64 {
-    events
-        .iter()
-        .rev()
-        .find_map(|event| match event {
-            WalletEvent::Reorg { info } => Some(info.disconnected_blocks),
-            _ => None,
-        })
-        .unwrap_or(0)
+    telemetry: ScanTelemetry,
 }

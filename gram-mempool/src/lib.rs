@@ -23,18 +23,25 @@ mod rate;
 
 pub use rate::{RateKey, RateLimitConfig, RateLimiter};
 
-/// Deterministic Phase A3 mempool: exact proof-receipt cache, orphan
-/// resurrection, deterministic clocks, per-peer/global proof token buckets,
-/// re-proof cooldowns, and conflict-free templates.
+/// Deterministic Phase V1-3 `pool_v1` mempool: direct `RealMempoolVerifierV1`
+/// verification, exact proof-receipt cache, bounded orphan resurrection,
+/// deterministic clocks, per-peer/global proof token buckets, re-proof
+/// cooldowns, and conflict-free 16-transaction templates.
 ///
 /// The pre-A3 `Mempool` surface above remains in place for the archived
-/// Phase 4 callers still present in the workspace. New PoW code should use
-/// `gram_mempool::a3::Mempool` (also re-exported as [`PowMempool`]).
-pub mod a3;
+/// Phase 4 callers still present in the workspace. New `pool_v1` code should
+/// use `gram_mempool::pool_v1::Mempool` (also re-exported as [`PoolV1Mempool`]).
+/// The old `a3` path is kept as a module alias for source compatibility.
+#[path = "a3.rs"]
+pub mod pool_v1;
+pub use pool_v1 as a3;
 
-pub use a3::Mempool as PowMempool;
-pub use a3::MempoolConfig as PowMempoolConfig;
-pub use a3::MempoolError as PowMempoolError;
+pub use pool_v1::Mempool as PoolV1Mempool;
+pub use pool_v1::MempoolConfig as PoolV1MempoolConfig;
+pub use pool_v1::MempoolError as PoolV1MempoolError;
+pub use pool_v1::Mempool as PowMempool;
+pub use pool_v1::MempoolConfig as PowMempoolConfig;
+pub use pool_v1::MempoolError as PowMempoolError;
 
 /// Exact canonical v1 proof wire size. This is intentionally defined locally
 /// until the shared core constant is finalized; the production node verifier

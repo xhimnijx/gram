@@ -1,0 +1,125 @@
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+warning: unused imports: `DEPTH`, `hash_nf_v1`, and `hash_pool_v1`
+  --> gram-circuit-v1/src/circuit.rs:18:66
+   |
+18 |     ct_binding_digest_v1, dense_mds, hash_addr_v1, hash_leaf_v1, hash_nf_v1, hash_node_v1,
+   |                                                                  ^^^^^^^^^^
+19 |     hash_note_v1, hash_pool_v1, pack_bytes_v1, textbook_round, WitnessV1, CT_BYTES, DEPTH,
+   |                   ^^^^^^^^^^^^                                                      ^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `p3_challenger::GrindingChallenger`
+  --> gram-circuit-v1/src/pcs.rs:14:5
+   |
+14 | use p3_challenger::GrindingChallenger;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `Field`
+  --> gram-circuit-v1/src/pcs.rs:18:34
+   |
+18 | use p3_field::{BasedVectorSpace, Field, PrimeCharacteristicRing};
+   |                                  ^^^^^
+
+warning: unused import: `StarkGenericConfig`
+  --> gram-circuit-v1/src/pcs.rs:24:33
+   |
+24 | use p3_uni_stark::{StarkConfig, StarkGenericConfig};
+   |                                 ^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `p3_matrix::Matrix`
+   --> gram-circuit-v1/src/pcs.rs:222:5
+    |
+222 | use p3_matrix::Matrix;
+    |     ^^^^^^^^^^^^^^^^^
+
+warning: unused import: `p3_commit::Pcs`
+  --> gram-circuit-v1/src/proof.rs:12:5
+   |
+12 | use p3_commit::Pcs;
+   |     ^^^^^^^^^^^^^^
+
+warning: unused import: `StarkGenericConfig`
+  --> gram-circuit-v1/src/proof.rs:17:54
+   |
+17 | use p3_uni_stark::{Commitments, OpenedValues, Proof, StarkGenericConfig};
+   |                                                      ^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `compute_merkle_root_v1`
+  --> gram-circuit-v1/src/tests_v1.rs:19:5
+   |
+19 |     compute_merkle_root_v1, ct_binding_digest_v1, hash_addr_v1, hash_leaf_v1, hash_nf_v1,
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `WindowAccess`
+ --> gram-circuit-v1/src/tests_v1.rs:9:52
+  |
+9 | use p3_air::{Air, BaseAir, DebugConstraintBuilder, WindowAccess};
+  |                                                    ^^^^^^^^^^^^
+
+warning: function `prove_unchecked_for_test` is never used
+  --> gram-circuit-v1/src/api.rs:92:15
+   |
+92 | pub(crate) fn prove_unchecked_for_test(
+   |               ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `FINAL_LOG_HEIGHT` is never used
+  --> gram-circuit-v1/src/proof.rs:41:7
+   |
+41 | const FINAL_LOG_HEIGHT: usize = LOG_BLOWUP + LOG_FINAL_POLY_LEN; // 3
+   |       ^^^^^^^^^^^^^^^^
+
+warning: fields `cm_in` and `g` are never read
+   --> gram-circuit-v1/src/tests_v1.rs:140:9
+    |
+137 | pub struct Built {
+    |            ----- fields in this struct
+...
+140 |     pub cm_in: [[Val; 12]; 2],
+    |         ^^^^^
+141 |     pub g: [Val; 12],
+    |         ^
+
+warning: function `air_check_panics` is never used
+   --> gram-circuit-v1/src/tests_v1.rs:302:8
+    |
+302 | pub fn air_check_panics(statement: &StatementV1, witness: &WitnessV1) -> bool {
+    |        ^^^^^^^^^^^^^^^^
+
+warning: `gram-circuit-v1` (lib test) generated 13 warnings (run `cargo fix --lib -p gram-circuit-v1 --tests` to apply 8 suggestions)
+    Finished `release` profile [optimized] target(s) in 1.18s
+     Running unittests src/lib.rs (target/release/deps/gram_circuit_v1-29c933d28c19204d)
+
+running 1 test
+test tests_v1::benchmark_five_runs has been running for over 60 seconds
+bench run=0 rows=16384 cols=130 proof_bytes=322337 prove_ms=62140.6 verify_ms=220.9 peak_rss_mb=402.1
+bench run=1 rows=16384 cols=130 proof_bytes=331233 prove_ms=64339.8 verify_ms=255.1 peak_rss_mb=405.6
+bench run=2 rows=16384 cols=130 proof_bytes=324705 prove_ms=72478.0 verify_ms=228.6 peak_rss_mb=453.5
+bench run=3 rows=16384 cols=130 proof_bytes=324129 prove_ms=66649.8 verify_ms=194.2 peak_rss_mb=453.7
+bench run=4 rows=16384 cols=130 proof_bytes=326241 prove_ms=80214.7 verify_ms=222.5 peak_rss_mb=453.8
+SUMMARY rows=16384 cols=130 proof_bytes=322337 median_prove_ms=66649.8 median_verify_ms=222.5 peak_rss_mb=453.8
+p3-security constraints=545 max_degree=4 quotient_chunks=8 batched_functions=340 conjectured_bits=105 proven_unique_bits=53 proven_list_bits=79 proven_bits=79
+CONJECTURED air-composition - 114.91
+CONJECTURED deep-ali - 105.83
+CONJECTURED ldt-query-phase - 137.97
+CONJECTURED ldt-commit-phase - 126.00
+CONJECTURED batch-combination - 117.59
+CONJECTURED commitment-collision - 256.00
+PROVEN_UDR air-composition - 114.91
+PROVEN_UDR deep-ali - 105.83
+PROVEN_UDR low-degree-test - 53.20
+PROVEN_UDR batch-combination - 117.59
+PROVEN_UDR commitment-collision - 256.00
+PROVEN_LDR air-composition - 103.44
+PROVEN_LDR deep-ali - 94.36
+PROVEN_LDR low-degree-test - 79.97
+PROVEN_LDR batch-combination - 83.28
+PROVEN_LDR commitment-collision - 256.00
+test tests_v1::benchmark_five_runs ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 347.12s
+

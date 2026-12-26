@@ -7,6 +7,7 @@ publish = false
 [workspace]
 members = [
     "methods",
+    "gram-circuit-v1",
     "relation",
     "core/gram-types",
     "core/gram-codec",
@@ -29,6 +30,7 @@ members = [
 [dependencies]
 gram-phase1-relation = { path = "relation" }
 gram-phase1-methods = { path = "methods" }
+gram-circuit-v1 = { path = "gram-circuit-v1" }
 gram-types = { path = "core/gram-types" }
 gram-tx = { path = "core/gram-tx" }
 gram-zk-verifier = { path = "gram-zk-verifier" }

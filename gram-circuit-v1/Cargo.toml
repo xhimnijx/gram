@@ -1,0 +1,32 @@
+[package]
+name = "gram-circuit-v1"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Gram pool_v1: consumer-speed Plonky3 hiding STARK circuit"
+
+[lib]
+name = "gram_circuit_v1"
+path = "src/lib.rs"
+
+[dependencies]
+p3-air = "=0.8.0"
+p3-challenger = { version = "=0.8.0", features = ["parallel"] }
+p3-commit = "=0.8.0"
+p3-dft = { version = "=0.8.0", features = ["parallel"] }
+p3-field = { version = "=0.8.0", features = ["parallel"] }
+p3-fri = { version = "=0.8.0", features = ["parallel"] }
+p3-koala-bear = "=0.8.0"
+p3-matrix = { version = "=0.8.0", features = ["parallel"] }
+p3-merkle-tree = { version = "=0.8.0", features = ["parallel"] }
+p3-monty-31 = "=0.8.0"
+p3-poseidon1 = "=0.8.0"
+p3-security = "=0.8.0"
+p3-symmetric = "=0.8.0"
+p3-uni-stark = { version = "=0.8.0", features = ["parallel"] }
+rand = { version = "0.10.1", features = ["std", "std_rng", "sys_rng"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+

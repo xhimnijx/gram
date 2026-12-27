@@ -32,12 +32,13 @@ use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinitio
 use zeroize::Zeroizing;
 
 use crate::{
-    canonical_words_v1, digest_to_field_v1, encrypt_note_v1, field_to_digest_v1,
+    canonical_words_v1, digest_to_field_v1, encrypt_note_v1, encrypt_zero_value_self_output_v1,
+    field_to_digest_v1,
     fresh_dummy_input_v1, value_limbs_v1, words_to_field_v1, AddressBundle, DummyInputV1,
     EncryptedNoteV1, ScanTelemetry, WalletError, WalletKeys,
 };
 use crate::encsnap::{open_encrypted_snapshot_v1, seal_encrypted_snapshot_v1};
-use crate::memo::OutgoingPaymentRecord;
+use crate::memo::{verify_outgoing_record_against_tx_v1, OutgoingPaymentRecord};
 use crate::mnemonic::{
     master_key_v1, parse_mnemonic_v1, Argon2ParamsV1, ARGON2_PRODUCTION_V1,
 };
@@ -926,6 +927,7 @@ impl Encode for WalletPaymentV1 {
         w.fixed4(&self.record.rho);
         w.fixed4(&self.record.rcm);
         w.fixed(&self.record.sent_shared_secret);
+        w.fixed(&self.record.ovk_mac);
         w.bytes(&self.record.memo);
         w.fixed(&self.ct0);
         w.fixed(&self.ct1);
@@ -944,6 +946,7 @@ impl Decode for WalletPaymentV1 {
                 rho: r.fixed4()?,
                 rcm: r.fixed4()?,
                 sent_shared_secret: r.fixed()?,
+                ovk_mac: r.fixed()?,
                 memo: r.bytes()?,
             },
             ct0: r.fixed()?,
@@ -960,6 +963,7 @@ impl Encode for WalletKeys {
         w.hash_v1(&self.pk);
         w.fixed(&self.kem.encapsulation_key);
         w.fixed(&self.kem.decapsulation_key);
+        w.fixed(&self.ovk);
     }
 }
 
@@ -974,6 +978,7 @@ impl Decode for WalletKeys {
         let pk = decode_digest(r)?;
         let ek: [u8; ML_KEM_1024_PUBLIC_KEY_LEN] = r.fixed()?;
         let dk: [u8; ML_KEM_1024_PRIVATE_KEY_LEN] = r.fixed()?;
+        let ovk: [u8; 32] = r.fixed()?;
         if crate::address_from_sk_v1(&g_pool1, &sk)? != pk {
             return Err(corrupt("persisted subaddress pk/sk mismatch"));
         }
@@ -986,6 +991,7 @@ impl Decode for WalletKeys {
                 encapsulation_key: ek,
                 decapsulation_key: dk,
             },
+            ovk,
         })
     }
 }
@@ -1422,7 +1428,7 @@ impl WalletState {
 }
 
 impl WalletState {
-    fn encode_snapshot(&self) -> Vec<u8> {
+    fn encode_snapshot(&self) -> Zeroizing<Vec<u8>> {
         let mut w = Writer::new();
         w.raw(STATE_MAGIC);
         w.hash(&self.chain_id);
@@ -1437,7 +1443,7 @@ impl WalletState {
         w.map(&self.outgoing);
         w.vec(&self.payments);
         w.opt(&self.last_common_ancestor);
-        w.bytes
+        Zeroizing::new(w.bytes)
     }
     fn decode_snapshot(bytes: &[u8]) -> Result<Self, PowWalletError> {
         if !bytes.starts_with(STATE_MAGIC) {
@@ -1466,7 +1472,8 @@ impl WalletState {
 // Implement Encode/Decode for WalletState fields by reusing helper functions.
 impl Encode for WalletState {
     fn encode(&self, w: &mut Writer) {
-        w.raw(&self.encode_snapshot()[STATE_MAGIC.len()..]);
+        let encoded = self.encode_snapshot();
+        w.raw(&encoded[STATE_MAGIC.len()..]);
     }
 }
 impl Decode for WalletState {
@@ -1969,10 +1976,11 @@ impl PowWallet {
         let Some(db) = &self.db else {
             return Ok(());
         };
+        let plaintext = state.encode_snapshot();
         let bytes = if let Some(password) = &self.password {
-            seal_encrypted_snapshot_v1(password, &state.encode_snapshot(), self.argon2)?
+            seal_encrypted_snapshot_v1(password, &plaintext, self.argon2)?
         } else {
-            state.encode_snapshot()
+            plaintext.to_vec()
         };
         let mut txn = db.begin_write().map_err(persist)?;
         txn.set_durability(Durability::Immediate).map_err(persist)?;
@@ -2920,6 +2928,38 @@ impl PowWallet {
                             else {
                                 continue;
                             };
+                            if let Some(record) = &scanned.outgoing {
+                                // HIGH-1: memo02 is accepted only when its private
+                                // ovk MAC verifies and the sibling recipient
+                                // ciphertext commits/decrypts to the exact record.
+                                if verify_outgoing_record_against_tx_v1(
+                                    &g_pool1,
+                                    &key.ovk,
+                                    &scanned.self_rho,
+                                    &scanned.self_rcm,
+                                    record,
+                                    index as u8,
+                                    entry,
+                                )
+                                .is_err()
+                                {
+                                    continue;
+                                }
+                                // Defense in depth: a wallet sender must have
+                                // spent a wallet-owned/known nullifier in this tx.
+                                let nf_known = tx_nullifiers.iter().any(|nf| {
+                                    self.state.nullifier_spends.contains_key(nf)
+                                        || self
+                                            .state
+                                            .notes
+                                            .values()
+                                            .any(|note| note.nullifier == *nf)
+                                        || created_notes.iter().any(|note| note.nullifier == *nf)
+                                });
+                                if !nf_known {
+                                    continue;
+                                }
+                            }
                             if let Some(note) = scanned.spendable {
                                 if self.state.notes.contains_key(&note.commitment)
                                     || !seen_created.insert(note.commitment)
@@ -3241,6 +3281,17 @@ impl PowWallet {
         outputs: [NormalOutputV1; 2],
         fee: u64,
     ) -> Result<PendingOutgoing, PowWalletError> {
+        self.create_normal_spend_internal(prover, inputs, outputs, fee, false)
+    }
+
+    fn create_normal_spend_internal(
+        &mut self,
+        prover: &dyn TxProver,
+        inputs: [SpendInputV1; 2],
+        outputs: [NormalOutputV1; 2],
+        fee: u64,
+        allow_zero_self_change: bool,
+    ) -> Result<PendingOutgoing, PowWalletError> {
         validate_fee(fee)?;
         let tip = self.state.tip_height().ok_or(PowWalletError::NoTip)?;
         let ([reserved, reserved2], witnesses) = self.prepare_inputs(inputs)?;
@@ -3261,9 +3312,16 @@ impl PowWallet {
             )));
         }
         if outputs.iter().any(|output| output.value == 0) {
-            return Err(PowWalletError::InvalidSpend(
-                "wallet normal outputs must have value >= 1".into(),
-            ));
+            let self_bundle = self.keys.bundle();
+            let valid_zero_change = allow_zero_self_change
+                && outputs[0].value >= 1
+                && outputs[1].value == 0
+                && outputs[1].recipient == self_bundle;
+            if !valid_zero_change {
+                return Err(PowWalletError::InvalidSpend(
+                    "wallet normal outputs must have value >= 1 (zero only as self change)".into(),
+                ));
+            }
         }
         let g_pool1 = self.state.g_pool1;
         let mut specs: Vec<TxOutputSpecV1> = Vec::with_capacity(2);
@@ -3271,8 +3329,11 @@ impl PowWallet {
         for output in &outputs {
             output.recipient.validate(&g_pool1)?;
             let (rho, rcm) = self.fresh_opening_values()?;
-            let encrypted: EncryptedNoteV1 =
-                encrypt_note_v1(&g_pool1, &output.recipient, output.value, &rho, &rcm)?;
+            let encrypted: EncryptedNoteV1 = if output.value == 0 {
+                encrypt_zero_value_self_output_v1(&g_pool1, &output.recipient, &rho, &rcm)?
+            } else {
+                encrypt_note_v1(&g_pool1, &output.recipient, output.value, &rho, &rcm)?
+            };
             openings.push(ExitOpeningV1 {
                 value: output.value,
                 pk: output.recipient.pk,
@@ -3345,16 +3406,20 @@ impl PowWallet {
         tier: crate::coinselect::FeeTier,
     ) -> Result<Option<PendingOutgoing>, PowWalletError> {
         let fee = tier.fee();
-        let mut spendable: Vec<(DigestV1, u64)> = self
+        let mut spendable: Vec<(DigestV1, u64, u64)> = self
             .state
             .notes
             .iter()
             .filter(|(commitment, _)| {
                 matches!(self.note_status(commitment), Some(NoteStatus::Spendable))
             })
-            .map(|(commitment, note)| (*commitment, note.value))
+            .map(|(commitment, note)| (*commitment, note.value, note.created_height))
             .collect();
-        spendable.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+        spendable.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then(a.2.cmp(&b.2))
+                .then(a.0.cmp(&b.0))
+        });
         let mut pair = None;
         'search: for left in 0..spendable.len() {
             for right in (left + 1)..spendable.len() {
@@ -3370,26 +3435,28 @@ impl PowWallet {
             return Ok(None);
         };
         let output_total = sum - fee;
-        if output_total < 2 {
+        if output_total < 1 {
             return Ok(None);
         }
-        let first_output = output_total / 2;
-        let second_output = output_total - first_output;
         let bundle = self.keys.bundle();
-        let pending = self.create_normal_spend(
+        // Shared deterministic rule: ONE spendable self output of
+        // `sum - fee` (Memo Empty) and ONE value-zero self output
+        // (Memo Empty) that is deliberately never credited as a note.
+        let pending = self.create_normal_spend_internal(
             prover,
             [SpendInputV1::Note(left.0), SpendInputV1::Note(right.0)],
             [
                 NormalOutputV1 {
                     recipient: bundle.clone(),
-                    value: first_output,
+                    value: output_total,
                 },
                 NormalOutputV1 {
                     recipient: bundle,
-                    value: second_output,
+                    value: 0,
                 },
             ],
             fee,
+            true,
         )?;
         Ok(Some(pending))
     }

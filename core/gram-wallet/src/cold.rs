@@ -6,29 +6,36 @@ use gram_circuit_v1::native::{
 };
 use gram_circuit_v1::types::{StatementV1, Val, FEE_MAX};
 use gram_crypto::sha512;
+use gram_crypto::ml_kem;
 use gram_crypto::ml_kem::MlKemKeyPair;
+use gram_crypto::os_random;
 use gram_pow::{
-    classify_tx_kind_v1, decode_digest_v1, decode_exit_openings_v1,
-    encode_digest_v1, exit_openings_digest_v1, note_commitment_v1, validate_normal_ciphertext_v1,
-    validate_turnstile_exit_v1, CiphertextV1, DigestV1, ExitOpeningV1, TxKindV1, CT_V1_LEN,
+    decode_digest_v1, decode_exit_openings_v1, encode_digest_v1, note_commitment_v1,
+    turnstile_exit_ciphertext_v1, validate_normal_ciphertext_v1, validate_turnstile_exit_v1,
+    DigestV1, ExitOpeningV1, CT_V1_LEN,
 };
 use gram_storage::{BlockBody, BlockTransaction, Storage, TxKind};
 use gram_types::Hash;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::coinselect::{CoinCandidateV1, FeeTier};
-use crate::memo::OutgoingPaymentRecord;
+use crate::memo::{
+    make_outgoing_record_v1, verify_outgoing_record_against_tx_v1, MemoV1,
+    OutgoingPaymentRecord,
+};
 use crate::pow::NoteOrigin;
 use crate::{ScanTelemetry, WalletKeys};
 use crate::mnemonic::{
-    derive_subaddress_v1, master_key_v1, parse_mnemonic_25_v1, FullViewKeyV1, ARGON2_PRODUCTION_V1,
+    derive_subaddress_v1, master_key_v1, ovk_from_master_v1, parse_mnemonic_25_v1,
+    FullViewKeyV1, ARGON2_PRODUCTION_V1, MAX_GAP_V1,
 };
 use crate::pow::{
     RealSpendProverV1, TxOutputSpecV1, TxProveRequestV1, TxProver, TxWitnessInputV1,
 };
 use crate::{
-    digest_to_field_v1, field_to_digest_v1, fresh_dummy_input_v1, value_limbs_v1,
-    words_to_field_v1, WalletError,
+    digest_to_field_v1, encrypt_note_v1_with_memo_with_seed_and_secret,
+    encrypt_outgoing_record_output_v1, field_to_digest_v1, fresh_dummy_input_v1,
+    value_limbs_v1, words_to_field_v1, WalletError,
 };
 
 pub const UNSIGNED_BUNDLE_MAGIC_V1: &[u8; 8] = b"GRAMUSB1";
@@ -50,9 +57,11 @@ pub struct BundleInputV1 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BundleRecipientV1 {
     pub pk: DigestV1,
+    pub ek_kem: [u8; gram_crypto::ML_KEM_1024_PUBLIC_KEY_LEN],
     pub value: u64,
     pub rho: [u32; 4],
     pub rcm: [u32; 4],
+    pub memo: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,8 +82,6 @@ pub struct UnsignedSpendBundleV1 {
     pub inputs: Vec<BundleInputV1>,
     pub recipient: BundleRecipientV1,
     pub change: BundleChangeV1,
-    pub ct0: CiphertextV1,
-    pub ct1: CiphertextV1,
     pub exit_openings: Option<[ExitOpeningV1; 2]>,
 }
 
@@ -87,11 +94,14 @@ pub struct ColdSignSummary {
     pub input_count: u8,
     pub input_subaddrs: Vec<u32>,
     pub recipient_pk: DigestV1,
+    pub recipient_ek_fingerprint: [u8; 32],
+    pub recipient_memo: String,
     pub recipient_value: u64,
     pub change_subaddr: u32,
     pub change_pk: DigestV1,
     pub change_value: u64,
     pub change_is_self: bool,
+    pub is_exit: bool,
     pub kind: TxKind,
 }
 
@@ -152,6 +162,18 @@ impl std::fmt::Debug for WatchOnlyWallet {
     }
 }
 
+impl Drop for WatchOnlyWallet {
+    fn drop(&mut self) {
+        for note in &mut self.notes {
+            note.rho.zeroize();
+            note.rcm.zeroize();
+        }
+        for payment in &mut self.payments {
+            payment.record.sent_shared_secret.zeroize();
+        }
+    }
+}
+
 impl WatchOnlyWallet {
     pub fn from_full_view_key(view: FullViewKeyV1) -> Self {
         Self {
@@ -206,6 +228,7 @@ impl WatchOnlyWallet {
                 encapsulation_key: address.ek,
                 decapsulation_key: address.dk,
             },
+            ovk: self.view.ovk,
         }
     }
 
@@ -261,6 +284,21 @@ impl WatchOnlyWallet {
                     else {
                         continue;
                     };
+                    if let Some(record) = &scanned.outgoing {
+                        if verify_outgoing_record_against_tx_v1(
+                            &g_pool1,
+                            &self.view.ovk,
+                            &scanned.self_rho,
+                            &scanned.self_rcm,
+                            record,
+                            index as u8,
+                            entry,
+                        )
+                        .is_err()
+                        {
+                            continue;
+                        }
+                    }
                     if let Some(note) = scanned.spendable {
                         self.notes.push(WatchNoteV1 {
                             idx: address.idx,
@@ -368,6 +406,7 @@ pub struct ColdSignerV1 {
     birthday_week: u16,
     birthday_height: u64,
     master: Zeroizing<[u8; 32]>,
+    ovk: Zeroizing<[u8; 32]>,
 }
 
 impl std::fmt::Debug for ColdSignerV1 {
@@ -377,6 +416,7 @@ impl std::fmt::Debug for ColdSignerV1 {
             .field("account", &self.account)
             .field("birthday_week", &self.birthday_week)
             .field("master", &"<redacted>")
+            .field("ovk", &"<redacted>")
             .finish()
     }
 }
@@ -392,6 +432,7 @@ impl ColdSignerV1 {
         let parsed = parse_mnemonic_25_v1(phrase)?;
         let master = master_key_v1(phrase, passphrase, ARGON2_PRODUCTION_V1)?;
         let g_pool1 = gram_pow::hash_pool_v1(&g_chain);
+        let ovk = ovk_from_master_v1(&master, account);
         Ok(Self {
             g_chain,
             g_pool1,
@@ -399,6 +440,7 @@ impl ColdSignerV1 {
             birthday_week: parsed.birthday_week,
             birthday_height: parsed.birthday_height,
             master,
+            ovk,
         })
     }
 
@@ -470,6 +512,24 @@ impl ColdSignerV1 {
         }
         if bundle.recipient.value == 0 {
             return Err(reject("recipient value must be >= 1"));
+        }
+        if bundle.change.subaddr >= MAX_GAP_V1 {
+            return Err(reject("change subaddress must be < 64"));
+        }
+        if !bundle.change.is_self {
+            return Err(reject("change must be self-owned"));
+        }
+        for input in &bundle.inputs {
+            if !input.is_dummy && input.subaddr >= MAX_GAP_V1 {
+                return Err(reject("real input subaddress must be < 64"));
+            }
+        }
+        encode_digest_v1(&bundle.recipient.pk).map_err(|_| reject("non-canonical recipient pk"))?;
+        if bundle.recipient.memo.len() > 88 || bundle.recipient.memo.as_bytes().len() > 88 {
+            return Err(reject("recipient memo exceeds 88 UTF-8 bytes"));
+        }
+        if ml_kem::encapsulate(&bundle.recipient.ek_kem, &[0u8; 32]).is_err() {
+            return Err(reject("invalid recipient ML-KEM-1024 encapsulation key"));
         }
         // Anti-hijack: non-self change with value is rejected; every change
         // output commits to derive_pk(change.subaddr), never to a caller pk.
@@ -603,46 +663,94 @@ impl ColdSignerV1 {
             return Err(reject("value conservation failed"));
         }
 
-        let kind_v1 = classify_tx_kind_v1(&bundle.ct0, &bundle.ct1);
-        let kind = match kind_v1 {
-            TxKindV1::Normal => {
-                if bundle.exit_openings.is_some() {
-                    return Err(reject("Normal bundle carries exit openings"));
-                }
-                validate_normal_ciphertext_v1(&bundle.ct0)
-                    .map_err(|_| reject("ct0 is not Normal v1"))?;
-                validate_normal_ciphertext_v1(&bundle.ct1)
-                    .map_err(|_| reject("ct1 is not Normal v1"))?;
-                TxKind::Normal
+        let (ct0, ct1, kind) = if let Some(openings) = &bundle.exit_openings {
+            let expected_openings = [
+                ExitOpeningV1 {
+                    value: bundle.recipient.value,
+                    pk: bundle.recipient.pk,
+                    rho: bundle.recipient.rho,
+                    rcm: bundle.recipient.rcm,
+                },
+                ExitOpeningV1 {
+                    value: bundle.change.value,
+                    pk: change_pk,
+                    rho: bundle.change.rho,
+                    rcm: bundle.change.rcm,
+                },
+            ];
+            if *openings != expected_openings {
+                return Err(reject("exit openings do not match bundle outputs"));
             }
-            TxKindV1::TurnstileExit => {
-                let openings = bundle
-                    .exit_openings
-                    .as_ref()
-                    .ok_or_else(|| reject("TurnstileExit openings missing"))?;
-                let exit_total = validate_turnstile_exit_v1(
-                    &self.g_pool1,
-                    &[recipient_cm, change_cm],
-                    openings,
-                    &bundle.ct0,
-                    &bundle.ct1,
-                )
-                .map_err(|_| reject("TurnstileExit validation failed"))?;
-                if exit_total as u128 != bundle.recipient.value as u128 + bundle.change.value as u128 {
-                    return Err(reject("exit openings do not match bundle output values"));
-                }
-                let digest = exit_openings_digest_v1(&self.g_pool1, openings)
-                    .map_err(|_| reject("exit digest failed"))?;
-                let _ = digest;
-                TxKind::TurnstileExit
+            let ct0 = turnstile_exit_ciphertext_v1(&self.g_pool1, openings)
+                .map_err(|_| reject("exit ciphertext construction failed"))?;
+            let ct1 = [0u8; CT_V1_LEN];
+            let exit_total = validate_turnstile_exit_v1(
+                &self.g_pool1,
+                &[recipient_cm, change_cm],
+                openings,
+                &ct0,
+                &ct1,
+            )
+            .map_err(|_| reject("TurnstileExit validation failed"))?;
+            if exit_total as u128
+                != bundle.recipient.value as u128 + bundle.change.value as u128
+            {
+                return Err(reject("exit openings do not match bundle output values"));
             }
-            TxKindV1::Invalid => return Err(reject("invalid ciphertext classification")),
+            (ct0, ct1, TxKind::TurnstileExit)
+        } else {
+            let recipient_bundle = crate::AddressBundle {
+                pk: bundle.recipient.pk,
+                ek_kem: bundle.recipient.ek_kem,
+            };
+            let recipient_memo = if bundle.recipient.memo.is_empty() {
+                MemoV1::Empty
+            } else {
+                MemoV1::Utf8(bundle.recipient.memo.clone())
+            };
+            let seed = Zeroizing::new(os_random::<32>()?);
+            let (enc0, shared_secret) = encrypt_note_v1_with_memo_with_seed_and_secret(
+                &self.g_pool1,
+                &recipient_bundle,
+                bundle.recipient.value,
+                &bundle.recipient.rho,
+                &bundle.recipient.rcm,
+                &recipient_memo,
+                &seed,
+            )?;
+            let record = make_outgoing_record_v1(
+                &self.g_pool1,
+                &self.ovk,
+                &bundle.change.rho,
+                &bundle.change.rcm,
+                &bundle.recipient.pk,
+                bundle.recipient.value,
+                &bundle.recipient.rho,
+                &bundle.recipient.rcm,
+                &shared_secret,
+                bundle.recipient.memo.as_bytes(),
+            )?;
+            let ct1 = encrypt_outgoing_record_output_v1(
+                &self.g_pool1,
+                &change_bundle,
+                bundle.change.value,
+                &bundle.change.rho,
+                &bundle.change.rcm,
+                &record,
+            )?
+            .ciphertext;
+            let ct0 = enc0.ciphertext;
+            validate_normal_ciphertext_v1(&ct0)
+                .map_err(|_| reject("internally built ct0 is not Normal v1"))?;
+            validate_normal_ciphertext_v1(&ct1)
+                .map_err(|_| reject("internally built ct1 is not Normal v1"))?;
+            (ct0, ct1, TxKind::Normal)
         };
 
         // Construct the complete statement and native witness; relation_v1 is
         // the final canonical/field/path/conservation/ct-binding check.
         let g_field = digest_to_field_v1(&self.g_pool1)?;
-        let ct_digest = gram_pow::ct_binding_digest_v1(&self.g_pool1, &bundle.ct0, &bundle.ct1)
+        let ct_digest = gram_pow::ct_binding_digest_v1(&self.g_pool1, &ct0, &ct1)
             .map_err(|_| reject("ct digest failed"))?;
         let statement = StatementV1 {
             g_pool1: g_field,
@@ -710,7 +818,7 @@ impl ColdSignerV1 {
                 value_limbs_v1(bundle.change.value),
             ],
             fee: value_limbs_v1(bundle.fee),
-            ct: [bundle.ct0.to_vec(), bundle.ct1.to_vec()],
+            ct: [ct0.to_vec(), ct1.to_vec()],
         };
         relation_v1(&statement, &witness)
             .map_err(|error| reject(&format!("relation_v1 rejected bundle: {error:?}")))?;
@@ -725,7 +833,7 @@ impl ColdSignerV1 {
                 rho: bundle.recipient.rho,
                 rcm: bundle.recipient.rcm,
                 commitment: recipient_cm,
-                ciphertext: bundle.ct0,
+                ciphertext: ct0,
             },
             TxOutputSpecV1 {
                 value: bundle.change.value,
@@ -733,7 +841,7 @@ impl ColdSignerV1 {
                 rho: bundle.change.rho,
                 rcm: bundle.change.rcm,
                 commitment: change_cm,
-                ciphertext: bundle.ct1,
+                ciphertext: ct1,
             },
         ];
         let request = TxProveRequestV1 {
@@ -754,14 +862,22 @@ impl ColdSignerV1 {
             input_count: bundle_input_count as u8,
             input_subaddrs,
             recipient_pk: bundle.recipient.pk,
+            recipient_ek_fingerprint: {
+                let mut fp = [0u8; 32];
+                fp.copy_from_slice(
+                    &sha512(&[b"gram/v1/recipient-ek-fingerprint", &bundle.recipient.ek_kem])[..32],
+                );
+                fp
+            },
+            recipient_memo: bundle.recipient.memo.clone(),
             recipient_value: bundle.recipient.value,
             change_subaddr: bundle.change.subaddr,
             change_pk,
             change_value: bundle.change.value,
             change_is_self: bundle.change.is_self,
+            is_exit: kind == TxKind::TurnstileExit,
             kind,
         };
-        let _ = change_bundle;
         Ok((request, summary))
     }
 
@@ -900,16 +1016,20 @@ impl UnsignedSpendBundleV1 {
             }
         }
         put_digest(&mut payload, &self.recipient.pk)?;
+        payload.extend_from_slice(&self.recipient.ek_kem);
         payload.extend_from_slice(&self.recipient.value.to_le_bytes());
         put_words(&mut payload, &self.recipient.rho);
         put_words(&mut payload, &self.recipient.rcm);
+        if self.recipient.memo.len() > 88 {
+            return Err(WalletError::InvalidColdBundle);
+        }
+        payload.push(self.recipient.memo.len() as u8);
+        payload.extend_from_slice(self.recipient.memo.as_bytes());
         payload.push(u8::from(self.change.is_self));
         payload.extend_from_slice(&self.change.subaddr.to_le_bytes());
         payload.extend_from_slice(&self.change.value.to_le_bytes());
         put_words(&mut payload, &self.change.rho);
         put_words(&mut payload, &self.change.rcm);
-        payload.extend_from_slice(&self.ct0);
-        payload.extend_from_slice(&self.ct1);
         match &self.exit_openings {
             None => payload.push(0),
             Some(openings) => {
@@ -977,12 +1097,33 @@ impl UnsignedSpendBundleV1 {
                 pos_bits,
                 siblings,
             });
+            if !is_dummy && subaddr >= MAX_GAP_V1 {
+                return Err(WalletError::InvalidColdBundle);
+            }
         }
+        let recipient_pk = cur.digest()?;
+        let mut ek_kem = [0u8; gram_crypto::ML_KEM_1024_PUBLIC_KEY_LEN];
+        ek_kem.copy_from_slice(cur.take(gram_crypto::ML_KEM_1024_PUBLIC_KEY_LEN)?);
+        if ml_kem::encapsulate(&ek_kem, &[0u8; 32]).is_err() {
+            return Err(WalletError::InvalidColdBundle);
+        }
+        let recipient_value = cur.u64()?;
+        let recipient_rho = cur.words()?;
+        let recipient_rcm = cur.words()?;
+        let memo_len = cur.u8()? as usize;
+        if memo_len > 88 {
+            return Err(WalletError::InvalidColdBundle);
+        }
+        let recipient_memo = std::str::from_utf8(cur.take(memo_len)?)
+            .map_err(|_| WalletError::InvalidColdBundle)?
+            .to_string();
         let recipient = BundleRecipientV1 {
-            pk: cur.digest()?,
-            value: cur.u64()?,
-            rho: cur.words()?,
-            rcm: cur.words()?,
+            pk: recipient_pk,
+            ek_kem,
+            value: recipient_value,
+            rho: recipient_rho,
+            rcm: recipient_rcm,
+            memo: recipient_memo,
         };
         let change = BundleChangeV1 {
             is_self: cur.bool()?,
@@ -991,10 +1132,12 @@ impl UnsignedSpendBundleV1 {
             rho: cur.words()?,
             rcm: cur.words()?,
         };
-        let mut ct0 = [0u8; CT_V1_LEN];
-        ct0.copy_from_slice(cur.take(CT_V1_LEN)?);
-        let mut ct1 = [0u8; CT_V1_LEN];
-        ct1.copy_from_slice(cur.take(CT_V1_LEN)?);
+        if change.subaddr >= MAX_GAP_V1 {
+            return Err(WalletError::InvalidColdBundle);
+        }
+        if !change.is_self {
+            return Err(WalletError::InvalidColdBundle);
+        }
         let exit_openings = match cur.u8()? {
             0 => None,
             1 => {
@@ -1017,8 +1160,6 @@ impl UnsignedSpendBundleV1 {
             inputs,
             recipient,
             change,
-            ct0,
-            ct1,
             exit_openings,
         })
     }
@@ -1026,7 +1167,8 @@ impl UnsignedSpendBundleV1 {
 
 /// Remaining fixed suffix after the input count: recipient(112) + change(81)
 /// + ct0/ct1(3704) + exit flag(1) + checksum(8).
-const UNISGNED_CHECK_MIN_SUFFIX: usize = 48 + 8 + 16 + 16 + 1 + 4 + 8 + 16 + 16 + 2 * CT_V1_LEN + 1 + 8;
+const UNISGNED_CHECK_MIN_SUFFIX: usize =
+    48 + 1568 + 8 + 16 + 16 + 1 + 1 + 4 + 8 + 16 + 16 + 1 + 8;
 
 impl ColdSignSummary {
     /// True when the canonical anti-hijack change result is self-owned and the

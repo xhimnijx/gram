@@ -93,14 +93,16 @@ pub fn select_coins_v1(
     for left in 0..eligible.len() {
         for right in (left + 1)..eligible.len() {
             let (a, b) = (eligible[left], eligible[right]);
-            let sum = a.value.saturating_add(b.value);
+            let Some(sum) = a.value.checked_add(b.value) else {
+                continue;
+            };
             if sum < required {
                 continue;
             }
             let better = match best {
                 None => true,
                 Some((x, y)) => {
-                    let best_sum = x.value.saturating_add(y.value);
+                    let best_sum = x.value.checked_add(y.value).unwrap_or(u64::MAX);
                     sum < best_sum || (sum == best_sum && (a.id, b.id) < (x.id, y.id))
                 }
             };
@@ -110,7 +112,10 @@ pub fn select_coins_v1(
         }
     }
     if let Some((a, b)) = best {
-        let sum = a.value.saturating_add(b.value);
+        let sum = a
+            .value
+            .checked_add(b.value)
+            .ok_or(crate::WalletError::InvalidMemo)?;
         return Ok(CoinSelectionV1::BestTwo {
             ids: [a.id, b.id],
             values: [a.value, b.value],

@@ -34,7 +34,7 @@ pub fn bip39_english_words() -> Vec<&'static str> {
     words
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct ParsedMnemonicV1 {
     pub entropy: [u8; 32],
     pub birthday_week: u16,
@@ -42,6 +42,17 @@ pub struct ParsedMnemonicV1 {
     /// explicit birthday height argument.
     pub birthday_height: u64,
     pub word_count: u8,
+}
+
+impl std::fmt::Debug for ParsedMnemonicV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedMnemonicV1")
+            .field("entropy", &"<redacted>")
+            .field("birthday_week", &self.birthday_week)
+            .field("birthday_height", &self.birthday_height)
+            .field("word_count", &self.word_count)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,7 +79,13 @@ pub const ARGON2_FAST_V1: Argon2ParamsV1 = Argon2ParamsV1 {
 };
 
 pub fn argon2_params_allowed_v1(params: Argon2ParamsV1) -> bool {
-    if params.m_kib == 0 || params.t == 0 || params.p == 0 {
+    if params.m_kib == 0
+        || params.t == 0
+        || params.p == 0
+        || params.m_kib > 262_144
+        || params.t > 8
+        || params.p > 4
+    {
         return false;
     }
     let production = params.m_kib >= 65_536 && params.t >= 3 && params.p >= 1;
@@ -274,15 +291,28 @@ pub fn argon2id_hash_v1(
     Ok(output)
 }
 
-/// `master_key = Argon2id(mnemonic || 0x00 || passphrase,
+fn parse_mnemonic_for_master_v1(phrase: &str) -> Result<ParsedMnemonicV1, WalletError> {
+    // Birthday is not part of the canonical master preimage; 24-word parsing
+    // only needs a dummy height because entropy/checksum are independent of it.
+    match phrase.split_whitespace().count() {
+        24 => parse_mnemonic_24_v1(phrase, 0),
+        25 => parse_mnemonic_25_v1(phrase),
+        _ => Err(WalletError::InvalidMnemonic),
+    }
+}
+
+/// `master_key = Argon2id(parsed_entropy32 || 0x00 || passphrase,
 /// salt = "gram/v1/mnemonic-passphrase", m,t,p, 32 bytes)`.
+/// Parsing/validation happens first; whitespace variants and equivalent
+/// 24/25-word encodings of the same entropy derive the identical master key.
 pub fn master_key_v1(
     mnemonic: &str,
     passphrase: &str,
     params: Argon2ParamsV1,
 ) -> Result<Zeroizing<[u8; 32]>, WalletError> {
-    let mut password = Zeroizing::new(Vec::with_capacity(mnemonic.len() + passphrase.len() + 1));
-    password.extend_from_slice(mnemonic.as_bytes());
+    let parsed = parse_mnemonic_for_master_v1(mnemonic)?;
+    let mut password = Zeroizing::new(Vec::with_capacity(33 + passphrase.len()));
+    password.extend_from_slice(&parsed.entropy);
     password.push(0);
     password.extend_from_slice(passphrase.as_bytes());
     argon2id_hash_v1(&password, MNEMONIC_PASSPHRASE_SALT_V1, params)
@@ -291,6 +321,35 @@ pub fn master_key_v1(
 #[cfg(any(test, feature = "test-utils"))]
 pub fn master_key_fast_v1(mnemonic: &str, passphrase: &str) -> Result<Zeroizing<[u8; 32]>, WalletError> {
     master_key_v1(mnemonic, passphrase, ARGON2_FAST_V1)
+}
+
+/// Private outgoing-view key: `SHA512("gram/v1/ovk" || master || accountLE)[..32]`.
+pub fn ovk_from_master_v1(master: &[u8; 32], account: u32) -> Zeroizing<[u8; 32]> {
+    let mut hasher = Sha512::new();
+    hasher.update(b"gram/v1/ovk");
+    hasher.update(master);
+    hasher.update(account.to_le_bytes());
+    let mut finalize = hasher.finalize();
+    let mut digest = Zeroizing::new([0u8; 64]);
+    digest.copy_from_slice(finalize.as_slice());
+    finalize.as_mut_slice().zeroize();
+    let mut ovk = Zeroizing::new([0u8; 32]);
+    ovk.copy_from_slice(&digest[..32]);
+    ovk
+}
+
+/// Legacy seed-derived private ovk: `SHA512("gram/v1/ovk-seed" || seed)[..32]`.
+pub fn ovk_from_seed_v1(seed: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let mut hasher = Sha512::new();
+    hasher.update(b"gram/v1/ovk-seed");
+    hasher.update(seed);
+    let mut finalize = hasher.finalize();
+    let mut digest = Zeroizing::new([0u8; 64]);
+    digest.copy_from_slice(finalize.as_slice());
+    finalize.as_mut_slice().zeroize();
+    let mut ovk = Zeroizing::new([0u8; 32]);
+    ovk.copy_from_slice(&digest[..32]);
+    ovk
 }
 
 fn validate_words_v1(words: &[u32; 4]) -> Result<(), WalletError> {
@@ -310,17 +369,16 @@ pub fn derive_subaddress_sk_v1(
 ) -> Result<Zeroizing<[u32; 4]>, WalletError> {
     let mut counter = 0u32;
     loop {
-        let digest: [u8; 64] = Sha512::digest(
-            [
-                SUBADDR_SK_DOMAIN_V1,
-                &master[..],
-                &account.to_le_bytes()[..],
-                &idx.to_le_bytes()[..],
-                &counter.to_le_bytes()[..],
-            ]
-            .concat(),
-        )
-        .into();
+        let mut hasher = Sha512::new();
+        hasher.update(SUBADDR_SK_DOMAIN_V1);
+        hasher.update(master);
+        hasher.update(account.to_le_bytes());
+        hasher.update(idx.to_le_bytes());
+        hasher.update(counter.to_le_bytes());
+        let mut finalize = hasher.finalize();
+        let mut digest = Zeroizing::new([0u8; 64]);
+        digest.copy_from_slice(finalize.as_slice());
+        finalize.as_mut_slice().zeroize();
         let mut words = [0u32; 4];
         let mut ok = true;
         for (index, word) in words.iter_mut().enumerate() {
@@ -393,7 +451,7 @@ impl std::fmt::Debug for SubaddressSecretV1 {
             .field("idx", &self.idx)
             .field("sk", &"<redacted>")
             .field("pk", &self.pk)
-            .field("kem", &self.kem)
+            .field("kem", &"<redacted>")
             .finish()
     }
 }
@@ -427,6 +485,7 @@ pub fn wallet_keys_from_master_v1(
 ) -> Result<WalletKeys, WalletError> {
     let g_pool1 = gram_pow::hash_pool_v1(&g_chain);
     let derived = derive_subaddress_v1(master, &g_pool1, account, idx)?;
+    let ovk = ovk_from_master_v1(master, account);
     let kem = derived
         .kem
         .clone()
@@ -437,6 +496,7 @@ pub fn wallet_keys_from_master_v1(
         sk: derived.sk,
         pk: derived.pk,
         kem,
+        ovk: *ovk,
     })
 }
 
@@ -445,6 +505,8 @@ pub fn wallet_keys_from_master_v1(
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct FullViewKeyV1 {
     pub g_pool1: DigestV1,
+    /// Private outgoing-view key used to authenticate memo02 self-change records.
+    pub ovk: [u8; 32],
     pub birthday_week: u16,
     pub account: u32,
     pub gap: u32,
@@ -455,6 +517,7 @@ impl std::fmt::Debug for FullViewKeyV1 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FullViewKeyV1")
             .field("g_pool1", &self.g_pool1)
+            .field("ovk", &"<redacted>")
             .field("birthday_week", &self.birthday_week)
             .field("account", &self.account)
             .field("gap", &self.gap)
@@ -475,6 +538,7 @@ impl FullViewKeyV1 {
             return Err(WalletError::InvalidParams);
         }
         let mut addresses = Vec::with_capacity(gap as usize);
+        let ovk = ovk_from_master_v1(master, account);
         for idx in 0..gap {
             let derived = derive_subaddress_v1(master, g_pool1, account, idx)?;
             let kem = derived
@@ -490,6 +554,7 @@ impl FullViewKeyV1 {
         }
         Ok(Self {
             g_pool1: *g_pool1,
+            ovk: *ovk,
             birthday_week,
             account,
             gap,

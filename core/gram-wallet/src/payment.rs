@@ -2,13 +2,15 @@
 
 use gram_crypto::aes256_gcm_decrypt;
 use gram_pow::{
-    decode_digest_v1, encode_digest_v1, note_aead_aad_v1, note_commitment_v1, view_tag_v1,
-    CiphertextV1, DigestV1, CT_V1_AEAD_RANGE, DIGEST_V1_BYTES,
+    classify_tx_kind_v1, decode_digest_v1, encode_digest_v1, note_aead_aad_v1,
+    note_commitment_v1, validate_normal_ciphertext_v1, view_tag_v1, DigestV1, TxKindV1,
+    CT_V1_AEAD_RANGE, DIGEST_V1_BYTES,
 };
+use gram_storage::{BlockTransaction, TxKind};
 use gram_types::Hash;
 
-use crate::memo::decode_note_plaintext_with_memo_v1;
-use crate::{aead_key_nonce_v1, WalletError};
+use crate::memo::{decode_note_plaintext_with_memo_v1, MemoV1};
+use crate::{aead_key_nonce_v1, digest_to_field_v1, field_to_digest_v1, WalletError};
 
 pub const PAYMENT_PROOF_MAGIC_V1: &[u8; 8] = b"GRAMPAY1";
 pub const PAYMENT_PROOF_LEN_V1: usize = 8 + 48 + 64 + 1 + 48 + 8 + 16 + 16 + 32; // 241
@@ -277,30 +279,64 @@ pub fn export_payment_proof_v1(
     )
 }
 
-/// Verify a portable payment proof against the expected pool, txid, recipient
-/// and ciphertext. Returns the verified value and decrypted UTF-8/raw memo.
+/// Hardened portable proof verification against the full canonical tx.
+/// Normal-only; binds statement g/commitment/ct, txid, recipient, value floor,
+/// view tag, AEAD AAD/plaintext opening and memo (Outgoing memo rejected).
 pub fn verify_payment_proof_v1(
     proof: &PaymentProofV1,
+    tx: &BlockTransaction,
     expected_g_pool1: &DigestV1,
-    expected_txid: &Hash,
     expected_recipient_pk: &DigestV1,
-    ciphertext: &CiphertextV1,
+    min_value: u64,
 ) -> Result<VerifiedPaymentV1, WalletError> {
     if proof.g_pool1 != *expected_g_pool1
-        || proof.txid != *expected_txid
         || proof.recipient_pk != *expected_recipient_pk
         || proof.output_index > 1
-        || proof.value == 0
+        || min_value < 1
+        || proof.value < min_value
         || !canonical_words(&proof.rho)
         || !canonical_words(&proof.rcm)
     {
         return Err(WalletError::InvalidPaymentProof);
     }
-    let g_bytes = encode_digest_v1(expected_g_pool1).map_err(|_| WalletError::InvalidPaymentProof)?;
-    if ciphertext[0] != 1 {
+    encode_digest_v1(&proof.recipient_pk).map_err(|_| WalletError::InvalidPaymentProof)?;
+    encode_digest_v1(expected_g_pool1).map_err(|_| WalletError::InvalidPaymentProof)?;
+    let g_expected = digest_to_field_v1(expected_g_pool1)
+        .map_err(|_| WalletError::InvalidPaymentProof)?;
+    if tx.statement.g_pool1 != g_expected {
         return Err(WalletError::InvalidPaymentProof);
     }
-    if ciphertext[1] != view_tag_v1(&proof.shared_secret, &g_bytes) {
+    if tx
+        .txid()
+        .map_err(|_| WalletError::InvalidPaymentProof)?
+        != proof.txid
+    {
+        return Err(WalletError::InvalidPaymentProof);
+    }
+    if tx.kind().map_err(|_| WalletError::InvalidPaymentProof)? != TxKind::Normal
+        || classify_tx_kind_v1(&tx.ct0, &tx.ct1) != TxKindV1::Normal
+        || tx.exit_openings.is_some()
+    {
+        return Err(WalletError::InvalidPaymentProof);
+    }
+    validate_normal_ciphertext_v1(&tx.ct0).map_err(|_| WalletError::InvalidPaymentProof)?;
+    validate_normal_ciphertext_v1(&tx.ct1).map_err(|_| WalletError::InvalidPaymentProof)?;
+    let idx = proof.output_index as usize;
+    let expected_cm = field_to_digest_v1(&tx.statement.cm_out[idx]);
+    let ciphertext = if idx == 0 { &tx.ct0 } else { &tx.ct1 };
+    let expected_commitment = note_commitment_v1(
+        expected_g_pool1,
+        proof.value,
+        expected_recipient_pk,
+        &proof.rho,
+        &proof.rcm,
+    )
+    .map_err(|_| WalletError::InvalidPaymentProof)?;
+    if expected_commitment != expected_cm {
+        return Err(WalletError::InvalidPaymentProof);
+    }
+    let g_bytes = encode_digest_v1(expected_g_pool1).map_err(|_| WalletError::InvalidPaymentProof)?;
+    if ciphertext[0] != 1 || ciphertext[1] != view_tag_v1(&proof.shared_secret, &g_bytes) {
         return Err(WalletError::InvalidPaymentProof);
     }
     let (key, nonce) = aead_key_nonce_v1(&proof.shared_secret, &g_bytes);
@@ -312,19 +348,10 @@ pub fn verify_payment_proof_v1(
     if value != proof.value || rho != proof.rho || rcm != proof.rcm {
         return Err(WalletError::InvalidPaymentProof);
     }
-    let commitment = note_commitment_v1(
-        expected_g_pool1,
-        value,
-        expected_recipient_pk,
-        &rho,
-        &rcm,
-    )
-    .map_err(|_| WalletError::InvalidPaymentProof)?;
-    let _ = commitment;
     let memo_bytes = match memo {
-        crate::memo::MemoV1::Empty => Vec::new(),
-        crate::memo::MemoV1::Utf8(text) => text.into_bytes(),
-        crate::memo::MemoV1::Outgoing(record) => record.memo,
+        MemoV1::Empty => Vec::new(),
+        MemoV1::Utf8(text) => text.into_bytes(),
+        MemoV1::Outgoing(_) => return Err(WalletError::InvalidPaymentProof),
     };
     Ok(VerifiedPaymentV1 {
         value,

@@ -26,9 +26,6 @@ fn header_params_v1(header: &[u8]) -> Result<Argon2ParamsV1, WalletError> {
     let m_kib = u32::from_le_bytes(header[25..29].try_into().unwrap());
     let t = u32::from_le_bytes(header[29..33].try_into().unwrap());
     let p = u32::from_le_bytes(header[33..37].try_into().unwrap());
-    if m_kib > 1_048_576 || t > 16 || p > 16 {
-        return Err(WalletError::CorruptState);
-    }
     let params = Argon2ParamsV1 { m_kib, t, p };
     if !argon2_params_allowed_v1(params) {
         return Err(WalletError::CorruptState);

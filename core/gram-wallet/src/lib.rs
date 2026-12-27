@@ -25,7 +25,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::memo::{
     decode_note_plaintext_with_memo_v1, encode_note_plaintext_with_memo_v1, MemoV1,
-    OutgoingPaymentRecord, OutgoingRecordV1,
+    OutgoingPaymentRecord, OutgoingRecordV1, verify_outgoing_record_mac_v1,
 };
 
 pub mod pow;
@@ -197,6 +197,9 @@ pub struct WalletKeys {
     pub pk: DigestV1,
     /// Per-wallet ML-KEM-1024 keypair used for `ct_v1` encapsulation.
     pub kem: MlKemKeyPair,
+    /// Private outgoing-view key authenticating memo02 records; never part of
+    /// the public address.
+    pub ovk: [u8; 32],
 }
 
 impl fmt::Debug for WalletKeys {
@@ -206,7 +209,8 @@ impl fmt::Debug for WalletKeys {
             .field("g_pool1", &self.g_pool1)
             .field("pk", &self.pk)
             .field("sk", &"<redacted>")
-            .field("kem", &self.kem)
+            .field("kem", &"<redacted>")
+            .field("ovk", &"<redacted>")
             .finish()
     }
 }
@@ -241,12 +245,14 @@ impl WalletKeys {
         let g_field = digest_to_field_v1(&g_pool1)?;
         let sk_field = words_to_field_v1(&sk)?;
         let pk = field_to_digest_v1(&hash_addr_v1(&g_field, &sk_field));
+        let ovk = *crate::mnemonic::ovk_from_seed_v1(seed);
         Ok(Self {
             g_chain,
             g_pool1,
             sk,
             pk,
             kem,
+            ovk,
         })
     }
 
@@ -350,15 +356,23 @@ impl WalletKeys {
             return Err(WalletError::NotMine);
         }
         let outgoing = match &memo {
-            MemoV1::Outgoing(record) => Some(OutgoingPaymentRecord {
-                commitment,
-                pk: record.pk,
-                value: record.value,
-                rho: record.rho,
-                rcm: record.rcm,
-                sent_shared_secret: record.sent_shared_secret,
-                memo: record.memo.clone(),
-            }),
+            MemoV1::Outgoing(record) => {
+                if verify_outgoing_record_mac_v1(&self.g_pool1, &self.ovk, &rho, &rcm, record)
+                    .is_err()
+                {
+                    return Err(WalletError::NotMine);
+                }
+                Some(OutgoingPaymentRecord {
+                    commitment,
+                    pk: record.pk,
+                    value: record.value,
+                    rho: record.rho,
+                    rcm: record.rcm,
+                    sent_shared_secret: record.sent_shared_secret,
+                    ovk_mac: record.ovk_mac,
+                    memo: record.memo.clone(),
+                })
+            }
             _ => None,
         };
         if value == 0 {
@@ -366,6 +380,8 @@ impl WalletKeys {
                 return Ok(ScannedOutputV1 {
                     spendable: None,
                     outgoing,
+                    self_rho: rho,
+                    self_rcm: rcm,
                 });
             }
             return Err(WalletError::NotMine);
@@ -394,6 +410,8 @@ impl WalletKeys {
                 nullifier,
             }),
             outgoing,
+            self_rho: rho,
+            self_rcm: rcm,
         })
     }
 
@@ -415,6 +433,9 @@ impl WalletKeys {
 pub struct ScannedOutputV1 {
     pub spendable: Option<ScannedNote>,
     pub outgoing: Option<OutgoingPaymentRecord>,
+    /// Opening of the scanned self output (needed for memo02 ovk MAC checks).
+    pub self_rho: [u32; 4],
+    pub self_rcm: [u32; 4],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -573,8 +594,9 @@ pub fn encrypt_note_v1(
     encrypt_note_v1_with_randomness(g_pool1, recipient, value, rho, rcm, &seed)
 }
 
-/// V1-4 memo-aware encryption (deterministic seed helper for tests).
-pub fn encrypt_note_v1_with_memo_with_seed(
+/// V1-4 memo-aware encryption (deterministic seed helper for tests), also
+/// returning the encapsulated shared secret for cold-change memo02 records.
+pub fn encrypt_note_v1_with_memo_with_seed_and_secret(
     g_pool1: &DigestV1,
     recipient: &AddressBundle,
     value: u64,
@@ -582,7 +604,7 @@ pub fn encrypt_note_v1_with_memo_with_seed(
     rcm: &[u32; 4],
     memo: &MemoV1,
     encapsulation_seed: &[u8; 32],
-) -> Result<EncryptedNoteV1, WalletError> {
+) -> Result<(EncryptedNoteV1, Zeroizing<[u8; 32]>), WalletError> {
     recipient.validate(g_pool1)?;
     let g_bytes = encode_digest_v1(g_pool1).map_err(|_| WalletError::InvalidDigest)?;
     let plaintext = Zeroizing::new(
@@ -606,11 +628,37 @@ pub fn encrypt_note_v1_with_memo_with_seed(
     }
     aead_bytes.copy_from_slice(&aead);
     let ciphertext = normal_ct_v1(tag, &kem_ct, &aead_bytes);
-    Ok(EncryptedNoteV1 {
-        commitment,
-        ciphertext,
-        view_tag: tag,
-    })
+    Ok((
+        EncryptedNoteV1 {
+            commitment,
+            ciphertext,
+            view_tag: tag,
+        },
+        shared_secret,
+    ))
+}
+
+/// V1-4 memo-aware deterministic encryption wrapper (callers that do not need
+/// the shared secret).
+pub fn encrypt_note_v1_with_memo_with_seed(
+    g_pool1: &DigestV1,
+    recipient: &AddressBundle,
+    value: u64,
+    rho: &[u32; 4],
+    rcm: &[u32; 4],
+    memo: &MemoV1,
+    encapsulation_seed: &[u8; 32],
+) -> Result<EncryptedNoteV1, WalletError> {
+    encrypt_note_v1_with_memo_with_seed_and_secret(
+        g_pool1,
+        recipient,
+        value,
+        rho,
+        rcm,
+        memo,
+        encapsulation_seed,
+    )
+    .map(|(encrypted, _)| encrypted)
 }
 
 /// Production memo-aware encryption with fresh OS encapsulation randomness.
@@ -648,6 +696,46 @@ pub fn encrypt_outgoing_record_output_v1(
         change_rcm,
         &memo,
     )
+}
+
+/// Explicit value-zero self output with Memo Empty for consolidation change.
+/// It is intentionally not accepted by `encrypt_note_v1` (which still rejects
+/// value zero); scanning recognizes it as invalid/zero and never credits it.
+pub fn encrypt_zero_value_self_output_v1(
+    g_pool1: &DigestV1,
+    self_bundle: &AddressBundle,
+    rho: &[u32; 4],
+    rcm: &[u32; 4],
+) -> Result<EncryptedNoteV1, WalletError> {
+    self_bundle.validate(g_pool1)?;
+    let g_bytes = encode_digest_v1(g_pool1).map_err(|_| WalletError::InvalidDigest)?;
+    let plaintext = Zeroizing::new(
+        crate::memo::encode_zero_value_self_plaintext_v1(rho, rcm)?,
+    );
+    let commitment = note_commitment_v1(g_pool1, 0, &self_bundle.pk, rho, rcm)
+        .map_err(|_| WalletError::InvalidDigest)?;
+    let seed = Zeroizing::new(os_random::<32>()?);
+    let (kem_ct, shared_secret) = ml_kem::encapsulate(&self_bundle.ek_kem, &seed)?;
+    let shared_secret = Zeroizing::new(shared_secret);
+    let tag = view_tag_v1(&shared_secret, &g_bytes);
+    let empty_aead = [0u8; CT_V1_LEN - CT_V1_AEAD_RANGE.start];
+    let base = normal_ct_v1(tag, &kem_ct, &empty_aead);
+    let aad = note_aead_aad_v1(&g_bytes, &base);
+    let (key, nonce) = aead_key_nonce_v1(&shared_secret, &g_bytes);
+    let key = Zeroizing::new(key);
+    let nonce = Zeroizing::new(nonce);
+    let aead = aes256_gcm_encrypt(&key, &nonce, &plaintext[..], &aad)?;
+    let mut aead_bytes = [0u8; CT_V1_LEN - CT_V1_AEAD_RANGE.start];
+    if aead.len() != aead_bytes.len() {
+        return Err(WalletError::InvalidCiphertext);
+    }
+    aead_bytes.copy_from_slice(&aead);
+    let ciphertext = normal_ct_v1(tag, &kem_ct, &aead_bytes);
+    Ok(EncryptedNoteV1 {
+        commitment,
+        ciphertext,
+        view_tag: tag,
+    })
 }
 
 /// Convenience helper: recompute a note commitment and map errors.

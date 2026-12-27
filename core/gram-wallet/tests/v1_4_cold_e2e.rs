@@ -1,14 +1,12 @@
 //! Phase V1-4 cross-subaddress watch-only + cold-sign REAL proof end-to-end.
 
-use gram_crypto::{aes256_gcm_encrypt, ml_kem};
 use gram_mempool::pool_v1::{
     Admission, ManualClock, Mempool as V1Mempool, MempoolConfig, RealMempoolVerifierV1,
 };
 use gram_mempool::RateKey;
 use gram_pow::{
-    encode_digest_v1, note_aead_aad_v1, note_commitment_v1, normal_ct_v1, subsidy_atoms,
-    view_tag_v1, CoinbaseOutputV1, CoinbaseV1, CiphertextV1, DigestV1, Header, CT_V1_AEAD_RANGE,
-    CT_V1_LEN, GENESIS_TIME, MAX_TARGET,
+    note_commitment_v1, subsidy_atoms, CoinbaseOutputV1, CoinbaseV1, Header, GENESIS_TIME,
+    MAX_TARGET,
 };
 use gram_storage::{empty_state_root, BlockTemplate, Storage, ValidationMode};
 use gram_types::{hash_tagged, Hash};
@@ -18,15 +16,10 @@ use gram_wallet::cold::{
     BundleChangeV1, BundleInputV1, BundleRecipientV1, ColdSignerV1, UnsignedSpendBundleV1,
     WatchOnlyWallet,
 };
-use gram_wallet::mnemonic::{
-    birthday_week_from_height_v1, mnemonic_from_entropy_25_v1,
-};
-use gram_wallet::memo::{encode_note_plaintext_with_memo_v1, MemoV1, OutgoingRecordV1};
-use gram_wallet::payment::{verify_payment_proof_v1, PaymentProofV1};
+use gram_wallet::mnemonic::mnemonic_from_entropy_25_v1;
+use gram_wallet::payment::verify_payment_proof_v1;
 use gram_wallet::pow::{PowWallet, RealSpendProverV1};
-use gram_wallet::{
-    aead_key_nonce_v1, encrypt_note_v1, WalletError, WalletKeys,
-};
+use gram_wallet::{encrypt_note_v1, WalletError, WalletKeys};
 
 fn chain_id() -> Hash {
     gram_pow::mainnet_chain_id(GENESIS_TIME).unwrap()
@@ -40,35 +33,11 @@ fn words(seed: u64, index: u8) -> [u32; 4] {
     })
 }
 
-fn build_ct_to(
-    recipient: &WalletKeys,
-    value: u64,
-    rho: [u32; 4],
-    rcm: [u32; 4],
-    memo: &MemoV1,
-    seed: [u8; 32],
-) -> (CiphertextV1, [u8; 32], DigestV1) {
-    let g_bytes = encode_digest_v1(&recipient.g_pool1).unwrap();
-    let pt = encode_note_plaintext_with_memo_v1(value, &rho, &rcm, memo).unwrap();
-    let (ct_kem, ss) = ml_kem::encapsulate(&recipient.bundle().ek_kem, &seed).unwrap();
-    let tag = view_tag_v1(&ss, &g_bytes);
-    let empty = [0u8; CT_V1_LEN - CT_V1_AEAD_RANGE.start];
-    let base = normal_ct_v1(tag, &ct_kem, &empty);
-    let aad = note_aead_aad_v1(&g_bytes, &base);
-    let (key, nonce) = aead_key_nonce_v1(&ss, &g_bytes);
-    let aead = aes256_gcm_encrypt(&key, &nonce, &pt, &aad).unwrap();
-    let mut aead_bytes = [0u8; CT_V1_LEN - CT_V1_AEAD_RANGE.start];
-    aead_bytes.copy_from_slice(&aead);
-    let ct = normal_ct_v1(tag, &ct_kem, &aead_bytes);
-    let cm = note_commitment_v1(&recipient.g_pool1, value, &recipient.pk, &rho, &rcm).unwrap();
-    (ct, ss, cm)
-}
-
 #[test]
 fn cold_sign_cross_subaddress_real_proof_mempool_storage_memo_payment_proof() {
     let chain = chain_id();
     let entropy = [0x3Cu8; 32];
-    let week = birthday_week_from_height_v1(1_000_000);
+    let week = 0u16;
     let phrase = mnemonic_from_entropy_25_v1(&entropy, week).unwrap();
     // The cold signer is derived from the 25-word phrase alone (no DB).
     let signer = ColdSignerV1::from_mnemonic_25_v1(&phrase, "", chain, 0).unwrap();
@@ -202,44 +171,19 @@ fn cold_sign_cross_subaddress_real_proof_mempool_storage_memo_payment_proof() {
     let mut pos1 = [false; 32];
     pos1[0] = true;
 
-    // Recipient output: real note + memo 0x01, with a known shared secret for
-    // the later PaymentProof.
+    // Recipient output: real note + memo 0x01. The cold signer builds both
+    // ciphertexts internally; the sender restores the resulting memo02.
     let recipient_rho = words(0x5100, 0);
     let recipient_rcm = words(0x5100, 1);
-    let (ct0, ss0, recipient_cm) = build_ct_to(
-        &recipient,
-        90_000,
-        recipient_rho,
-        recipient_rcm,
-        &MemoV1::Utf8("cold payment memo".to_string()),
-        [0x71; 32],
-    );
+    let recipient_cm =
+        note_commitment_v1(&g, 90_000, &recipient.pk, &recipient_rho, &recipient_rcm).unwrap();
     assert_eq!(
         recipient_cm,
         note_commitment_v1(&g, 90_000, &recipient.pk, &recipient_rho, &recipient_rcm).unwrap()
     );
     let change_rho = words(0x5100, 2);
     let change_rcm = words(0x5100, 3);
-    let change_bundle = signer.address_bundle_v1(0).unwrap();
     let sender0 = signer.wallet_keys_v1(0).unwrap();
-    let change_keys = sender0.clone();
-    let outgoing = OutgoingRecordV1 {
-        pk: recipient.pk,
-        value: 90_000,
-        rho: recipient_rho,
-        rcm: recipient_rcm,
-        sent_shared_secret: ss0,
-        memo: b"cold payment memo".to_vec(),
-    };
-    let (ct1, _, change_cm) = build_ct_to(
-        &change_keys,
-        60_000,
-        change_rho,
-        change_rcm,
-        &MemoV1::Outgoing(outgoing),
-        [0x72; 32],
-    );
-    let _ = change_cm;
 
     let bundle = UnsignedSpendBundleV1 {
         g_pool1: g,
@@ -268,9 +212,11 @@ fn cold_sign_cross_subaddress_real_proof_mempool_storage_memo_payment_proof() {
         ],
         recipient: BundleRecipientV1 {
             pk: recipient.pk,
+            ek_kem: recipient.bundle().ek_kem,
             value: 90_000,
             rho: recipient_rho,
             rcm: recipient_rcm,
+            memo: "cold payment memo".to_string(),
         },
         change: BundleChangeV1 {
             is_self: true,
@@ -279,8 +225,6 @@ fn cold_sign_cross_subaddress_real_proof_mempool_storage_memo_payment_proof() {
             rho: change_rho,
             rcm: change_rcm,
         },
-        ct0,
-        ct1,
         exit_openings: None,
     };
     let encoded = bundle.encode().unwrap();
@@ -324,38 +268,35 @@ fn cold_sign_cross_subaddress_real_proof_mempool_storage_memo_payment_proof() {
     let template = mempool.template();
     assert_eq!(template.len(), 1);
     assert_eq!(template[0].txid().unwrap(), txid);
-    let body107 = seal(
+    let _body107 = seal(
         &mut st,
         &mut ts,
         foreign_cb(107, FeeTier::Standard.fee(), 0x7001),
         template,
     );
     assert!(st.is_proof_verified(&txid).unwrap());
+    let tx = signed.transaction.clone();
+    let ct0 = tx.ct0;
+    let ct1 = tx.ct1;
 
     // Recipient view: credits the real note and verifies the portable payment
     // proof (memo included), while tampering is rejected.
     let mut telemetry = gram_wallet::ScanTelemetry::default();
     let scanned = recipient
-        .scan_output_v1(&recipient_cm, &bundle.ct0, &mut telemetry)
+        .scan_output_v1(&recipient_cm, &ct0, &mut telemetry)
         .unwrap();
     assert_eq!(scanned.spendable.as_ref().unwrap().value, 90_000);
     assert_eq!(telemetry.plaintext_notes, 1);
-    let proof = PaymentProofV1::new(
-        &g,
-        &txid,
-        0,
-        &recipient.pk,
-        90_000,
-        recipient_rho,
-        recipient_rcm,
-        ss0,
-    )
-    .unwrap();
+    let sender_wallet =
+        PowWallet::restore_from_mnemonic(&st, &phrase, "", 0, 4, None, 6).unwrap();
+    let proof = sender_wallet.export_payment_proof(&txid).unwrap();
     let verified =
-        verify_payment_proof_v1(&proof, &g, &txid, &recipient.pk, &bundle.ct0).unwrap();
+        verify_payment_proof_v1(&proof, &tx, &g, &recipient.pk, 90_000).unwrap();
     assert_eq!(verified.value, 90_000);
     assert_eq!(verified.memo, b"cold payment memo");
-    assert!(verify_payment_proof_v1(&proof, &g, &body107.header.block_id(), &recipient.pk, &bundle.ct0).is_err());
+    let mut other_tx = tx.clone();
+    other_tx.statement.fee += 1;
+    assert!(verify_payment_proof_v1(&proof, &other_tx, &g, &recipient.pk, 90_000).is_err());
 
     // Sender recovery from the memo 0x02 change output: positive self change
     // is spendable + outgoing record; the sent payment's memo/value are intact.
@@ -363,7 +304,7 @@ fn cold_sign_cross_subaddress_real_proof_mempool_storage_memo_payment_proof() {
     let change_scan = sender0
         .scan_output_v1(
             &note_commitment_v1(&g, 60_000, &pk0, &change_rho, &change_rcm).unwrap(),
-            &bundle.ct1,
+            &ct1,
             &mut telemetry,
         )
         .unwrap();
@@ -372,12 +313,18 @@ fn cold_sign_cross_subaddress_real_proof_mempool_storage_memo_payment_proof() {
     assert_eq!(record.pk, recipient.pk);
     assert_eq!(record.value, 90_000);
     assert_eq!(record.memo, b"cold payment memo");
+    // Watch-only recovery of the same memo02 record and recipient note.
+    let mut watch2 = WatchOnlyWallet::from_full_view_key(signer.full_view_key_v1(4).unwrap());
+    watch2.scan_storage(&st).unwrap();
+    assert_eq!(watch2.payments.len(), 1);
+    assert_eq!(watch2.payments[0].record.value, 90_000);
+    assert_eq!(watch2.payments[0].record.memo, b"cold payment memo");
 
     // Existing address codec works with a cold-derived pk.
     let _ = AddressV1 {
         network: gram_wallet::address::NetworkId::Mainnet,
         pk: pk0,
-        ek: change_bundle.ek_kem,
+        ek: sender0.bundle().ek_kem,
     };
     let _ = (encrypt_note_v1, wallet_error_variant_for_compile_only);
 }
@@ -546,7 +493,7 @@ fn real_consolidation_from_storage_restored_mnemonic_to_self_mempool_storage() {
         wallet.pending(&txid).unwrap().status,
         gram_wallet::pow::PendingStatus::Confirmed { height: 107, .. }
     ));
-    // Two 75,000 self notes are created; at tip 107 they are still unconfirmed.
-    assert_eq!(wallet.notes().filter(|note| note.value == 75_000).count(), 2);
+    // One 150,000 spendable self note + one non-credited value-zero output.
+    assert_eq!(wallet.notes().filter(|note| note.value == 150_000).count(), 1);
     assert_eq!(wallet.balances().unconfirmed, 150_000);
 }

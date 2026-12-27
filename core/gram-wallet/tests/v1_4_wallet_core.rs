@@ -2,6 +2,8 @@
 //! snapshot, memo/payment proof, coin selection).
 
 use gram_crypto::{aes256_gcm_encrypt, ml_kem};
+use gram_circuit_v1::types::StatementV1;
+use gram_storage::BlockTransaction;
 use gram_pow::{
     encode_digest_v1, note_aead_aad_v1, note_commitment_v1, normal_ct_v1,
     view_tag_v1, CiphertextV1, DigestV1, CT_V1_AEAD_RANGE, CT_V1_LEN, GENESIS_TIME,
@@ -22,12 +24,13 @@ use gram_wallet::mnemonic::{
 use gram_wallet::mnemonic;
 use gram_wallet::memo::{
     decode_memo_region_v1, decode_note_plaintext_with_memo_v1, encode_memo_region_v1,
-    encode_note_plaintext_with_memo_v1, MemoV1, OutgoingRecordV1,
+    encode_note_plaintext_with_memo_v1, make_outgoing_record_v1, MemoV1,
 };
 use gram_wallet::payment::{verify_payment_proof_v1, PaymentProofV1};
 use gram_wallet::{
     aead_key_nonce_v1, encrypt_note_v1, encrypt_note_v1_with_memo_with_seed,
-    encrypt_outgoing_record_output_v1, fresh_dummy_input_v1, WalletError, WalletKeys,
+    digest_to_field_v1, encrypt_outgoing_record_output_v1, fresh_dummy_input_v1, WalletError,
+    WalletKeys,
 };
 
 fn chain_id() -> Hash {
@@ -84,6 +87,17 @@ fn mnemonic_24_25_birthday_passphrase_subaddress_checksum() {
     let master_a2 = mnemonic::master_key_v1(&phrase25, "", ARGON2_PRODUCTION_V1).unwrap();
     assert_eq!(*master_a, *master_a2);
     assert_ne!(*master_a, *master_b);
+    // Canonicalization: whitespace/24-vs-25 encodings of the same entropy
+    // derive the identical master key (birthday is not part of the preimage).
+    let messy_phrase = format!(" \n\t{}  ", phrase25.replace(' ', "  \t"));
+    let master_messy = mnemonic::master_key_v1(&messy_phrase, "", ARGON2_PRODUCTION_V1).unwrap();
+    assert_eq!(*master_a, *master_messy);
+    let master24 =
+        mnemonic::master_key_v1(&phrase24, "passphrase", ARGON2_PRODUCTION_V1).unwrap();
+    assert_eq!(*master_b, *master24);
+    let parsed_debug = format!("{parsed25:?}");
+    assert!(parsed_debug.contains("<redacted>"));
+    assert!(!parsed_debug.contains("5a5a5a"));
     assert_eq!(mnemonic::bip39_english_words().len(), 2048);
 
     let chain = chain_id();
@@ -125,6 +139,11 @@ fn mnemonic_24_25_birthday_passphrase_subaddress_checksum() {
     ));
     #[cfg(feature = "test-utils")]
     assert!(mnemonic::master_key_v1(&phrase25, "", fast).is_ok());
+    let too_high = Argon2ParamsV1 { m_kib: 262_145, t: 3, p: 1 };
+    assert!(matches!(
+        mnemonic::master_key_v1(&phrase25, "", too_high),
+        Err(WalletError::InvalidParams)
+    ));
     let _ = (sub0.idx, fresh_dummy_input_v1(chain).unwrap().value);
 }
 
@@ -183,6 +202,8 @@ fn address_codec_network_prefixes_and_payment_uri() {
     );
     for bad in [
         format!("gram:{}?amount=abc", uri.address),
+        format!("gram:{}?amount=0", uri.address),
+        format!("gram:{}?memo={}", uri.address, "x".repeat(225)),
         format!("gram:{}?amount=1&unknown=x", uri.address),
         format!("gram:{}?memo=%ZZ", uri.address),
         format!("gram:{}?amount=1&amount=2", uri.address),
@@ -191,6 +212,20 @@ fn address_codec_network_prefixes_and_payment_uri() {
     ] {
         assert!(PaymentUriV1::parse(&bad).is_err(), "bad uri accepted: {bad}");
     }
+    assert!(PaymentUriV1 {
+        address: uri.address.clone(),
+        amount_atoms: Some(0),
+        memo: None
+    }
+    .format()
+    .is_err());
+    assert!(PaymentUriV1 {
+        address: uri.address.clone(),
+        amount_atoms: Some(1),
+        memo: Some("x".repeat(225))
+    }
+    .format()
+    .is_err());
 }
 
 #[test]
@@ -266,14 +301,21 @@ fn memo_00_01_02_scan_outgoing_sender_recovery_and_payment_proof() {
     assert_eq!(decode_memo_region_v1(&encode_memo_region_v1(&MemoV1::Empty).unwrap()).unwrap(), MemoV1::Empty);
     let utf = MemoV1::Utf8("hello memo".to_string());
     assert_eq!(decode_memo_region_v1(&encode_memo_region_v1(&utf).unwrap()).unwrap(), utf);
-    let record = OutgoingRecordV1 {
-        pk: recipient.pk,
-        value: 9,
-        rho: words(2, 0),
-        rcm: words(2, 1),
-        sent_shared_secret: [0x44; 32],
-        memo: b"lunch".to_vec(),
-    };
+    let change0_rho = words(3, 0);
+    let change0_rcm = words(3, 1);
+    let record = make_outgoing_record_v1(
+        &g,
+        &sender.ovk,
+        &change0_rho,
+        &change0_rcm,
+        &recipient.pk,
+        9,
+        &words(2, 0),
+        &words(2, 1),
+        &[0x44; 32],
+        b"lunch",
+    )
+    .unwrap();
     assert_eq!(
         decode_memo_region_v1(&encode_memo_region_v1(&MemoV1::Outgoing(record.clone())).unwrap()).unwrap(),
         MemoV1::Outgoing(record.clone())
@@ -287,6 +329,15 @@ fn memo_00_01_02_scan_outgoing_sender_recovery_and_payment_proof() {
     let mut bad_out = encode_memo_region_v1(&MemoV1::Outgoing(record.clone())).unwrap();
     bad_out[225] = 1;
     assert!(decode_memo_region_v1(&bad_out).is_err());
+    let mut invalid_utf8 = record.clone();
+    invalid_utf8.memo = vec![0xff, 0xfe];
+    assert!(encode_memo_region_v1(&MemoV1::Outgoing(invalid_utf8)).is_err());
+    let mut bad_utf8_region = encode_memo_region_v1(&MemoV1::Outgoing(record.clone())).unwrap();
+    bad_utf8_region[138] = 0xff;
+    assert!(decode_memo_region_v1(&bad_utf8_region).is_err());
+    let mut too_long = record.clone();
+    too_long.memo = vec![b'a'; 89];
+    assert!(encode_memo_region_v1(&MemoV1::Outgoing(too_long)).is_err());
 
     // Memo 0x00 existing encryption/decryption still works.
     let enc00 = encrypt_note_v1(&g, &sender.bundle(), 1234, &rho, &rcm).unwrap();
@@ -321,8 +372,8 @@ fn memo_00_01_02_scan_outgoing_sender_recovery_and_payment_proof() {
         &g,
         &sender.bundle(),
         0,
-        &words(3, 0),
-        &words(3, 1),
+        &change0_rho,
+        &change0_rcm,
         &record,
     )
     .unwrap();
@@ -339,13 +390,28 @@ fn memo_00_01_02_scan_outgoing_sender_recovery_and_payment_proof() {
     );
 
     // Memo 0x02 with positive self change: both spendable change and record.
+    let change1_rho = words(4, 0);
+    let change1_rcm = words(4, 1);
+    let record1 = make_outgoing_record_v1(
+        &g,
+        &sender.ovk,
+        &change1_rho,
+        &change1_rcm,
+        &recipient.pk,
+        9,
+        &words(2, 0),
+        &words(2, 1),
+        &[0x44; 32],
+        b"lunch",
+    )
+    .unwrap();
     let change1 = encrypt_outgoing_record_output_v1(
         &g,
         &sender.bundle(),
         5,
-        &words(4, 0),
-        &words(4, 1),
-        &record,
+        &change1_rho,
+        &change1_rcm,
+        &record1,
     )
     .unwrap();
     let mut t = gram_wallet::ScanTelemetry::default();
@@ -390,23 +456,115 @@ fn memo_00_01_02_scan_outgoing_sender_recovery_and_payment_proof() {
     let mut t = gram_wallet::ScanTelemetry::default();
     let scanned = recipient.scan_output_v1(&cm, &ct, &mut t).unwrap();
     assert_eq!(scanned.spendable.unwrap().value, value);
-    let txid = hash_tagged("gram/v1/v14-test/txid", &[b"payment-proof"]);
+    let statement = StatementV1 {
+        g_pool1: digest_to_field_v1(&g).unwrap(),
+        anchor_root: digest_to_field_v1(&g).unwrap(),
+        nf: [
+            digest_to_field_v1(&g).unwrap(),
+            digest_to_field_v1(&enc00.commitment).unwrap(),
+        ],
+        cm_out: [
+            digest_to_field_v1(&cm).unwrap(),
+            digest_to_field_v1(&enc00.commitment).unwrap(),
+        ],
+        fee: 10_000,
+        ct_binding_digest: digest_to_field_v1(&g).unwrap(),
+    };
+    let tx = BlockTransaction {
+        statement,
+        ct0: ct,
+        ct1: enc00.ciphertext,
+        proof: Vec::new(),
+        exit_openings: None,
+    };
+    let txid = tx.txid().unwrap();
     let proof = PaymentProofV1::new(&g, &txid, 0, &recipient.pk, value, rho, rcm, ss).unwrap();
     let bytes = proof.encode().unwrap();
     assert_eq!(PaymentProofV1::decode(&bytes).unwrap(), proof);
     assert_eq!(PaymentProofV1::from_hex(&proof.to_hex().unwrap()).unwrap(), proof);
     assert_eq!(PaymentProofV1::from_base64(&proof.to_base64().unwrap()).unwrap(), proof);
-    let verified = verify_payment_proof_v1(&proof, &g, &txid, &recipient.pk, &ct).unwrap();
+    let verified = verify_payment_proof_v1(&proof, &tx, &g, &recipient.pk, value).unwrap();
     assert_eq!(verified.value, value);
     assert_eq!(verified.memo, b"coffee");
     let mut bad_proof = proof.clone();
     bad_proof.value = value + 1;
-    assert!(verify_payment_proof_v1(&bad_proof, &g, &txid, &recipient.pk, &ct).is_err());
-    let other_txid = hash_tagged("gram/v1/v14-test/txid", &[b"other"]);
-    assert!(verify_payment_proof_v1(&proof, &g, &other_txid, &recipient.pk, &ct).is_err());
-    let mut bad_ct = ct;
-    bad_ct[1570] ^= 1;
-    assert!(verify_payment_proof_v1(&proof, &g, &txid, &recipient.pk, &bad_ct).is_err());
+    assert!(verify_payment_proof_v1(&bad_proof, &tx, &g, &recipient.pk, value).is_err());
+    let mut other_tx = tx.clone();
+    other_tx.statement.fee += 1;
+    assert!(verify_payment_proof_v1(&proof, &other_tx, &g, &recipient.pk, value).is_err());
+    let mut bad_ct = tx.clone();
+    bad_ct.ct0[1570] ^= 1;
+    assert!(verify_payment_proof_v1(&proof, &bad_ct, &g, &recipient.pk, value).is_err());
+    // Alice self-pay fraud: proof claims Alice as recipient but output commits Bob.
+    let alice_proof =
+        PaymentProofV1::new(&g, &txid, 0, &sender.pk, value, rho, rcm, ss).unwrap();
+    assert_eq!(
+        verify_payment_proof_v1(&alice_proof, &tx, &g, &sender.pk, value),
+        Err(WalletError::InvalidPaymentProof)
+    );
+    // Wrong output index, minimum value floor.
+    let mut wrong_idx = proof.clone();
+    wrong_idx.output_index = 1;
+    assert!(verify_payment_proof_v1(&wrong_idx, &tx, &g, &recipient.pk, value).is_err());
+    assert!(verify_payment_proof_v1(&proof, &tx, &g, &recipient.pk, value + 1).is_err());
+    // A Normal-classified tx carrying exit openings must be rejected.
+    let mut with_exit = tx.clone();
+    with_exit.exit_openings = Some([
+        gram_pow::ExitOpeningV1 {
+            value: 1,
+            pk: recipient.pk,
+            rho,
+            rcm,
+        },
+        gram_pow::ExitOpeningV1 {
+            value: 1,
+            pk: recipient.pk,
+            rho: words(9, 0),
+            rcm: words(9, 1),
+        },
+    ]);
+    assert!(verify_payment_proof_v1(&proof, &with_exit, &g, &recipient.pk, value).is_err());
+    // Outgoing memo02 is never a valid payment-proof recipient memo.
+    let mut outgoing_pt =
+        encode_note_plaintext_with_memo_v1(5, &change1_rho, &change1_rcm, &MemoV1::Outgoing(record1.clone())).unwrap();
+    let (out_ct, out_ss) = forge_memo_ciphertext(&sender, &mut outgoing_pt, [0x85; 32]);
+    let out_cm = note_commitment_v1(&g, 5, &sender.pk, &change1_rho, &change1_rcm).unwrap();
+    let out_tx = BlockTransaction {
+        statement: StatementV1 {
+            g_pool1: digest_to_field_v1(&g).unwrap(),
+            anchor_root: digest_to_field_v1(&g).unwrap(),
+            nf: [
+                digest_to_field_v1(&g).unwrap(),
+                digest_to_field_v1(&enc00.commitment).unwrap(),
+            ],
+            cm_out: [
+                digest_to_field_v1(&out_cm).unwrap(),
+                digest_to_field_v1(&enc00.commitment).unwrap(),
+            ],
+            fee: 10_000,
+            ct_binding_digest: digest_to_field_v1(&g).unwrap(),
+        },
+        ct0: out_ct,
+        ct1: enc00.ciphertext,
+        proof: Vec::new(),
+        exit_openings: None,
+    };
+    let out_txid = out_tx.txid().unwrap();
+    let out_proof = PaymentProofV1::new(
+        &g,
+        &out_txid,
+        0,
+        &sender.pk,
+        5,
+        change1_rho,
+        change1_rcm,
+        out_ss,
+    )
+    .unwrap();
+    assert_eq!(
+        verify_payment_proof_v1(&out_proof, &out_tx, &g, &sender.pk, 1),
+        Err(WalletError::InvalidPaymentProof)
+    );
     assert!(PaymentProofV1::decode(&bytes[..bytes.len() - 1]).is_err());
     let mut bad_bytes = bytes.clone();
     bad_bytes[0] ^= 1;
@@ -440,6 +598,16 @@ fn fee_tiers_cross_subaddress_watchonly_and_consolidation_plans() {
     assert_eq!(FeeTier::Standard.fee(), 10_000);
     assert_eq!(FeeTier::Priority.fee(), 20_000);
     assert_eq!(FeeTier::Urgent.fee(), 50_000);
+    let overflow = select_coins_v1(
+        &[coin(7, 100, true, false), coin(8, u64::MAX - 10, true, false)],
+        u64::MAX - 10_000,
+        FeeTier::Standard,
+    )
+    .unwrap();
+    assert!(
+        matches!(overflow, CoinSelectionV1::Fragmented(_)),
+        "overflowing pair must never be BestTwo: {overflow:?}"
+    );
     let target = 25_000u64;
     // Exact single: target + standard fee == 35_000.
     assert!(matches!(

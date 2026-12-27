@@ -207,6 +207,14 @@ fn percent_decode_v1(input: &str) -> Result<String, WalletError> {
 impl PaymentUriV1 {
     pub fn format(&self) -> Result<String, WalletError> {
         decode_address_v1(&self.address)?;
+        if self.amount_atoms == Some(0) {
+            return Err(WalletError::InvalidAddress);
+        }
+        if let Some(memo) = &self.memo {
+            if memo.len() > 224 {
+                return Err(WalletError::InvalidAddress);
+            }
+        }
         let mut out = format!("gram:{}", self.address);
         let mut query: Vec<String> = Vec::new();
         if let Some(amount) = self.amount_atoms {
@@ -242,13 +250,21 @@ impl PaymentUriV1 {
                         if amount_atoms.is_some() || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
                             return Err(WalletError::InvalidAddress);
                         }
-                        amount_atoms = Some(value.parse::<u64>().map_err(|_| WalletError::InvalidAddress)?);
+                        let amount = value.parse::<u64>().map_err(|_| WalletError::InvalidAddress)?;
+                        if amount == 0 {
+                            return Err(WalletError::InvalidAddress);
+                        }
+                        amount_atoms = Some(amount);
                     }
                     "memo" => {
                         if memo.is_some() {
                             return Err(WalletError::InvalidAddress);
                         }
-                        memo = Some(percent_decode_v1(value)?);
+                        let decoded = percent_decode_v1(value)?;
+                        if decoded.len() > 224 {
+                            return Err(WalletError::InvalidAddress);
+                        }
+                        memo = Some(decoded);
                     }
                     _ => return Err(WalletError::InvalidAddress),
                 }

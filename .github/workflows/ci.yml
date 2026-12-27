@@ -1,0 +1,89 @@
+name: pool_v1 CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/pool-v1' && github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_BUILD_JOBS: "4"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  check-and-invariants:
+    name: check and invariants
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+      (github.ref == 'refs/heads/pool-v1' || github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: dtolnay/rust-toolchain@807c3e19403fc1e274490ad35856ac39b69c19a1 # 1.97.0
+        with:
+          toolchain: "1.97.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
+      - name: Frozen hashes, unsafe ban, dependency gate
+        run: ./scripts/check_invariants.sh
+      - name: Check active pool_v1 crates
+        run: >-
+          cargo check -j 4
+          -p gram-circuit-v1 -p gram-pow -p gram-storage
+          -p gram-mempool -p gram-wallet --release
+
+  fast-tests:
+    name: fast non-STARK tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: dtolnay/rust-toolchain@807c3e19403fc1e274490ad35856ac39b69c19a1 # 1.97.0
+        with:
+          toolchain: "1.97.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
+      - name: gram-pow release tests
+        run: cargo test -j 4 -p gram-pow --release
+      - name: gram-mempool release tests
+        run: cargo test -j 4 -p gram-mempool --features test-utils --release -- --test-threads=1
+      - name: gram-wallet library tests
+        run: cargo test -j 4 -p gram-wallet --features test-utils --release --lib -- --test-threads=1
+      - name: gram-wallet non-STARK unit tests
+        run: cargo test -j 4 -p gram-wallet --features test-utils --release --test v1_4_wallet_core -- --test-threads=1
+      - name: gram-storage library tests
+        run: cargo test -j 4 -p gram-storage --release --lib -- --test-threads=1
+
+  real-stark-e2e:
+    name: real Plonky3 E2E
+    if: >-
+      (github.event_name == 'push' &&
+      (github.ref == 'refs/heads/pool-v1' || github.ref == 'refs/heads/main')) ||
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: dtolnay/rust-toolchain@807c3e19403fc1e274490ad35856ac39b69c19a1 # 1.97.0
+        with:
+          toolchain: "1.97.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
+      - name: gram-circuit-v1 release tests
+        run: cargo test -j 4 -p gram-circuit-v1 --release
+      - name: gram-storage full release tests
+        run: cargo test -j 4 -p gram-storage --features test-utils --release -- --test-threads=1
+      - name: gram-wallet full release tests
+        run: cargo test -j 4 -p gram-wallet --features test-utils --release -- --test-threads=1

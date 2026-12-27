@@ -1,6 +1,27 @@
-/target/
-/gram-zk-verifier/target/
-artifacts/
+# Rust build output and editor scratch
+target/
+**/*.rs.bk
+
+# Local wallet/database state and secrets
+*.redb
+*.redb.bak
+*.wallet
+.env*
+
+# Logs and OS/editor metadata
+*.log
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# VM, benchmark, and temporary artifacts
 /.phase1/
 /tools/
-*.log
+/artifacts/
+*.tmp
+*.bak
+*.swp
+*.qcow2
+*.iso
+*.pid

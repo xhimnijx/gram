@@ -1,0 +1,65 @@
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+   Compiling gram-wallet v0.1.0 (/home/gram/gram/core/gram-wallet)
+    Finished `release` profile [optimized] target(s) in 2m 29s
+     Running unittests src/lib.rs (target/release/deps/gram_wallet-556da429b4ba9a21)
+
+running 1 test
+test mnemonic::tests::embedded_bip39_english_wordlist_sha256_is_exact ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/v1_4_cold_e2e.rs (target/release/deps/v1_4_cold_e2e-9184c061c3bac62c)
+
+running 2 tests
+test cold_sign_cross_subaddress_real_proof_mempool_storage_memo_payment_proof ... ok
+test real_consolidation_from_storage_restored_mnemonic_to_self_mempool_storage ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 181.64s
+
+     Running tests/v1_4_restore_encrypted.rs (target/release/deps/v1_4_restore_encrypted-c3a80fff8a0e5897)
+
+running 3 tests
+test encrypted_multi_subaddress_restore_retains_all_keys_scan_and_spend_after_reopen ... ok
+test encrypted_pow_wallet_persists_wrong_password_bitflips_and_fresh_nonces ... ok
+test restore_from_25_seed_payments_change_positive_zero_export_and_consolidation ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 49.42s
+
+     Running tests/v1_4_wallet_core.rs (target/release/deps/v1_4_wallet_core-17cafd13ffec06ac)
+
+running 5 tests
+test address_codec_network_prefixes_and_payment_uri ... ok
+test encrypted_snapshot_wrong_password_bitflips_and_nonce_uniqueness ... ok
+test fee_tiers_cross_subaddress_watchonly_and_consolidation_plans ... ok
+test memo_00_01_02_scan_outgoing_sender_recovery_and_payment_proof ... ok
+test mnemonic_24_25_birthday_passphrase_subaddress_checksum ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.36s
+
+     Running tests/v1_wallet.rs (target/release/deps/v1_wallet-b15054982b3e4e06)
+
+running 13 tests
+test anchor_window_wraparound_reproofs_pending_synthetic ... ok
+test coinbase_maturity_activation_and_reorg_orphan_notes ... ok
+test dummy_normal_and_turnstile_exit_shapes_with_fee_and_config ... ok
+test durable_snapshot_round_trip ... ok
+test identity_ct_v1_fast_scan_and_200_foreign_output_telemetry ... ok
+test invalid_competing_block_is_atomic_in_memory_and_on_reopen ... ok
+test orphan_anchor_reproofs_with_new_witnesses_and_replacement ... ok
+test pending_input_conflict_drops_and_releases_reservations ... ok
+test randomized_multibranch_wallet_oracle_and_variable_maturity ... ok
+test real_proof_wallet_storage_e2e ... ok
+test real_wallet_mempool_storage_lifecycle_reorg_reproof_conflict_exit ... ok
+test scan_normal_collapses_post_decapsulation_failures_and_rejects_zero_encryption ... ok
+test valid_reorg_across_coinbase_activation_preserves_pending_and_reproves_once ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 433.56s
+
+   Doc-tests gram_wallet
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

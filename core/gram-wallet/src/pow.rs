@@ -15,7 +15,9 @@ use std::path::Path;
 use gram_circuit_v1::native::{hash_leaf_v1, hash_node_v1, WitnessV1};
 use gram_circuit_v1::types::{StatementV1, Val, FEE_MAX};
 use gram_circuit_v1::{prove_spend_v1, MAX_PROOF_V1_BYTES};
+use gram_crypto::ml_kem::MlKemKeyPair;
 use gram_crypto::os_random;
+use gram_crypto::{ML_KEM_1024_PRIVATE_KEY_LEN, ML_KEM_1024_PUBLIC_KEY_LEN};
 use gram_pow::{
     add_work, block_work, classify_tx_kind_v1, ct_binding_digest_v1,
     exit_openings_digest_v1, hash_pool_v1, note_commitment_v1,
@@ -23,16 +25,23 @@ use gram_pow::{
     validate_turnstile_exit_v1, DigestV1, ExitOpeningV1, TxKindV1, ANCHOR_WINDOW,
     CT_V1_LEN, MATURITY_BLOCKS,
 };
-use gram_storage::{commitment_empty_roots, BlockBody, BlockTransaction, TxKind};
+use gram_storage::{commitment_empty_roots, BlockBody, BlockTransaction, Storage, TxKind};
 use gram_types::Hash;
 use p3_field::PrimeCharacteristicRing;
 use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
+use zeroize::Zeroizing;
 
 use crate::{
     canonical_words_v1, digest_to_field_v1, encrypt_note_v1, field_to_digest_v1,
     fresh_dummy_input_v1, value_limbs_v1, words_to_field_v1, AddressBundle, DummyInputV1,
     EncryptedNoteV1, ScanTelemetry, WalletError, WalletKeys,
 };
+use crate::encsnap::{open_encrypted_snapshot_v1, seal_encrypted_snapshot_v1};
+use crate::memo::OutgoingPaymentRecord;
+use crate::mnemonic::{
+    master_key_v1, parse_mnemonic_v1, Argon2ParamsV1, ARGON2_PRODUCTION_V1,
+};
+use crate::payment::PaymentProofV1;
 
 pub const DEFAULT_NORMAL_CONFIRMATIONS: u64 = 6;
 pub const COINBASE_WALLET_CONFIRMATIONS: u64 = 6;
@@ -144,8 +153,20 @@ pub struct WalletNote {
     pub rcm: [u32; 4],
     pub created_height: u64,
     pub output_index: u8,
+    /// Subaddress index (0 = primary) that owns this note.
+    pub subaddr_idx: u32,
     pub origin: NoteOrigin,
     pub created_by_txid: Hash,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalletPaymentV1 {
+    pub txid: Hash,
+    pub height: u64,
+    pub recipient_output_index: u8,
+    pub record: OutgoingPaymentRecord,
+    pub ct0: [u8; CT_V1_LEN],
+    pub ct1: [u8; CT_V1_LEN],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -871,6 +892,7 @@ impl Encode for WalletNote {
         w.fixed4(&self.rcm);
         w.u64(self.created_height);
         w.u8(self.output_index);
+        w.u32(self.subaddr_idx);
         w.u8(self.origin.to_u8());
         w.hash(&self.created_by_txid);
     }
@@ -886,8 +908,84 @@ impl Decode for WalletNote {
             rcm: r.fixed4()?,
             created_height: r.u64()?,
             output_index: r.u8()?,
+            subaddr_idx: r.u32()?,
             origin: NoteOrigin::from_u8(r.u8()?)?,
             created_by_txid: <Hash as Decode>::decode(r)?,
+        })
+    }
+}
+
+impl Encode for WalletPaymentV1 {
+    fn encode(&self, w: &mut Writer) {
+        w.hash(&self.txid);
+        w.u64(self.height);
+        w.u8(self.recipient_output_index);
+        w.hash_v1(&self.record.commitment);
+        w.hash_v1(&self.record.pk);
+        w.u64(self.record.value);
+        w.fixed4(&self.record.rho);
+        w.fixed4(&self.record.rcm);
+        w.fixed(&self.record.sent_shared_secret);
+        w.bytes(&self.record.memo);
+        w.fixed(&self.ct0);
+        w.fixed(&self.ct1);
+    }
+}
+impl Decode for WalletPaymentV1 {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, PowWalletError> {
+        Ok(Self {
+            txid: <Hash as Decode>::decode(r)?,
+            height: r.u64()?,
+            recipient_output_index: r.u8()?,
+            record: OutgoingPaymentRecord {
+                commitment: decode_digest(r)?,
+                pk: decode_digest(r)?,
+                value: r.u64()?,
+                rho: r.fixed4()?,
+                rcm: r.fixed4()?,
+                sent_shared_secret: r.fixed()?,
+                memo: r.bytes()?,
+            },
+            ct0: r.fixed()?,
+            ct1: r.fixed()?,
+        })
+    }
+}
+
+impl Encode for WalletKeys {
+    fn encode(&self, w: &mut Writer) {
+        w.hash(&self.g_chain);
+        w.hash_v1(&self.g_pool1);
+        w.fixed4(&self.sk);
+        w.hash_v1(&self.pk);
+        w.fixed(&self.kem.encapsulation_key);
+        w.fixed(&self.kem.decapsulation_key);
+    }
+}
+
+impl Decode for WalletKeys {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, PowWalletError> {
+        let g_chain = <Hash as Decode>::decode(r)?;
+        let g_pool1 = decode_digest(r)?;
+        let sk = r.fixed4()?;
+        if sk.iter().any(|word| *word >= gram_pow::KOALA_BEAR_MODULUS) {
+            return Err(corrupt("non-canonical persisted subaddress sk"));
+        }
+        let pk = decode_digest(r)?;
+        let ek: [u8; ML_KEM_1024_PUBLIC_KEY_LEN] = r.fixed()?;
+        let dk: [u8; ML_KEM_1024_PRIVATE_KEY_LEN] = r.fixed()?;
+        if crate::address_from_sk_v1(&g_pool1, &sk)? != pk {
+            return Err(corrupt("persisted subaddress pk/sk mismatch"));
+        }
+        Ok(WalletKeys {
+            g_chain,
+            g_pool1,
+            sk,
+            pk,
+            kem: MlKemKeyPair {
+                encapsulation_key: ek,
+                decapsulation_key: dk,
+            },
         })
     }
 }
@@ -1282,11 +1380,19 @@ struct WalletState {
     chain_id: Hash,
     g_pool1: DigestV1,
     normal_confirmations: u64,
+    /// Restored wallets do not credit notes/payments below this height (the
+    /// authenticated commitment log is still rebuilt from genesis).
+    note_floor_height: u64,
+    /// Full subaddress key set (primary first, then gap indices). Persisted
+    /// inside the authenticated snapshot so encrypted multi-subaddress wallets
+    /// reopen with all spending/viewing keys, not just the caller's primary.
+    subaddress_keys: Vec<WalletKeys>,
     scanned: BTreeMap<u64, ScannedHeight>,
     notes: BTreeMap<DigestV1, WalletNote>,
     nullifier_spends: BTreeMap<DigestV1, u64>,
     commitment_log: Vec<DigestV1>,
     outgoing: BTreeMap<Hash, PendingOutgoing>,
+    payments: Vec<WalletPaymentV1>,
     last_common_ancestor: Option<Checkpoint>,
 }
 
@@ -1296,11 +1402,14 @@ impl WalletState {
             chain_id,
             g_pool1,
             normal_confirmations,
+            note_floor_height: 0,
+            subaddress_keys: Vec::new(),
             scanned: BTreeMap::new(),
             notes: BTreeMap::new(),
             nullifier_spends: BTreeMap::new(),
             commitment_log: Vec::new(),
             outgoing: BTreeMap::new(),
+            payments: Vec::new(),
             last_common_ancestor: None,
         }
     }
@@ -1319,11 +1428,14 @@ impl WalletState {
         w.hash(&self.chain_id);
         w.hash_v1(&self.g_pool1);
         w.u64(self.normal_confirmations);
+        w.u64(self.note_floor_height);
+        w.vec(&self.subaddress_keys);
         w.map(&self.scanned);
         w.map(&self.notes);
         w.map(&self.nullifier_spends);
         w.vec(&self.commitment_log);
         w.map(&self.outgoing);
+        w.vec(&self.payments);
         w.opt(&self.last_common_ancestor);
         w.bytes
     }
@@ -1336,11 +1448,14 @@ impl WalletState {
             chain_id: <Hash as Decode>::decode(&mut r)?,
             g_pool1: decode_digest(&mut r)?,
             normal_confirmations: r.u64()?,
+            note_floor_height: r.u64()?,
+            subaddress_keys: r.vec()?,
             scanned: r.map()?,
             notes: r.map()?,
             nullifier_spends: r.map()?,
             commitment_log: r.vec_digest()?,
             outgoing: r.map()?,
+            payments: r.vec()?,
             last_common_ancestor: r.opt()?,
         };
         r.finish()?;
@@ -1369,10 +1484,15 @@ impl Decode for WalletState {
 
 pub struct PowWallet {
     keys: WalletKeys,
+    /// Additional subaddress identities (indices 1..gap-1) for a restored
+    /// multi-subaddress wallet. Ordinary wallets have no extra keys.
+    extra_keys: Vec<WalletKeys>,
     state: WalletState,
     tree: CommitmentTreeV1,
     db: Option<Database>,
     telemetry: ScanTelemetry,
+    password: Option<Zeroizing<Vec<u8>>>,
+    argon2: Argon2ParamsV1,
 }
 
 impl fmt::Debug for PowWallet {
@@ -1439,15 +1559,225 @@ impl PowWallet {
             return Err(PowWalletError::InvalidContext);
         }
         validate_threshold(normal_confirmations)?;
-        let state = WalletState::new(chain_id, g_pool1, normal_confirmations);
+        let mut state = WalletState::new(chain_id, g_pool1, normal_confirmations);
+        state.subaddress_keys = vec![keys.clone()];
         let tree = CommitmentTreeV1::new(&g_pool1)?;
         Ok(Self {
             keys,
+            extra_keys: Vec::new(),
             state,
             tree,
             db: None,
             telemetry: ScanTelemetry::default(),
+            password: None,
+            argon2: ARGON2_PRODUCTION_V1,
         })
+    }
+
+    fn with_subaddress_keys(
+        chain_id: Hash,
+        keys: Vec<WalletKeys>,
+        normal_confirmations: u64,
+    ) -> Result<Self, PowWalletError> {
+        if keys.is_empty() || keys.len() > 64 {
+            return Err(PowWalletError::InvalidConfiguration(
+                "gap must be in 1..=64".into(),
+            ));
+        }
+        validate_threshold(normal_confirmations)?;
+        let g_pool1 = hash_pool_v1(&chain_id);
+        for key in &keys {
+            if key.g_chain != chain_id || key.g_pool1 != g_pool1 {
+                return Err(PowWalletError::InvalidContext);
+            }
+        }
+        let stored_keys = keys.clone();
+        let mut keys = keys;
+        let primary = keys.remove(0);
+        let mut state = WalletState::new(chain_id, g_pool1, normal_confirmations);
+        state.subaddress_keys = stored_keys;
+        let tree = CommitmentTreeV1::new(&g_pool1)?;
+        Ok(Self {
+            keys: primary,
+            extra_keys: keys,
+            state,
+            tree,
+            db: None,
+            telemetry: ScanTelemetry::default(),
+            password: None,
+            argon2: ARGON2_PRODUCTION_V1,
+        })
+    }
+
+    /// Restore a multi-subaddress wallet from a 24/25-word mnemonic by
+    /// scanning canonical `gram_storage` blocks. The authenticated commitment
+    /// log is rebuilt from genesis, but notes/payments are only recovered at
+    /// heights `>= birthday` (24-word callers supply the explicit height;
+    /// 25-word phrases embed birthday week, restored at `week * 5040`).
+    pub fn restore_from_mnemonic(
+        storage: &Storage,
+        phrase: &str,
+        passphrase: &str,
+        account: u32,
+        gap: u32,
+        birthday_height_for_24: Option<u64>,
+        normal_confirmations: u64,
+    ) -> Result<Self, PowWalletError> {
+        let chain_id = storage.g();
+        let g_pool1 = hash_pool_v1(&chain_id);
+        if storage.g_pool1() != g_pool1 {
+            return Err(PowWalletError::InvalidContext);
+        }
+        let tip = storage.tip().map_err(|e| PowWalletError::InvalidBlock(e.to_string()))?;
+        let mut chain_blocks: Vec<BlockBody> = Vec::with_capacity(tip.height as usize + 1);
+        let mut cursor = tip.block_id;
+        loop {
+            let header = storage
+                .header_by_id(&cursor)
+                .map_err(|e| PowWalletError::InvalidBlock(e.to_string()))?
+                .ok_or_else(|| corrupt("restore header missing"))?;
+            let body = if header.height == 0 {
+                BlockBody::genesis(header.clone())
+            } else {
+                storage
+                    .block_by_id(&cursor)
+                    .map_err(|e| PowWalletError::InvalidBlock(e.to_string()))?
+                    .ok_or_else(|| corrupt("restore block body missing"))?
+            };
+            let parent = header.parent_block_id;
+            chain_blocks.push(body);
+            if header.height == 0 {
+                break;
+            }
+            cursor = parent;
+        }
+        chain_blocks.reverse();
+        Self::restore_from_mnemonic_blocks(
+            chain_id,
+            &chain_blocks,
+            phrase,
+            passphrase,
+            account,
+            gap,
+            birthday_height_for_24,
+            normal_confirmations,
+        )
+    }
+
+    /// Block-slice variant of `restore_from_mnemonic` (useful for synthetic
+    /// canonical bodies/tests and offline snapshots).
+    pub fn restore_from_mnemonic_blocks(
+        chain_id: Hash,
+        blocks: &[BlockBody],
+        phrase: &str,
+        passphrase: &str,
+        account: u32,
+        gap: u32,
+        birthday_height_for_24: Option<u64>,
+        normal_confirmations: u64,
+    ) -> Result<Self, PowWalletError> {
+        if gap == 0 || gap > 64 {
+            return Err(PowWalletError::InvalidConfiguration(
+                "gap must be in 1..=64".into(),
+            ));
+        }
+        let parsed = parse_mnemonic_v1(phrase, birthday_height_for_24)?;
+        let birthday_height = if parsed.word_count == 24 {
+            birthday_height_for_24.ok_or(PowWalletError::InvalidConfiguration(
+                "24-word restore requires an explicit birthday height".into(),
+            ))?
+        } else {
+            parsed.birthday_height
+        };
+        let master = master_key_v1(phrase, passphrase, ARGON2_PRODUCTION_V1)?;
+        let mut keys = Vec::with_capacity(gap as usize);
+        for idx in 0..gap {
+            keys.push(crate::mnemonic::wallet_keys_from_master_v1(
+                &master,
+                chain_id,
+                account,
+                idx,
+            )?);
+        }
+        let mut wallet = Self::with_subaddress_keys(chain_id, keys, normal_confirmations)?;
+        wallet.state.note_floor_height = birthday_height;
+        let prover = RealSpendProverV1;
+        for body in blocks {
+            wallet.scan_block(body, &prover)?;
+        }
+        Ok(wallet)
+    }
+
+    fn attach_fresh_encrypted_db(
+        &mut self,
+        path: impl AsRef<Path>,
+        password: &[u8],
+    ) -> Result<(), PowWalletError> {
+        let db = Database::create(path).map_err(persist)?;
+        if read_db_snapshot(&db)?.is_some() {
+            return Err(PowWalletError::InvalidConfiguration(
+                "encrypted restore requires a fresh database path".into(),
+            ));
+        }
+        self.db = Some(db);
+        self.password = Some(Zeroizing::new(password.to_vec()));
+        self.argon2 = ARGON2_PRODUCTION_V1;
+        self.persist()
+    }
+
+    /// Restore from mnemonic via canonical `Storage`, persisting the full
+    /// multi-subaddress key set into a fresh encrypted redb snapshot. Reopen
+    /// with `open_encrypted` using only the primary key: extra keys come from
+    /// the authenticated snapshot.
+    pub fn restore_from_mnemonic_encrypted(
+        path: impl AsRef<Path>,
+        password: &[u8],
+        storage: &Storage,
+        phrase: &str,
+        passphrase: &str,
+        account: u32,
+        gap: u32,
+        birthday_height_for_24: Option<u64>,
+        normal_confirmations: u64,
+    ) -> Result<Self, PowWalletError> {
+        let mut wallet = Self::restore_from_mnemonic(
+            storage,
+            phrase,
+            passphrase,
+            account,
+            gap,
+            birthday_height_for_24,
+            normal_confirmations,
+        )?;
+        wallet.attach_fresh_encrypted_db(path, password)?;
+        Ok(wallet)
+    }
+
+    /// Block-slice encrypted restore counterpart (synthetic/offline bodies).
+    pub fn restore_from_mnemonic_blocks_encrypted(
+        path: impl AsRef<Path>,
+        password: &[u8],
+        chain_id: Hash,
+        blocks: &[BlockBody],
+        phrase: &str,
+        passphrase: &str,
+        account: u32,
+        gap: u32,
+        birthday_height_for_24: Option<u64>,
+        normal_confirmations: u64,
+    ) -> Result<Self, PowWalletError> {
+        let mut wallet = Self::restore_from_mnemonic_blocks(
+            chain_id,
+            blocks,
+            phrase,
+            passphrase,
+            account,
+            gap,
+            birthday_height_for_24,
+            normal_confirmations,
+        )?;
+        wallet.attach_fresh_encrypted_db(path, password)?;
+        Ok(wallet)
     }
 
     pub fn open(
@@ -1478,14 +1808,154 @@ impl PowWallet {
         if state.chain_id != chain_id || state.g_pool1 != g_pool1 {
             return Err(corrupt("wallet snapshot is bound to a different chain"));
         }
+        let persisted_keys = Self::adopt_key_set(&mut state, &keys)?;
         state.normal_confirmations = normal_confirmations;
         let tree = rebuild_tree(&state)?;
         let wallet = Self {
-            keys,
+            keys: persisted_keys[0].clone(),
+            extra_keys: persisted_keys[1..].to_vec(),
             state,
             tree,
             db: Some(db),
             telemetry: ScanTelemetry::default(),
+            password: None,
+            argon2: ARGON2_PRODUCTION_V1,
+        };
+        wallet.persist()?;
+        Ok(wallet)
+    }
+
+    /// Password-protected open/create. Existing snapshots must be encrypted
+    /// `GRAMWLT1` envelopes; a fresh database starts empty and is persisted
+    /// encrypted immediately. Production Argon2id parameters are used.
+    pub fn open_encrypted(
+        path: impl AsRef<Path>,
+        password: &[u8],
+        chain_id: Hash,
+        keys: WalletKeys,
+    ) -> Result<Self, PowWalletError> {
+        Self::open_encrypted_with_confirmations(
+            path,
+            password,
+            chain_id,
+            keys,
+            DEFAULT_NORMAL_CONFIRMATIONS,
+        )
+    }
+
+    pub fn open_encrypted_with_confirmations(
+        path: impl AsRef<Path>,
+        password: &[u8],
+        chain_id: Hash,
+        keys: WalletKeys,
+        normal_confirmations: u64,
+    ) -> Result<Self, PowWalletError> {
+        let g_pool1 = hash_pool_v1(&chain_id);
+        if keys.g_chain != chain_id || keys.g_pool1 != g_pool1 {
+            return Err(PowWalletError::InvalidContext);
+        }
+        validate_threshold(normal_confirmations)?;
+        let db = Database::create(path).map_err(persist)?;
+        let existing = read_db_snapshot(&db)?;
+        let mut state = match existing {
+            Some(bytes) => {
+                if !bytes.starts_with(b"GRAMWLT1") {
+                    return Err(PowWalletError::Wallet(WalletError::CorruptState));
+                }
+                let plaintext = open_encrypted_snapshot_v1(password, &bytes)?;
+                WalletState::decode_snapshot(&plaintext)?
+            }
+            None => WalletState::new(chain_id, g_pool1, normal_confirmations),
+        };
+        if state.chain_id != chain_id || state.g_pool1 != g_pool1 {
+            return Err(corrupt("wallet snapshot is bound to a different chain"));
+        }
+        let persisted_keys = Self::adopt_key_set(&mut state, &keys)?;
+        state.normal_confirmations = normal_confirmations;
+        let tree = rebuild_tree(&state)?;
+        let wallet = Self {
+            keys: persisted_keys[0].clone(),
+            extra_keys: persisted_keys[1..].to_vec(),
+            state,
+            tree,
+            db: Some(db),
+            telemetry: ScanTelemetry::default(),
+            password: Some(Zeroizing::new(password.to_vec())),
+            argon2: ARGON2_PRODUCTION_V1,
+        };
+        wallet.persist()?;
+        Ok(wallet)
+    }
+
+    /// Reuse the persisted full subaddress key set on open (legacy snapshots
+    /// without it adopt the caller's primary key). A supplied primary key must
+    /// match the persisted primary; extra keys are restored from the snapshot.
+    fn adopt_key_set(
+        state: &mut WalletState,
+        supplied: &WalletKeys,
+    ) -> Result<Vec<WalletKeys>, PowWalletError> {
+        if state.subaddress_keys.is_empty() {
+            state.subaddress_keys = vec![supplied.clone()];
+        } else {
+            let first = &state.subaddress_keys[0];
+            if first.g_chain != supplied.g_chain
+                || first.pk != supplied.pk
+                || first.sk != supplied.sk
+            {
+                return Err(corrupt("supplied primary key does not match persisted subaddress key set"));
+            }
+            if state.subaddress_keys.len() > 64 {
+                return Err(corrupt("persisted subaddress key set exceeds gap limit"));
+            }
+            for key in &state.subaddress_keys {
+                if key.g_chain != state.chain_id || key.g_pool1 != state.g_pool1 {
+                    return Err(corrupt("persisted subaddress key has wrong chain context"));
+                }
+            }
+        }
+        Ok(state.subaddress_keys.clone())
+    }
+
+    /// Create a fresh encrypted wallet from a full multi-subaddress key set.
+    /// Use `open_encrypted` afterwards with the primary key only: the snapshot
+    /// persists and restores all extra subaddress spending/viewing keys.
+    pub fn open_encrypted_with_subaddress_keys(
+        path: impl AsRef<Path>,
+        password: &[u8],
+        chain_id: Hash,
+        keys: Vec<WalletKeys>,
+        normal_confirmations: u64,
+    ) -> Result<Self, PowWalletError> {
+        if keys.is_empty() || keys.len() > 64 {
+            return Err(PowWalletError::InvalidConfiguration(
+                "gap must be in 1..=64".into(),
+            ));
+        }
+        validate_threshold(normal_confirmations)?;
+        let g_pool1 = hash_pool_v1(&chain_id);
+        for key in &keys {
+            if key.g_chain != chain_id || key.g_pool1 != g_pool1 {
+                return Err(PowWalletError::InvalidContext);
+            }
+        }
+        let db = Database::create(path).map_err(persist)?;
+        if read_db_snapshot(&db)?.is_some() {
+            return Err(PowWalletError::InvalidConfiguration(
+                "encrypted multi-subaddress open requires a fresh database; use open_encrypted to reopen".into(),
+            ));
+        }
+        let mut state = WalletState::new(chain_id, g_pool1, normal_confirmations);
+        state.subaddress_keys = keys.clone();
+        let tree = rebuild_tree(&state)?;
+        let wallet = Self {
+            keys: keys[0].clone(),
+            extra_keys: keys[1..].to_vec(),
+            state,
+            tree,
+            db: Some(db),
+            telemetry: ScanTelemetry::default(),
+            password: Some(Zeroizing::new(password.to_vec())),
+            argon2: ARGON2_PRODUCTION_V1,
         };
         wallet.persist()?;
         Ok(wallet)
@@ -1499,7 +1969,11 @@ impl PowWallet {
         let Some(db) = &self.db else {
             return Ok(());
         };
-        let bytes = state.encode_snapshot();
+        let bytes = if let Some(password) = &self.password {
+            seal_encrypted_snapshot_v1(password, &state.encode_snapshot(), self.argon2)?
+        } else {
+            state.encode_snapshot()
+        };
         let mut txn = db.begin_write().map_err(persist)?;
         txn.set_durability(Durability::Immediate).map_err(persist)?;
         {
@@ -1521,8 +1995,34 @@ impl PowWallet {
     pub fn keys(&self) -> &WalletKeys {
         &self.keys
     }
+    pub fn subaddress_keys_len(&self) -> u32 {
+        1 + self.extra_keys.len() as u32
+    }
+    pub fn subaddress_key(&self, idx: u32) -> Option<&WalletKeys> {
+        if idx == 0 {
+            Some(&self.keys)
+        } else {
+            self.extra_keys.get((idx - 1) as usize)
+        }
+    }
+    fn all_keys(&self) -> impl Iterator<Item = (u32, &WalletKeys)> {
+        std::iter::once((0u32, &self.keys)).chain(
+            self.extra_keys
+                .iter()
+                .enumerate()
+                .map(|(index, key)| (index as u32 + 1, key)),
+        )
+    }
     pub fn normal_confirmations(&self) -> u64 {
         self.state.normal_confirmations
+    }
+    /// Latest durable redb snapshot bytes (plaintext or encrypted envelope).
+    /// Useful for diagnostics/backup without closing the open wallet.
+    pub fn snapshot_bytes(&self) -> Result<Option<Vec<u8>>, PowWalletError> {
+        match &self.db {
+            Some(db) => read_db_snapshot(db),
+            None => Ok(None),
+        }
     }
     pub fn set_normal_confirmations(&mut self, value: u64) -> Result<(), PowWalletError> {
         validate_threshold(value)?;
@@ -1713,6 +2213,32 @@ impl PowWallet {
     pub fn pending_for_note(&self, commitment: &DigestV1) -> Option<Hash> {
         self.reservation_for(commitment)
     }
+    pub fn payments(&self) -> impl Iterator<Item = &WalletPaymentV1> {
+        self.state.payments.iter()
+    }
+    pub fn payment_for_txid(&self, txid: &Hash) -> Option<&WalletPaymentV1> {
+        self.state.payments.iter().find(|payment| payment.txid == *txid)
+    }
+
+    /// Export a portable payment proof from a live or restored sender's
+    /// memo02 `OutgoingPaymentRecord` (the record stores the recipient opening
+    /// and sent shared secret; the transaction's two ciphertexts are preserved
+    /// with it). The recipient output is the non-change output.
+    pub fn export_payment_proof(&self, txid: &Hash) -> Result<PaymentProofV1, WalletError> {
+        let payment = self
+            .payment_for_txid(txid)
+            .ok_or(WalletError::InvalidPaymentProof)?;
+        PaymentProofV1::new(
+            &self.state.g_pool1,
+            txid,
+            payment.recipient_output_index,
+            &payment.record.pk,
+            payment.record.value,
+            payment.record.rho,
+            payment.record.rcm,
+            payment.record.sent_shared_secret,
+        )
+    }
 
     pub fn witness_for_note(
         &self,
@@ -1744,6 +2270,10 @@ impl PowWallet {
         }
         let tip = self.state.tip_height().ok_or(PowWalletError::NoTip)?;
         let _ = tip;
+        let owner = self
+            .subaddress_key(note.subaddr_idx)
+            .filter(|key| key.pk == note.pk)
+            .ok_or_else(|| corrupt("note subaddress key is not available"))?;
         Ok(TxWitnessInputV1 {
             is_dummy: false,
             note: note.commitment,
@@ -1751,7 +2281,7 @@ impl PowWallet {
             pk: note.pk,
             rho: note.rho,
             rcm: note.rcm,
-            sk: self.keys.sk,
+            sk: owner.sk,
             nullifier: note.nullifier,
             leaf_index: Some(leaf_index),
             path,
@@ -1800,10 +2330,13 @@ impl PowWallet {
         // live wallet, its telemetry and the durable redb snapshot untouched.
         let mut staged = PowWallet {
             keys: self.keys.clone(),
+            extra_keys: self.extra_keys.clone(),
             state: self.state.clone(),
             tree: self.tree.clone(),
             db: None,
             telemetry: self.telemetry,
+            password: None,
+            argon2: self.argon2,
         };
         let mut events = Vec::new();
         let mut reorg = None;
@@ -1938,6 +2471,7 @@ impl PowWallet {
                 });
             }
         }
+        self.state.payments.retain(|payment| payment.height <= ancestor_height);
         self.state.commitment_log.truncate(ancestor.commitment_count as usize);
         self.tree = rebuild_tree(&self.state)?;
         self.state.last_common_ancestor = Some(Checkpoint {
@@ -2196,6 +2730,7 @@ impl PowWallet {
         let mut coinbase_outputs: Vec<CoinbasePublicOutput> = Vec::new();
         let mut activations: Vec<ActivationEvent> = Vec::new();
         let mut seen_created: HashSet<DigestV1> = HashSet::new();
+        let mut payments: Vec<WalletPaymentV1> = Vec::new();
         let (block_work_value, cumulative_work) = if height == 0 {
             ([0u8; 32], [0u8; 32])
         } else {
@@ -2241,7 +2776,14 @@ impl PowWallet {
                 .map_err(|error| {
                     PowWalletError::InvalidBlock(format!("coinbase commitment: {error}"))
                 })?;
-                let owned = output.pk == self.keys.pk;
+                let owner = if height >= self.state.note_floor_height {
+                    self.all_keys()
+                        .find(|(_, key)| key.pk == output.pk)
+                        .map(|(idx, key)| (idx, key.pk, key.sk))
+                } else {
+                    None
+                };
+                let owned = owner.is_some();
                 coinbase_outputs.push(CoinbasePublicOutput {
                     value: output.value,
                     pk: output.pk,
@@ -2250,7 +2792,7 @@ impl PowWallet {
                     commitment,
                     owned,
                 });
-                if owned {
+                if let Some((subaddr_idx, pk, sk)) = owner {
                     if self.state.notes.contains_key(&commitment)
                         || !seen_created.insert(commitment)
                     {
@@ -2258,7 +2800,8 @@ impl PowWallet {
                             "duplicate wallet note commitment in block".into(),
                         ));
                     }
-                    let nullifier = crate::nullifier_v1(&g_pool1, &self.keys.sk, &output.rho)?;
+                    let _ = pk;
+                    let nullifier = crate::nullifier_v1(&g_pool1, &sk, &output.rho)?;
                     created_note_ids.push(commitment);
                     created_notes.push(WalletNote {
                         commitment,
@@ -2269,6 +2812,7 @@ impl PowWallet {
                         rcm: output.rcm,
                         created_height: height,
                         output_index: index as u8,
+                        subaddr_idx,
                         origin: NoteOrigin::Coinbase,
                         created_by_txid: coinbase_id,
                     });
@@ -2368,30 +2912,48 @@ impl PowWallet {
                         let commitment = field_to_digest_v1(&statement.cm_out[index]);
                         commitments.push(commitment);
                         let ciphertext = if index == 0 { &entry.ct0 } else { &entry.ct1 };
-                        if let Ok(note) = self
-                            .keys
-                            .scan_normal(&commitment, ciphertext, &mut telemetry)
+                        for (subaddr_idx, key) in
+                            self.all_keys().filter(|_| height >= self.state.note_floor_height)
                         {
-                            if self.state.notes.contains_key(&note.commitment)
-                                || !seen_created.insert(note.commitment)
-                            {
-                                return Err(PowWalletError::InvalidBlock(
-                                    "duplicate wallet note commitment in block".into(),
-                                ));
+                            let Ok(scanned) =
+                                key.scan_output_v1(&commitment, ciphertext, &mut telemetry)
+                            else {
+                                continue;
+                            };
+                            if let Some(note) = scanned.spendable {
+                                if self.state.notes.contains_key(&note.commitment)
+                                    || !seen_created.insert(note.commitment)
+                                {
+                                    return Err(PowWalletError::InvalidBlock(
+                                        "duplicate wallet note commitment in block".into(),
+                                    ));
+                                }
+                                created_note_ids.push(note.commitment);
+                                created_notes.push(WalletNote {
+                                    commitment: note.commitment,
+                                    nullifier: note.nullifier,
+                                    value: note.value,
+                                    pk: note.pk,
+                                    rho: note.rho,
+                                    rcm: note.rcm,
+                                    created_height: height,
+                                    output_index: index as u8,
+                                    subaddr_idx,
+                                    origin: NoteOrigin::Normal,
+                                    created_by_txid: txid,
+                                });
                             }
-                            created_note_ids.push(note.commitment);
-                            created_notes.push(WalletNote {
-                                commitment: note.commitment,
-                                nullifier: note.nullifier,
-                                value: note.value,
-                                pk: note.pk,
-                                rho: note.rho,
-                                rcm: note.rcm,
-                                created_height: height,
-                                output_index: index as u8,
-                                origin: NoteOrigin::Normal,
-                                created_by_txid: txid,
-                            });
+                            if let Some(record) = scanned.outgoing {
+                                payments.push(WalletPaymentV1 {
+                                    txid,
+                                    height,
+                                    recipient_output_index: 1u8 - index as u8,
+                                    record,
+                                    ct0: entry.ct0,
+                                    ct1: entry.ct1,
+                                });
+                            }
+                            break;
                         }
                     }
                 }
@@ -2442,6 +3004,7 @@ impl PowWallet {
             txids,
             exits,
             telemetry,
+            payments,
         })
     }
 
@@ -2512,6 +3075,7 @@ impl PowWallet {
                 exit_value: exit.exit_value,
             });
         }
+        self.state.payments.extend(prepared.payments);
         let record = ScannedHeight {
             height,
             block_id,
@@ -2625,6 +3189,10 @@ impl PowWallet {
                     None => return Err(PowWalletError::NoteNotFound(commitment)),
                 }
                 let witness = self.witness_for_note(&commitment)?;
+                let owner = self
+                    .subaddress_key(note.subaddr_idx)
+                    .filter(|key| key.pk == note.pk)
+                    .ok_or_else(|| corrupt("note subaddress key is not available"))?;
                 let pending = PendingInputV1 {
                     is_dummy: false,
                     note: commitment,
@@ -2633,7 +3201,7 @@ impl PowWallet {
                     pk: note.pk,
                     rho: note.rho,
                     rcm: note.rcm,
-                    sk: self.keys.sk,
+                    sk: owner.sk,
                 };
                 Ok((pending, witness))
             }
@@ -2764,6 +3332,66 @@ impl PowWallet {
         self.state.outgoing.insert(txid, pending.clone());
         self.persist()?;
         Ok(pending)
+    }
+
+    /// Build and prove an actual consolidation transaction to self using the
+    /// two smallest strictly spendable/unreserved notes whose sum exceeds the
+    /// selected tier fee. Maturity and confirmation policy are enforced by
+    /// `note_status`, so locked/immature notes are never selected. Returns
+    /// `None` when no profitable pair exists.
+    pub fn build_consolidation_tx(
+        &mut self,
+        prover: &dyn TxProver,
+        tier: crate::coinselect::FeeTier,
+    ) -> Result<Option<PendingOutgoing>, PowWalletError> {
+        let fee = tier.fee();
+        let mut spendable: Vec<(DigestV1, u64)> = self
+            .state
+            .notes
+            .iter()
+            .filter(|(commitment, _)| {
+                matches!(self.note_status(commitment), Some(NoteStatus::Spendable))
+            })
+            .map(|(commitment, note)| (*commitment, note.value))
+            .collect();
+        spendable.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+        let mut pair = None;
+        'search: for left in 0..spendable.len() {
+            for right in (left + 1)..spendable.len() {
+                if let Some(sum) = spendable[left].1.checked_add(spendable[right].1) {
+                    if sum > fee {
+                        pair = Some((spendable[left], spendable[right], sum));
+                        break 'search;
+                    }
+                }
+            }
+        }
+        let Some((left, right, sum)) = pair else {
+            return Ok(None);
+        };
+        let output_total = sum - fee;
+        if output_total < 2 {
+            return Ok(None);
+        }
+        let first_output = output_total / 2;
+        let second_output = output_total - first_output;
+        let bundle = self.keys.bundle();
+        let pending = self.create_normal_spend(
+            prover,
+            [SpendInputV1::Note(left.0), SpendInputV1::Note(right.0)],
+            [
+                NormalOutputV1 {
+                    recipient: bundle.clone(),
+                    value: first_output,
+                },
+                NormalOutputV1 {
+                    recipient: bundle,
+                    value: second_output,
+                },
+            ],
+            fee,
+        )?;
+        Ok(Some(pending))
     }
 
     pub fn create_turnstile_exit(
@@ -3023,4 +3651,5 @@ struct PreparedBlock {
     txids: Vec<Hash>,
     exits: Vec<ExitRecord>,
     telemetry: ScanTelemetry,
+    payments: Vec<WalletPaymentV1>,
 }

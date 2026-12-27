@@ -23,7 +23,19 @@ use gram_types::Hash;
 use p3_field::PrimeField32;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::memo::{
+    decode_note_plaintext_with_memo_v1, encode_note_plaintext_with_memo_v1, MemoV1,
+    OutgoingPaymentRecord, OutgoingRecordV1,
+};
+
 pub mod pow;
+pub mod address;
+pub mod coinselect;
+pub mod cold;
+pub mod encsnap;
+pub mod mnemonic;
+pub mod memo;
+pub mod payment;
 
 pub use pow::{
     Checkpoint, DropReasonKind, ExitRecord, NoteOrigin, NoteStatus, PendingOutgoing, PendingStatus,
@@ -56,6 +68,15 @@ pub enum WalletError {
     NotMine,
     CommitmentMismatch,
     ContextMismatch,
+    InvalidMnemonic,
+    InvalidParams,
+    InvalidAddress,
+    InvalidMemo,
+    DecryptionFailed,
+    CorruptState,
+    InvalidPaymentProof,
+    InvalidColdBundle,
+    ColdSignRejected(String),
 }
 
 impl fmt::Display for WalletError {
@@ -266,14 +287,11 @@ impl WalletKeys {
         })
     }
 
-    /// Fast scan of one Normal output. The view tag is checked immediately
-    /// after ML-KEM decapsulation; AEAD is only attempted on a hit.
-    pub fn scan_normal(
+    fn decrypt_output_plaintext(
         &self,
-        expected_commitment: &DigestV1,
         ciphertext: &CiphertextV1,
         telemetry: &mut ScanTelemetry,
-    ) -> Result<ScannedNote, WalletError> {
+    ) -> Result<Zeroizing<Vec<u8>>, WalletError> {
         telemetry.normal_outputs += 1;
         let tag = gram_pow::normal_view_tag_v1(ciphertext)
             .map_err(|_| WalletError::InvalidCiphertext)?;
@@ -306,7 +324,21 @@ impl WalletKeys {
             Ok(plaintext) => Zeroizing::new(plaintext),
             Err(_) => return Err(WalletError::NotMine),
         };
-        let (value, rho, rcm) = match decode_note_plaintext_v1(&plaintext) {
+        Ok(plaintext)
+    }
+
+    /// V1-4 output scan: a positive-value note is spendable credit (all valid
+    /// memo kinds); a value-zero type-02 outgoing/self-change output is never
+    /// credited and yields only an `OutgoingPaymentRecord`. Every
+    /// post-decapsulation failure is uniform `NotMine`.
+    pub fn scan_output_v1(
+        &self,
+        expected_commitment: &DigestV1,
+        ciphertext: &CiphertextV1,
+        telemetry: &mut ScanTelemetry,
+    ) -> Result<ScannedOutputV1, WalletError> {
+        let plaintext = self.decrypt_output_plaintext(ciphertext, telemetry)?;
+        let (value, rho, rcm, memo) = match decode_note_plaintext_with_memo_v1(&plaintext) {
             Ok(opened) => opened,
             Err(_) => return Err(WalletError::NotMine),
         };
@@ -315,6 +347,27 @@ impl WalletKeys {
             Err(_) => return Err(WalletError::NotMine),
         };
         if commitment != *expected_commitment {
+            return Err(WalletError::NotMine);
+        }
+        let outgoing = match &memo {
+            MemoV1::Outgoing(record) => Some(OutgoingPaymentRecord {
+                commitment,
+                pk: record.pk,
+                value: record.value,
+                rho: record.rho,
+                rcm: record.rcm,
+                sent_shared_secret: record.sent_shared_secret,
+                memo: record.memo.clone(),
+            }),
+            _ => None,
+        };
+        if value == 0 {
+            if outgoing.is_some() {
+                return Ok(ScannedOutputV1 {
+                    spendable: None,
+                    outgoing,
+                });
+            }
             return Err(WalletError::NotMine);
         }
         let g_field = match digest_to_field_v1(&self.g_pool1) {
@@ -331,15 +384,37 @@ impl WalletKeys {
         };
         let nullifier = field_to_digest_v1(&hash_nf_v1(&g_field, &sk_field, &rho_field));
         telemetry.plaintext_notes += 1;
-        Ok(ScannedNote {
-            value,
-            pk: self.pk,
-            rho,
-            rcm,
-            commitment,
-            nullifier,
+        Ok(ScannedOutputV1 {
+            spendable: Some(ScannedNote {
+                value,
+                pk: self.pk,
+                rho,
+                rcm,
+                commitment,
+                nullifier,
+            }),
+            outgoing,
         })
     }
+
+    /// Existing strict spend-credit scan: valid positive-value notes with any
+    /// canonical memo are returned; value-zero outputs (including type-02
+    /// outgoing records) are `NotMine`.
+    pub fn scan_normal(
+        &self,
+        expected_commitment: &DigestV1,
+        ciphertext: &CiphertextV1,
+        telemetry: &mut ScanTelemetry,
+    ) -> Result<ScannedNote, WalletError> {
+        let output = self.scan_output_v1(expected_commitment, ciphertext, telemetry)?;
+        output.spendable.ok_or(WalletError::NotMine)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScannedOutputV1 {
+    pub spendable: Option<ScannedNote>,
+    pub outgoing: Option<OutgoingPaymentRecord>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -496,6 +571,83 @@ pub fn encrypt_note_v1(
     }
     let seed = Zeroizing::new(os_random::<32>()?);
     encrypt_note_v1_with_randomness(g_pool1, recipient, value, rho, rcm, &seed)
+}
+
+/// V1-4 memo-aware encryption (deterministic seed helper for tests).
+pub fn encrypt_note_v1_with_memo_with_seed(
+    g_pool1: &DigestV1,
+    recipient: &AddressBundle,
+    value: u64,
+    rho: &[u32; 4],
+    rcm: &[u32; 4],
+    memo: &MemoV1,
+    encapsulation_seed: &[u8; 32],
+) -> Result<EncryptedNoteV1, WalletError> {
+    recipient.validate(g_pool1)?;
+    let g_bytes = encode_digest_v1(g_pool1).map_err(|_| WalletError::InvalidDigest)?;
+    let plaintext = Zeroizing::new(
+        encode_note_plaintext_with_memo_v1(value, rho, rcm, memo)?,
+    );
+    let commitment = note_commitment_v1(g_pool1, value, &recipient.pk, rho, rcm)
+        .map_err(|_| WalletError::InvalidDigest)?;
+    let (kem_ct, shared_secret) = ml_kem::encapsulate(&recipient.ek_kem, encapsulation_seed)?;
+    let shared_secret = Zeroizing::new(shared_secret);
+    let tag = view_tag_v1(&shared_secret, &g_bytes);
+    let empty_aead = [0u8; CT_V1_LEN - CT_V1_AEAD_RANGE.start];
+    let base = normal_ct_v1(tag, &kem_ct, &empty_aead);
+    let aad = note_aead_aad_v1(&g_bytes, &base);
+    let (key, nonce) = aead_key_nonce_v1(&shared_secret, &g_bytes);
+    let key = Zeroizing::new(key);
+    let nonce = Zeroizing::new(nonce);
+    let aead = aes256_gcm_encrypt(&key, &nonce, &plaintext[..], &aad)?;
+    let mut aead_bytes = [0u8; CT_V1_LEN - CT_V1_AEAD_RANGE.start];
+    if aead.len() != aead_bytes.len() {
+        return Err(WalletError::InvalidCiphertext);
+    }
+    aead_bytes.copy_from_slice(&aead);
+    let ciphertext = normal_ct_v1(tag, &kem_ct, &aead_bytes);
+    Ok(EncryptedNoteV1 {
+        commitment,
+        ciphertext,
+        view_tag: tag,
+    })
+}
+
+/// Production memo-aware encryption with fresh OS encapsulation randomness.
+/// Value zero is permitted only for type-02 outgoing/self-change outputs.
+pub fn encrypt_note_v1_with_memo(
+    g_pool1: &DigestV1,
+    recipient: &AddressBundle,
+    value: u64,
+    rho: &[u32; 4],
+    rcm: &[u32; 4],
+    memo: &MemoV1,
+) -> Result<EncryptedNoteV1, WalletError> {
+    let seed = Zeroizing::new(os_random::<32>()?);
+    encrypt_note_v1_with_memo_with_seed(g_pool1, recipient, value, rho, rcm, memo, &seed)
+}
+
+/// Explicit sender change output: commitment to the sender's own pk/ek, with a
+/// type-02 outgoing record. `change_value` may be zero (no spendable credit);
+/// the memo record still carries the real sent recipient opening, value,
+/// shared secret and memo bytes.
+pub fn encrypt_outgoing_record_output_v1(
+    g_pool1: &DigestV1,
+    self_bundle: &AddressBundle,
+    change_value: u64,
+    change_rho: &[u32; 4],
+    change_rcm: &[u32; 4],
+    record: &OutgoingRecordV1,
+) -> Result<EncryptedNoteV1, WalletError> {
+    let memo = MemoV1::Outgoing(record.clone());
+    encrypt_note_v1_with_memo(
+        g_pool1,
+        self_bundle,
+        change_value,
+        change_rho,
+        change_rcm,
+        &memo,
+    )
 }
 
 /// Convenience helper: recompute a note commitment and map errors.

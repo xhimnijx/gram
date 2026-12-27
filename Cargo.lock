@@ -1404,6 +1404,7 @@ dependencies = [
 name = "gram-wallet"
 version = "0.1.0"
 dependencies = [
+ "argon2",
  "gram-circuit-v1",
  "gram-crypto",
  "gram-mempool",
@@ -1412,6 +1413,7 @@ dependencies = [
  "gram-types",
  "p3-field",
  "redb",
+ "sha2",
  "subtle",
  "zeroize",
 ]

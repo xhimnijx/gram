@@ -12,6 +12,8 @@ gram-storage = { path = "../../gram-storage" }
 gram-circuit-v1 = { path = "../../gram-circuit-v1" }
 p3-field = "=0.8.0"
 redb = "=5.0.1"
+argon2 = "=0.5.3"
+sha2 = "=0.10.9"
 subtle = { version = "=2.6.1", features = ["const-generics"] }
 zeroize = { version = "=1.9.2", features = ["derive"] }
 

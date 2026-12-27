@@ -810,6 +810,13 @@ fn reproof_swaps_atomically_only_after_success_and_failure_preserves_old() {
     assert_eq!(accept.calls(), 1);
     assert_eq!(token_snapshot(&mempool, peer), (Some(7), 31, 0));
     assert!(mempool.receipt_contains(&old_key));
+    assert_eq!(
+        mempool
+            .seen
+            .get(&txid)
+            .and_then(|record| record.last_job_height),
+        Some(100)
+    );
 
     let mut proof2 = old_item.clone();
     proof2.proof = small_proof(51);
@@ -839,6 +846,14 @@ fn reproof_swaps_atomically_only_after_success_and_failure_preserves_old() {
     assert!(!mempool.receipt_contains(&key2));
     assert_eq!(mempool.queued_count(), 1);
     assert_eq!(mempool.peer_outstanding(peer), 1);
+    assert_eq!(
+        mempool
+            .seen
+            .get(&txid)
+            .and_then(|record| record.last_job_height),
+        Some(100),
+        "queuing a replacement is not a successful accepted proof"
+    );
 
     // Old proof cannot be cache-hit while a replacement job owns the txid.
     assert_eq!(
@@ -862,13 +877,16 @@ fn reproof_swaps_atomically_only_after_success_and_failure_preserves_old() {
     assert!(mempool.receipt_contains(&old_key));
     assert!(!mempool.receipt_contains(&key2));
     assert_eq!(
-        mempool.submit(proof2.clone(), &view, peer, &clock),
-        Err(MempoolError::ReproofCooldown { next_height: 112 })
+        mempool
+            .seen
+            .get(&txid)
+            .and_then(|record| record.last_job_height),
+        Some(100),
+        "a failed replacement must not reset or advance the accepted cooldown"
     );
 
-    // Successful replacement at the next allowed height: old proof/receipt
-    // disappear in the same committed transition as the new one arrives.
-    view.tip_height = 112;
+    // The failed attempt did not advance seen: the valid replacement is
+    // admitted immediately at the already-unlocked height 106.
     assert_eq!(
         mempool
             .submit_and_verify(proof2.clone(), &view, peer, &clock, &accept)
@@ -881,13 +899,26 @@ fn reproof_swaps_atomically_only_after_success_and_failure_preserves_old() {
     assert_eq!(mempool.receipt_count(), 1);
     assert!(mempool.receipt_contains(&key2));
     assert!(!mempool.receipt_contains(&old_key));
+    assert_eq!(
+        mempool
+            .seen
+            .get(&txid)
+            .and_then(|record| record.last_job_height),
+        Some(106)
+    );
 
-    // A failed third replacement leaves the second accepted proof and receipt
-    // intact, consumes its tokens, and still starts the six-block cooldown.
+    // A successful replacement at 106 resets the cooldown anchor to 106.
     let mut proof3 = old_item.clone();
     proof3.proof = small_proof(52);
     let key3 = ReceiptKey::new(txid, &old_item.statement.to_bytes().unwrap(), &proof3.proof);
-    view.tip_height = 118;
+    assert_eq!(
+        mempool.submit(proof3.clone(), &view, peer, &clock),
+        Err(MempoolError::ReproofCooldown { next_height: 112 })
+    );
+    view.tip_height = 112;
+
+    // A failed attempt at 112 leaves the accepted proof/receipt intact and
+    // consumes tokens, but does not record seen or block the valid proof.
     assert_eq!(
         mempool.submit(proof3.clone(), &view, peer, &clock).unwrap(),
         Admission::Queued { txid }
@@ -907,8 +938,28 @@ fn reproof_swaps_atomically_only_after_success_and_failure_preserves_old() {
     assert!(mempool.receipt_contains(&key2));
     assert!(!mempool.receipt_contains(&key3));
     assert_eq!(
-        mempool.submit(proof3, &view, peer, &clock),
-        Err(MempoolError::ReproofCooldown { next_height: 124 })
+        mempool
+            .seen
+            .get(&txid)
+            .and_then(|record| record.last_job_height),
+        Some(106),
+        "the failed third replacement must not move the successful anchor"
+    );
+    assert_eq!(
+        mempool
+            .submit_and_verify(proof3.clone(), &view, peer, &clock, &accept)
+            .unwrap(),
+        Admission::Accepted { txid }
+    );
+    assert_eq!(accept.calls(), 3);
+    assert_eq!(token_snapshot(&mempool, peer), (Some(3), 27, 0));
+    assert_eq!(mempool.get_accepted(&txid).unwrap().proof, proof3.proof);
+    assert_eq!(mempool.receipt_count(), 1);
+    assert!(mempool.receipt_contains(&key3));
+    assert!(!mempool.receipt_contains(&key2));
+    assert_eq!(
+        mempool.submit(proof2.clone(), &view, peer, &clock),
+        Err(MempoolError::ReproofCooldown { next_height: 118 })
     );
 }
 
@@ -1493,6 +1544,497 @@ fn storage_chain_view_adapter_reads_genesis_and_empty_sets() {
     ));
     assert!(!ChainStateView::is_known_commitment(view, &root));
     assert!(!ChainStateView::is_confirmed_txid(view, &[0x55u8; 64]));
+    drop(storage);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn failed_attempt_is_not_seen_and_does_not_block_valid_proof_immediately() {
+    let fixture = Fixture::new();
+    let view = fixture.view.clone();
+    let mut mempool = Mempool::new(MempoolConfig::default());
+    let clock = ManualClock::new(0);
+    let peer = RateKey::new(20);
+
+    let work = fixture.item(900, 10, 900);
+    let txid = work.txid().unwrap();
+    assert_eq!(
+        mempool.submit(work.clone(), &view, peer, &clock).unwrap(),
+        Admission::Queued { txid }
+    );
+    assert_eq!(token_snapshot(&mempool, peer), (Some(7), 31, 1));
+    let _job = mempool.next_job().unwrap();
+    assert_eq!(
+        mempool.finish_job(&txid, Err(ProofReject::Rejected), &view),
+        Err(MempoolError::ProofRejected(ProofReject::Rejected))
+    );
+    assert_eq!(token_snapshot(&mempool, peer), (Some(7), 31, 0));
+    assert!(!mempool.seen.contains_key(&txid));
+    assert_eq!(mempool.pending_count(), 0);
+    assert_eq!(mempool.accepted_count(), 0);
+    assert_eq!(mempool.receipt_count(), 0);
+
+    let mut valid = fixture.item(900, 10, 900);
+    valid.proof = small_proof(901);
+    let accept = CountingProofVerifier::new(AcceptAll);
+    assert_eq!(
+        mempool
+            .submit_and_verify(valid.clone(), &view, peer, &clock, &accept)
+            .unwrap(),
+        Admission::Accepted { txid }
+    );
+    assert_eq!(accept.calls(), 1);
+    assert_eq!(token_snapshot(&mempool, peer), (Some(6), 30, 0));
+    assert_eq!(
+        mempool
+            .seen
+            .get(&txid)
+            .and_then(|record| record.last_job_height),
+        Some(100)
+    );
+    assert!(mempool.is_accepted(&txid));
+}
+
+#[test]
+fn uncached_disconnected_orphan_resubmits_without_cooldown_and_accept_removes_stale_orphan() {
+    let fixture = Fixture::new();
+    let view = fixture.view.clone();
+    let mut mempool = Mempool::new(MempoolConfig::default());
+    let clock = ManualClock::new(0);
+    let peer = RateKey::new(21);
+
+    let orphan = fixture.item(910, 10, 910);
+    let txid = orphan.txid().unwrap();
+    let block = synth_hash(0xAA, 910);
+    let disconnected = mempool.on_block_disconnect(block, &[orphan.clone()]);
+    assert_eq!(disconnected.stored, vec![txid]);
+    assert_eq!(mempool.orphan_count(), 1);
+    assert_eq!(mempool.accepted_count(), 0);
+    assert_eq!(mempool.pending_count(), 0);
+    assert_eq!(mempool.receipt_count(), 0);
+    assert!(!mempool.seen.contains_key(&txid));
+    assert_eq!(token_snapshot(&mempool, peer), (None, 32, 0));
+
+    let mut fresh = orphan.clone();
+    fresh.proof = small_proof(911);
+    assert_eq!(
+        mempool.submit(fresh.clone(), &view, peer, &clock).unwrap(),
+        Admission::Queued { txid }
+    );
+    assert_eq!(mempool.orphan_count(), 1, "orphan stays until acceptance");
+    assert_eq!(token_snapshot(&mempool, peer), (Some(7), 31, 1));
+    let _job = mempool.next_job().unwrap();
+    assert_eq!(
+        mempool.finish_job(&txid, Ok(()), &view).unwrap(),
+        Admission::Accepted { txid }
+    );
+    assert_eq!(mempool.orphan_count(), 0);
+    assert_eq!(mempool.accepted_count(), 1);
+    assert_eq!(mempool.receipt_count(), 1);
+    assert_eq!(token_snapshot(&mempool, peer), (Some(7), 31, 0));
+    assert_eq!(
+        mempool
+            .seen
+            .get(&txid)
+            .and_then(|record| record.last_job_height),
+        Some(100)
+    );
+}
+
+#[test]
+fn backward_height_movement_clamps_cooldown_anchor_120_to_112_unlocks_118() {
+    let fixture = Fixture::new();
+    let mut view = fixture.view.clone();
+    view.tip_height = 120;
+    let mut mempool = Mempool::new(MempoolConfig::default());
+    let clock = ManualClock::new(0);
+    let peer = RateKey::new(22);
+    let accept = CountingProofVerifier::new(AcceptAll);
+
+    let old_item = fixture.item(920, 10, 920);
+    let txid = old_item.txid().unwrap();
+    let old_key = ReceiptKey::new(
+        txid,
+        &old_item.statement.to_bytes().unwrap(),
+        &old_item.proof,
+    );
+    assert_eq!(
+        mempool
+            .submit_and_verify(old_item.clone(), &view, peer, &clock, &accept)
+            .unwrap(),
+        Admission::Accepted { txid }
+    );
+    assert_eq!(
+        mempool
+            .seen
+            .get(&txid)
+            .and_then(|record| record.last_job_height),
+        Some(120)
+    );
+    assert_eq!(token_snapshot(&mempool, peer), (Some(7), 31, 0));
+
+    let mut replacement = old_item.clone();
+    replacement.proof = small_proof(921);
+    let key2 = ReceiptKey::new(
+        txid,
+        &old_item.statement.to_bytes().unwrap(),
+        &replacement.proof,
+    );
+
+    // The explicit post-disconnect variant clamps immediately when given the
+    // post-reorg tip height.
+    let mut clamped = mempool.clone();
+    let _ = clamped.on_block_disconnect_at(synth_hash(0xAB, 1), &[old_item.clone()], 112);
+    assert_eq!(
+        clamped
+            .seen
+            .get(&txid)
+            .and_then(|record| record.last_job_height),
+        Some(112)
+    );
+
+    // Reconcile at the lower new tip clamps the stored accepted anchor.
+    view.tip_height = 112;
+    let reconciled = mempool.reconcile(&view);
+    assert!(reconciled.removed_accepted.is_empty());
+    assert_eq!(
+        mempool
+            .seen
+            .get(&txid)
+            .and_then(|record| record.last_job_height),
+        Some(112)
+    );
+    assert_eq!(
+        mempool.submit(replacement.clone(), &view, peer, &clock),
+        Err(MempoolError::ReproofCooldown { next_height: 118 })
+    );
+    assert_eq!(token_snapshot(&mempool, peer), (Some(7), 31, 0));
+    view.tip_height = 117;
+    assert_eq!(
+        mempool.submit(replacement.clone(), &view, peer, &clock),
+        Err(MempoolError::ReproofCooldown { next_height: 118 })
+    );
+    view.tip_height = 118;
+    assert_eq!(
+        mempool
+            .submit_and_verify(replacement.clone(), &view, peer, &clock, &accept)
+            .unwrap(),
+        Admission::Accepted { txid }
+    );
+    assert_eq!(token_snapshot(&mempool, peer), (Some(6), 30, 0));
+    assert_eq!(
+        mempool
+            .seen
+            .get(&txid)
+            .and_then(|record| record.last_job_height),
+        Some(118)
+    );
+    assert!(mempool.receipt_contains(&key2));
+    assert!(!mempool.receipt_contains(&old_key));
+}
+
+#[test]
+fn full_accepted_pool_rejects_equal_rate_candidate_with_zero_tokens_and_zero_verifier_calls() {
+    let fixture = Fixture::new();
+    let view = fixture.view.clone();
+    let mut mempool = Mempool::new(bulk_config());
+    let clock = ManualClock::new(0);
+    let peer = RateKey::new(40);
+    let verifier = CountingProofVerifier::new(AcceptAll);
+    let mut accepted = Vec::new();
+    for index in 0..64u64 {
+        let item = fixture.item(1_000 + index, 1, 1_000 + index as u32);
+        assert!(matches!(
+            mempool
+                .submit_and_verify(item.clone(), &view, peer, &clock, &verifier)
+                .unwrap(),
+            Admission::Accepted { .. }
+        ));
+        accepted.push(item);
+    }
+    assert_eq!(mempool.accepted_count(), 64);
+    assert_eq!(verifier.calls(), 64);
+    let before_tokens = token_snapshot(&mempool, peer);
+    let candidate = fixture.item(1_100, 1, 1_100);
+    assert_eq!(
+        mempool.submit_and_verify(candidate, &view, peer, &clock, &verifier),
+        Err(MempoolError::MempoolFull)
+    );
+    assert_eq!(token_snapshot(&mempool, peer), before_tokens);
+    assert_eq!(verifier.calls(), 64);
+    assert_eq!(mempool.accepted_count(), 64);
+    assert_eq!(mempool.pending_count(), 0);
+    assert_eq!(mempool.queued_count(), 0);
+    assert!(accepted.iter().all(|item| mempool.is_accepted(&item.txid().unwrap())));
+}
+
+#[test]
+fn high_rate_candidate_evicts_lowest_one_and_releases_its_reservations() {
+    let fixture = Fixture::new();
+    let view = fixture.view.clone();
+    let mut config = bulk_config();
+    config.max_accepted_transactions = 3;
+    config.max_accepted_bytes = 10_000_000;
+    let mut mempool = Mempool::new(config);
+    let clock = ManualClock::new(0);
+    let peer = RateKey::new(41);
+    let verifier = CountingProofVerifier::new(AcceptAll);
+
+    let low1 = fixture.item(1_200, 1, 1_200);
+    let low2 = fixture.item(1_201, 2, 1_201);
+    let low3 = fixture.item(1_202, 3, 1_202);
+    for item in [&low1, &low2, &low3] {
+        assert!(matches!(
+            mempool
+                .submit_and_verify(item.clone(), &view, peer, &clock, &verifier)
+                .unwrap(),
+            Admission::Accepted { .. }
+        ));
+    }
+    assert_eq!(mempool.accepted_count(), 3);
+    let low1_txid = low1.txid().unwrap();
+    let low1_nf = digest_field(&low1.statement.nf[0]);
+    let low1_cm = digest_field(&low1.statement.cm_out[0]);
+    let candidate = fixture.item(1_210, 100, 1_210);
+    let candidate_txid = candidate.txid().unwrap();
+    let candidate_nf = digest_field(&candidate.statement.nf[0]);
+    let candidate_cm = digest_field(&candidate.statement.cm_out[0]);
+    assert!(mempool.nullifier_owner.contains_key(&low1_nf));
+    assert!(mempool.commitment_owner.contains_key(&low1_cm));
+
+    assert_eq!(
+        mempool
+            .submit_and_verify(candidate.clone(), &view, peer, &clock, &verifier)
+            .unwrap(),
+        Admission::Accepted {
+            txid: candidate_txid
+        }
+    );
+    assert_eq!(verifier.calls(), 4);
+    assert_eq!(mempool.accepted_count(), 3);
+    assert!(!mempool.is_accepted(&low1_txid));
+    assert!(mempool.is_accepted(&low2.txid().unwrap()));
+    assert!(mempool.is_accepted(&low3.txid().unwrap()));
+    assert!(mempool.is_accepted(&candidate_txid));
+    assert!(!mempool.nullifier_owner.contains_key(&low1_nf));
+    assert!(!mempool.commitment_owner.contains_key(&low1_cm));
+    assert!(mempool.nullifier_owner.contains_key(&candidate_nf));
+    assert!(mempool.commitment_owner.contains_key(&candidate_cm));
+    assert_eq!(
+        mempool.accepted_bytes(),
+        tx_encoded_len(&low2) + tx_encoded_len(&low3) + tx_encoded_len(&candidate)
+    );
+}
+
+#[test]
+fn equal_rate_victims_are_evicted_highest_txid_first() {
+    let fixture = Fixture::new();
+    let view = fixture.view.clone();
+    let mut config = bulk_config();
+    config.max_accepted_transactions = 2;
+    config.max_accepted_bytes = 10_000_000;
+    let mut mempool = Mempool::new(config);
+    let clock = ManualClock::new(0);
+    let peer = RateKey::new(43);
+    let verifier = CountingProofVerifier::new(AcceptAll);
+    let first = fixture.item(1_250, 1, 1_250);
+    let second = fixture.item(1_251, 1, 1_251);
+    for item in [&first, &second] {
+        assert!(matches!(
+            mempool
+                .submit_and_verify(item.clone(), &view, peer, &clock, &verifier)
+                .unwrap(),
+            Admission::Accepted { .. }
+        ));
+    }
+    let first_txid = first.txid().unwrap();
+    let second_txid = second.txid().unwrap();
+    let (victim, survivor) = if first_txid > second_txid {
+        (first_txid, second_txid)
+    } else {
+        (second_txid, first_txid)
+    };
+    let candidate = fixture.item(1_260, 100, 1_260);
+    assert!(matches!(
+        mempool
+            .submit_and_verify(candidate.clone(), &view, peer, &clock, &verifier)
+            .unwrap(),
+        Admission::Accepted { .. }
+    ));
+    assert!(mempool.is_accepted(&survivor));
+    assert!(!mempool.is_accepted(&victim));
+    assert!(mempool.is_accepted(&candidate.txid().unwrap()));
+}
+
+#[test]
+fn large_high_fee_candidate_evicts_multiple_for_byte_cap_and_stays_within_limit() {
+    let fixture = Fixture::new();
+    let view = fixture.view.clone();
+    let small1 = fixture.item(1_300, 1, 1_300);
+    let small2 = fixture.item(1_301, 2, 1_301);
+    let small3 = fixture.item(1_302, 3, 1_302);
+    let candidate = fixture.large_item(1_310, 1_000, 1_310);
+    let small_len = tx_encoded_len(&small1);
+    let candidate_len = tx_encoded_len(&candidate);
+    let mut config = bulk_config();
+    config.max_accepted_transactions = 64;
+    config.max_accepted_bytes = candidate_len + small_len;
+    assert!(config.max_accepted_bytes >= 3 * small_len);
+    let mut mempool = Mempool::new(config);
+    let clock = ManualClock::new(0);
+    let peer = RateKey::new(42);
+    let verifier = CountingProofVerifier::new(AcceptAll);
+    for item in [&small1, &small2, &small3] {
+        assert!(matches!(
+            mempool
+                .submit_and_verify(item.clone(), &view, peer, &clock, &verifier)
+                .unwrap(),
+            Admission::Accepted { .. }
+        ));
+    }
+    assert_eq!(mempool.accepted_count(), 3);
+    assert_eq!(mempool.accepted_bytes(), 3 * small_len);
+    assert!(matches!(
+        mempool
+            .submit_and_verify(candidate.clone(), &view, peer, &clock, &verifier)
+            .unwrap(),
+        Admission::Accepted { .. }
+    ));
+    assert_eq!(mempool.accepted_count(), 2);
+    assert_eq!(mempool.accepted_bytes(), candidate_len + small_len);
+    assert!(mempool.accepted_bytes() <= mempool.config().max_accepted_bytes);
+    assert!(!mempool.is_accepted(&small1.txid().unwrap()));
+    assert!(!mempool.is_accepted(&small2.txid().unwrap()));
+    assert!(mempool.is_accepted(&small3.txid().unwrap()));
+    assert!(mempool.is_accepted(&candidate.txid().unwrap()));
+    assert!(!mempool
+        .nullifier_owner
+        .contains_key(&digest_field(&small1.statement.nf[0])));
+    assert!(!mempool
+        .commitment_owner
+        .contains_key(&digest_field(&small2.statement.cm_out[0])));
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
+fn immature_coinbase_commitment_rejects_submit_pre_token_and_reconcile_evicts_queued() {
+    use gram_pow::{
+        subsidy_atoms, CoinbaseOutputV1, CoinbaseV1, Header, GENESIS_TIME, MAX_TARGET,
+    };
+    use gram_storage::{empty_state_root, BlockTemplate, Storage, ValidationMode};
+
+    let chain = gram_pow::mainnet_chain_id(GENESIS_TIME).unwrap();
+    let dir = std::env::temp_dir().join("gram-mempool-v13-storage-view");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("coinbase-{}.redb", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut storage = Storage::open_with_mode(
+        &path,
+        chain,
+        Some(empty_state_root(&chain)),
+        ValidationMode::SkipPow,
+    )
+    .unwrap();
+    let header = Header::new(
+        chain,
+        0,
+        [0u8; 64],
+        GENESIS_TIME,
+        MAX_TARGET,
+        empty_state_root(&chain),
+        gram_pow::tx_merkle_root(&[]),
+    );
+    storage
+        .initialize_genesis_with_time(&header, 0, GENESIS_TIME)
+        .unwrap();
+    let g_pool1 = storage.g_pool1();
+    let value = subsidy_atoms(1);
+    let pk = test_digest(0x91, 1);
+    let rho = [1u32, 2, 3, 4];
+    let rcm = [5u32, 6, 7, 8];
+    let coinbase_cm = note_commitment_v1(&g_pool1, value, &pk, &rho, &rcm).unwrap();
+    let ct0 = normal_ct(1, 0);
+    let ct1 = normal_ct(1, 1);
+    let ct_digest = ct_binding_digest_v1(&g_pool1, &ct0, &ct1).unwrap();
+    let anchor = storage.state().unwrap().commitment_root;
+
+    let make_statement = |tag: u64, cm1: DigestV1| StatementV1 {
+        g_pool1: digest_fields(&g_pool1),
+        anchor_root: digest_fields(&anchor),
+        nf: [
+            digest_fields(&test_digest(0x11, tag)),
+            digest_fields(&test_digest(0x22, tag)),
+        ],
+        cm_out: [digest_fields(&coinbase_cm), digest_fields(&cm1)],
+        fee: 10,
+        ct_binding_digest: digest_fields(&ct_digest),
+    };
+    let colliding = BlockTransaction {
+        statement: make_statement(990, test_digest(0x44, 990)),
+        ct0,
+        ct1,
+        proof: small_proof(990),
+        exit_openings: None,
+    };
+    let colliding_txid = colliding.txid().unwrap();
+    let mut mempool = Mempool::new(MempoolConfig::default());
+    let clock = ManualClock::new(0);
+    let peer = RateKey::new(30);
+    assert_eq!(
+        mempool
+            .submit(colliding.clone(), &storage, peer, &clock)
+            .unwrap(),
+        Admission::Queued {
+            txid: colliding_txid
+        }
+    );
+    assert_eq!(mempool.pending_count(), 1);
+    assert_eq!(token_snapshot(&mempool, peer), (Some(7), 31, 1));
+
+    // The coinbase output is still immature and not in active commitment
+    // leaves, but the canonical-block window scan must see it immediately.
+    let coinbase = CoinbaseV1 {
+        version: 1,
+        height: 1,
+        subsidy: value,
+        fees_total: 0,
+        outputs: vec![CoinbaseOutputV1 {
+            value,
+            pk,
+            rho,
+            rcm,
+        }],
+    };
+    let body = storage
+        .seal_next_block(BlockTemplate {
+            timestamp: GENESIS_TIME + 120,
+            nonce: 0,
+            coinbase,
+            transactions: Vec::new(),
+        })
+        .unwrap();
+    storage.connect_block(&body).unwrap();
+    let reconciled = mempool.reconcile(&storage);
+    assert_eq!(reconciled.removed_pending, vec![colliding_txid]);
+    assert_eq!(mempool.pending_count(), 0);
+    assert_eq!(mempool.accepted_count(), 0);
+    assert_eq!(mempool.peer_outstanding(peer), 0);
+    assert_eq!(token_snapshot(&mempool, peer), (Some(7), 31, 0));
+
+    let colliding2 = BlockTransaction {
+        statement: make_statement(991, test_digest(0x44, 991)),
+        ct0,
+        ct1,
+        proof: small_proof(991),
+        exit_openings: None,
+    };
+    let before = token_snapshot(&mempool, peer);
+    assert_eq!(
+        mempool.submit(colliding2, &storage, peer, &clock),
+        Err(MempoolError::CommitmentKnown(coinbase_cm))
+    );
+    assert_eq!(token_snapshot(&mempool, peer), before);
+    assert_eq!(mempool.pending_count(), 0);
     drop(storage);
     let _ = std::fs::remove_file(&path);
 }

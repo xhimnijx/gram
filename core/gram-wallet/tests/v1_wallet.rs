@@ -10,11 +10,13 @@ use std::sync::Arc;
 
 use gram_circuit_v1::native::{hash_leaf_v1, hash_node_v1, relation_v1};
 use gram_circuit_v1::types::{StatementV1, Val, FEE_MAX};
+use gram_crypto::{aes256_gcm_encrypt, ml_kem};
 use gram_pow::{
-    ct_binding_digest_v1, exit_openings_digest_v1, hash_pool_v1, note_commitment_v1,
-    subsidy_atoms, validate_turnstile_exit_v1, CoinbaseOutputV1,
+    ct_binding_digest_v1, encode_digest_v1, exit_openings_digest_v1, hash_pool_v1,
+    note_aead_aad_v1, note_commitment_v1, note_plaintext_v1, normal_ct_v1, subsidy_atoms,
+    validate_turnstile_exit_v1, view_tag_v1, CoinbaseOutputV1,
     CoinbaseV1, DigestV1, ExitOpeningV1, Header, CT_V1_LEN, EXIT_CT_MAGIC_V1,
-    GENESIS_TIME, MAX_TARGET,
+    GENESIS_TIME, MAX_TARGET, CT_V1_AEAD_RANGE,
 };
 use gram_mempool::pool_v1::{
     Admission, ManualClock, Mempool as V1Mempool, MempoolConfig, RealMempoolVerifierV1,
@@ -30,11 +32,13 @@ use gram_wallet::pow::{
     TxProveRequestV1, TxProver, WalletEvent,
 };
 use gram_wallet::{
-    address_from_sk_v1, commit_note_v1, decode_note_plaintext_v1, digest_to_field_v1,
+    address_from_sk_v1, aead_key_nonce_v1, commit_note_v1, decode_note_plaintext_v1,
+    digest_to_field_v1,
     encrypt_note_v1, encrypt_note_v1_with_randomness, field_to_digest_v1, fresh_dummy_input_v1,
     nullifier_v1, path_root_v1, ScanTelemetry, WalletError,
     WalletKeys,
 };
+use zeroize::Zeroize;
 
 fn chain_id() -> Hash {
     gram_pow::mainnet_chain_id(GENESIS_TIME).unwrap()
@@ -74,6 +78,28 @@ fn keys_for(seed_byte: u8) -> (Hash, DigestV1, WalletKeys) {
 
 fn words_canonical(seed: u64, index: u8) -> [u32; 4] {
     digest_words(seed, index)
+}
+
+/// Forge a structurally valid `ct_v1` whose AEAD opens arbitrary plaintext
+/// bytes (still encrypted under the recipient bundle's real ML-KEM key).
+fn forged_ciphertext(
+    keys: &WalletKeys,
+    plaintext: &[u8],
+    seed: [u8; 32],
+) -> [u8; CT_V1_LEN] {
+    let bundle = keys.bundle();
+    let (kem_ct, shared_secret) = ml_kem::encapsulate(&bundle.ek_kem, &seed).unwrap();
+    let g_bytes = encode_digest_v1(&keys.g_pool1).unwrap();
+    let tag = view_tag_v1(&shared_secret, &g_bytes);
+    let empty_aead = [0u8; CT_V1_LEN - CT_V1_AEAD_RANGE.start];
+    let base = normal_ct_v1(tag, &kem_ct, &empty_aead);
+    let aad = note_aead_aad_v1(&g_bytes, &base);
+    let (key, nonce) = aead_key_nonce_v1(&shared_secret, &g_bytes);
+    let aead = aes256_gcm_encrypt(&key, &nonce, plaintext, &aad).unwrap();
+    let mut aead_bytes = [0u8; CT_V1_LEN - CT_V1_AEAD_RANGE.start];
+    assert_eq!(aead.len(), aead_bytes.len());
+    aead_bytes.copy_from_slice(&aead);
+    normal_ct_v1(tag, &kem_ct, &aead_bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -487,7 +513,7 @@ fn identity_ct_v1_fast_scan_and_200_foreign_output_telemetry() {
     let mut t = ScanTelemetry::default();
     assert_eq!(
         keys.scan_normal(&wrong, &encrypted.ciphertext, &mut t),
-        Err(WalletError::CommitmentMismatch)
+        Err(WalletError::NotMine)
     );
     assert_eq!(t.plaintext_notes, 0);
     // AEAD tampering and wrong version fail cleanly.
@@ -586,6 +612,132 @@ fn identity_ct_v1_fast_scan_and_200_foreign_output_telemetry() {
         dummy_a.nullifier,
         nullifier_v1(&g_pool1, &dummy_a.sk, &dummy_a.rho).unwrap()
     );
+}
+
+#[test]
+fn scan_normal_collapses_post_decapsulation_failures_and_rejects_zero_encryption() {
+    let (chain, g_pool1, keys) = keys_for(0x14);
+    let foreign = WalletKeys::from_seed(chain, &[0x15; 32], 0).unwrap();
+    let recipient = keys.bundle();
+    let rho = digest_words(0xAB, 1);
+    let rcm = digest_words(0xAB, 2);
+    let seed = [0x17u8; 32];
+
+    // LOW-1: value==0 is rejected immediately by both encryption entry points.
+    assert_eq!(
+        encrypt_note_v1(&g_pool1, &recipient, 0, &rho, &rcm),
+        Err(WalletError::InvalidNoteValue)
+    );
+    assert_eq!(
+        encrypt_note_v1_with_randomness(&g_pool1, &recipient, 0, &rho, &rcm, &seed),
+        Err(WalletError::InvalidNoteValue)
+    );
+
+    let valid_plaintext = note_plaintext_v1(5, &rho, &rcm).unwrap();
+    let valid_ct = forged_ciphertext(&keys, &valid_plaintext, seed);
+    let valid_cm = commit_note_v1(&g_pool1, 5, &keys.pk, &rho, &rcm).unwrap();
+    let mut telemetry = ScanTelemetry::default();
+    let note = keys
+        .scan_normal(&valid_cm, &valid_ct, &mut telemetry)
+        .unwrap();
+    assert_eq!(note.value, 5);
+    assert_eq!(telemetry.view_tag_hits, 1);
+    assert_eq!(telemetry.aead_decrypts, 1);
+    assert_eq!(telemetry.plaintext_notes, 1);
+
+    // Every post-decapsulation failure below is collapsed to NotMine, even
+    // though its AEAD tag is valid and its view tag hit.
+    let mut wrong_cm = valid_cm;
+    wrong_cm[0] ^= 1;
+    let mut t = ScanTelemetry::default();
+    assert_eq!(
+        keys.scan_normal(&wrong_cm, &valid_ct, &mut t),
+        Err(WalletError::NotMine)
+    );
+    assert_eq!((t.view_tag_hits, t.aead_decrypts, t.plaintext_notes), (1, 1, 0));
+
+    // value == 0 with a valid AEAD tag.
+    let mut zero_value = valid_plaintext;
+    zero_value[..8].copy_from_slice(&0u64.to_le_bytes());
+    let zero_ct = forged_ciphertext(&keys, &zero_value, [0x18; 32]);
+    let mut t = ScanTelemetry::default();
+    assert_eq!(
+        keys.scan_normal(&valid_cm, &zero_ct, &mut t),
+        Err(WalletError::NotMine)
+    );
+    assert_eq!((t.view_tag_hits, t.aead_decrypts, t.plaintext_notes), (1, 1, 0));
+
+    // Non-canonical rho and rcm words (AEAD still authenticates them).
+    for (offset, seed) in [(8usize, [0x19u8; 32]), (24usize, [0x1Au8; 32])] {
+        let mut plaintext = valid_plaintext;
+        plaintext[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let ct = forged_ciphertext(&keys, &plaintext, seed);
+        let mut t = ScanTelemetry::default();
+        assert_eq!(
+            keys.scan_normal(&valid_cm, &ct, &mut t),
+            Err(WalletError::NotMine)
+        );
+        assert_eq!(t.aead_decrypts, 1);
+        assert_eq!(t.plaintext_notes, 0);
+    }
+
+    // Non-zero padding at the first and last padding bytes.
+    for (offset, seed) in [(40usize, [0x1Bu8; 32]), (265usize, [0x1Cu8; 32])] {
+        let mut plaintext = valid_plaintext;
+        plaintext[offset] = 1;
+        let ct = forged_ciphertext(&keys, &plaintext, seed);
+        let mut t = ScanTelemetry::default();
+        assert_eq!(
+            keys.scan_normal(&valid_cm, &ct, &mut t),
+            Err(WalletError::NotMine)
+        );
+        assert_eq!(t.aead_decrypts, 1);
+        assert_eq!(t.plaintext_notes, 0);
+    }
+
+    // View-tag miss: no AEAD attempt is made.
+    let mut tag_miss = valid_ct;
+    tag_miss[1] ^= 1;
+    let mut t = ScanTelemetry::default();
+    assert_eq!(
+        keys.scan_normal(&valid_cm, &tag_miss, &mut t),
+        Err(WalletError::NotMine)
+    );
+    assert_eq!((t.view_tag_hits, t.aead_decrypts, t.plaintext_notes), (0, 0, 0));
+
+    // AEAD tag mismatch after a view-tag hit.
+    let mut aead_fail = valid_ct;
+    aead_fail[1570] ^= 1;
+    let mut t = ScanTelemetry::default();
+    assert_eq!(
+        keys.scan_normal(&valid_cm, &aead_fail, &mut t),
+        Err(WalletError::NotMine)
+    );
+    assert_eq!((t.view_tag_hits, t.aead_decrypts, t.plaintext_notes), (1, 1, 0));
+
+    // Bait: a fully valid ciphertext for another wallet's pk/KEM key.
+    let bait = encrypt_note_v1_with_randomness(
+        &g_pool1,
+        &foreign.bundle(),
+        9,
+        &rho,
+        &rcm,
+        &[0x1Du8; 32],
+    )
+    .unwrap();
+    let mut t = ScanTelemetry::default();
+    assert_eq!(
+        keys.scan_normal(&bait.commitment, &bait.ciphertext, &mut t),
+        Err(WalletError::NotMine)
+    );
+    assert_eq!(t.plaintext_notes, 0);
+
+    // LOW-1: WalletKeys implements Zeroize / ZeroizeOnDrop over its secrets.
+    let mut wipe = keys.clone();
+    wipe.zeroize();
+    assert!(wipe.sk.iter().all(|word| *word == 0));
+    assert!(wipe.kem.decapsulation_key.iter().all(|byte| *byte == 0));
+    assert!(wipe.kem.encapsulation_key.iter().all(|byte| *byte == 0));
 }
 
 // ---------------------------------------------------------------------------
@@ -1029,10 +1181,22 @@ fn orphan_anchor_reproofs_with_new_witnesses_and_replacement() {
     let old_anchor = pending.anchor_root;
     assert_eq!(pending.anchor_height, 106);
 
-    // Reorg from common 105; old branch's 106 anchor is gone.
+    // Reorg from common 105. The first new-branch block carries a foreign
+    // transaction, so the new height-106 commitment root is genuinely
+    // different from the orphaned anchor root.
     sc.truncate(105);
     wallet.scan_block(sc.body(105), &prover).unwrap(); // already canonical, no-op
-    for height in 106..=109u64 {
+    let anchor_105 = wallet.commitment_root_at(105).unwrap();
+    let branch_tx = foreign_spend_tx(
+        &foreign,
+        &wallet.g_pool1(),
+        anchor_105,
+        random_nullifier(0x55AA, 0),
+        1,
+        0x55AA,
+    );
+    sc.append(coinbase_foreign(&foreign, 106, 50_106), vec![branch_tx]);
+    for height in 107..=109u64 {
         sc.append_simple(vec![foreign_output(&foreign, 1, 50_000 + height, 0)]);
     }
     let outcomes = scan_from(&sc, &mut wallet, &prover, 106);
@@ -1051,8 +1215,8 @@ fn orphan_anchor_reproofs_with_new_witnesses_and_replacement() {
         .clone();
     assert_ne!(current.txid, old_txid);
     assert_ne!(current.anchor_root, old_anchor);
-    assert_eq!(current.anchor_height, 105);
-    assert_eq!(current.anchor_root, wallet.commitment_root_at(105).unwrap());
+    assert_eq!(current.anchor_height, 106);
+    assert_eq!(current.anchor_root, wallet.commitment_root_at(106).unwrap());
     assert_eq!(current.status, PendingStatus::Pending);
     assert_eq!(current.lineage, vec![old_txid]);
     assert_eq!(current.reproof_count, 1);
@@ -1081,6 +1245,207 @@ fn orphan_anchor_reproofs_with_new_witnesses_and_replacement() {
         }
     );
     assert_eq!(prover.calls(), 2);
+}
+
+#[test]
+fn invalid_competing_block_is_atomic_in_memory_and_on_reopen() {
+    let (chain, _g, keys) = keys_for(0x91);
+    let foreign = WalletKeys::from_seed(chain, &[0x93; 32], 0).unwrap();
+    let prover = MockProver::new();
+    let dir = std::env::temp_dir().join("gram-wallet-v1-tests");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("wallet-{}-atomic.redb", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut sc = SChain::new(chain);
+    let mut wallet =
+        PowWallet::open_with_confirmations(&path, chain, keys.clone(), 6).unwrap();
+    mine_owned_base(&mut sc, &mut wallet, &keys, &foreign, &prover, 106, vec![100, 60]);
+    let note_a = wallet.notes().find(|note| note.value == 100).unwrap().commitment;
+    let note_b = wallet.notes().find(|note| note.value == 60).unwrap().commitment;
+    let pending = wallet
+        .create_normal_spend(
+            &prover,
+            [SpendInputV1::Note(note_a), SpendInputV1::Note(note_b)],
+            [
+                NormalOutputV1 {
+                    recipient: keys.bundle(),
+                    value: 80,
+                },
+                NormalOutputV1 {
+                    recipient: keys.bundle(),
+                    value: 73,
+                },
+            ],
+            7,
+        )
+        .unwrap();
+    assert_eq!(prover.calls(), 1);
+    let tip_before = wallet.tip_height();
+    let tip_id_before = wallet.tip_block_id();
+    let balances_before = wallet.balances();
+    let log_before = wallet.commitment_log().to_vec();
+    let root_before = wallet.commitment_root();
+    let pending_before = wallet.pending(&pending.txid).unwrap().clone();
+    let notes_before = wallet.notes().count();
+    let ancestor_before = wallet.last_common_ancestor();
+    let scanned_before: Vec<_> = wallet
+        .scanned_heights()
+        .map(|(height, record)| (height, record.block_id, record.commitment_root))
+        .collect();
+    assert_eq!(tip_before, Some(106));
+
+    // A competing block at the tip height whose parent is the canonical
+    // height-105 block. It would roll the staged wallet back to 105 before
+    // failing coinbase validation (zero-valued output).
+    let parent_id = sc.body(105).header.block_id();
+    let mut header = Header::new(
+        chain,
+        106,
+        parent_id,
+        GENESIS_TIME + 106 * 120 + 7,
+        MAX_TARGET,
+        [0u8; 64],
+        [0u8; 64],
+    );
+    header.nonce = 0xDEAD_BEEF;
+    let bad_coinbase = CoinbaseV1 {
+        version: 1,
+        height: 106,
+        subsidy: subsidy_atoms(106),
+        fees_total: 0,
+        outputs: vec![CoinbaseOutputV1 {
+            value: 0,
+            pk: keys.pk,
+            rho: digest_words(0xDEAD, 0),
+            rcm: digest_words(0xDEAD, 1),
+        }],
+    };
+    let bad_block = BlockBody {
+        header,
+        coinbase: Some(bad_coinbase),
+        transactions: Vec::new(),
+    };
+    let result = wallet.scan_block(&bad_block, &prover);
+    assert!(
+        matches!(result, Err(PowWalletError::InvalidBlock(_))),
+        "invalid competing block must fail as InvalidBlock: {result:?}"
+    );
+    assert_eq!(wallet.tip_height(), tip_before);
+    assert_eq!(wallet.tip_block_id(), tip_id_before);
+    assert_eq!(wallet.balances(), balances_before);
+    assert_eq!(wallet.commitment_log(), log_before.as_slice());
+    assert_eq!(wallet.commitment_root(), root_before);
+    assert_eq!(wallet.pending(&pending.txid), Some(&pending_before));
+    assert_eq!(wallet.pending_outgoings().count(), 1);
+    assert_eq!(wallet.notes().count(), notes_before);
+    assert_eq!(wallet.last_common_ancestor(), ancestor_before);
+    assert_eq!(prover.calls(), 1, "failed scan must not invoke the prover");
+    let scanned_after: Vec<_> = wallet
+        .scanned_heights()
+        .map(|(height, record)| (height, record.block_id, record.commitment_root))
+        .collect();
+    assert_eq!(scanned_after, scanned_before);
+    drop(wallet);
+
+    // The failed staged rollback must never have reached redb: reopening sees
+    // exactly the old canonical tip, log, balances and pending reservation.
+    let reopened =
+        PowWallet::open_with_confirmations(&path, chain, keys.clone(), 6).unwrap();
+    assert_eq!(reopened.tip_height(), tip_before);
+    assert_eq!(reopened.tip_block_id(), tip_id_before);
+    assert_eq!(reopened.balances(), balances_before);
+    assert_eq!(reopened.commitment_log(), log_before.as_slice());
+    assert_eq!(reopened.commitment_root(), root_before);
+    assert_eq!(reopened.pending(&pending.txid), Some(&pending_before));
+    assert_eq!(reopened.pending_outgoings().count(), 1);
+    assert_eq!(reopened.notes().count(), notes_before);
+    assert_eq!(reopened.last_common_ancestor(), ancestor_before);
+    assert_eq!(reopened.scanned_heights().count(), scanned_before.len());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn valid_reorg_across_coinbase_activation_preserves_pending_and_reproves_once() {
+    let (chain, _g, keys) = keys_for(0x95);
+    let foreign = WalletKeys::from_seed(chain, &[0x96; 32], 0).unwrap();
+    let prover = MockProver::new();
+    let mut sc = SChain::new(chain);
+    let mut wallet = fresh_wallet(&chain, &keys, 6);
+    mine_owned_base(&mut sc, &mut wallet, &keys, &foreign, &prover, 106, vec![100, 60]);
+    let note_a = wallet.notes().find(|note| note.value == 100).unwrap().commitment;
+    let note_b = wallet.notes().find(|note| note.value == 60).unwrap().commitment;
+    let pending = wallet
+        .create_normal_spend(
+            &prover,
+            [SpendInputV1::Note(note_a), SpendInputV1::Note(note_b)],
+            [
+                NormalOutputV1 {
+                    recipient: keys.bundle(),
+                    value: 80,
+                },
+                NormalOutputV1 {
+                    recipient: keys.bundle(),
+                    value: 73,
+                },
+            ],
+            7,
+        )
+        .unwrap();
+    assert_eq!(prover.calls(), 1);
+    let old_txid = pending.txid;
+    let old_proof = pending.tx.proof.clone();
+    assert_eq!(pending.anchor_height, 106);
+
+    // Reorg all the way to common height 100. On the new branch, height 101
+    // activates the height-1 coinbase outputs again (crossing coinbase
+    // activation h=100 -> B101); the pending inputs are exactly those notes.
+    sc.truncate(100);
+    let anchor_100 = wallet.commitment_root_at(100).unwrap();
+    let branch_tx = foreign_spend_tx(
+        &foreign,
+        &wallet.g_pool1(),
+        anchor_100,
+        random_nullifier(0x9595, 0),
+        1,
+        0x9595,
+    );
+    sc.append(coinbase_foreign(&foreign, 101, 0x9596), vec![branch_tx]);
+    for height in 102..=106u64 {
+        sc.append_simple(vec![foreign_output(&foreign, 1, 0x9600 + height, 0)]);
+    }
+    let outcomes = scan_from(&sc, &mut wallet, &prover, 101);
+    let first = &outcomes[0];
+    assert_eq!(first.reorg.as_ref().unwrap().common_ancestor_height, 100);
+    assert!(outcomes.iter().all(|outcome| !outcome.events.iter().any(|event| matches!(
+        event,
+        WalletEvent::PendingDropped {
+            reason: DropReasonKind::InputNotActivated { .. },
+            ..
+        }
+    ))));
+    assert!(first.events.iter().any(|event| matches!(
+        event,
+        WalletEvent::PendingReproved { old_txid: old, new_txid, .. }
+            if *old == old_txid && *new_txid != old_txid
+    )));
+    // One proof for creation + at most one fresh reproof for the whole branch.
+    assert_eq!(prover.calls(), 2);
+    assert!(wallet.pending(&old_txid).is_none());
+    let current = wallet
+        .pending_outgoings()
+        .find(|entry| entry.status.reserves())
+        .unwrap()
+        .clone();
+    assert_eq!(current.status, PendingStatus::Pending);
+    assert_eq!(current.anchor_height, 101);
+    assert_eq!(current.anchor_root, wallet.commitment_root_at(101).unwrap());
+    assert_eq!(current.lineage, vec![old_txid]);
+    assert_eq!(current.reproof_count, 1);
+    assert_ne!(current.tx.proof, old_proof);
+    // The activated notes survived: they have fresh canonical witnesses.
+    assert!(wallet.witness_for_note(&note_a).is_ok());
+    assert!(wallet.witness_for_note(&note_b).is_ok());
+    assert_eq!(wallet.tip_height(), Some(106));
 }
 
 // ---------------------------------------------------------------------------
@@ -1253,9 +1618,9 @@ fn real_wallet_mempool_storage_lifecycle_reorg_reproof_conflict_exit() {
     let a60 = a.notes().find(|note| note.value == 60).unwrap().commitment;
     let a80 = a.notes().find(|note| note.value == 80).unwrap().commitment;
     let a70 = a.notes().find(|note| note.value == 70).unwrap().commitment;
-    let common105_id = ids[105];
-    let common105_ts = st
-        .header_by_id(&common105_id)
+    let common104_id = ids[104];
+    let common104_ts = st
+        .header_by_id(&common104_id)
         .unwrap()
         .unwrap()
         .timestamp;
@@ -1297,7 +1662,7 @@ fn real_wallet_mempool_storage_lifecycle_reorg_reproof_conflict_exit() {
     assert_eq!(template1[0], p1.tx);
     let body107 = seal_connect_v1(
         &mut st,
-        common105_ts + 2 * 120,
+        common104_ts + 3 * 120,
         foreign_coinbase(107, 7, 0x9101),
         template1,
     );
@@ -1331,16 +1696,24 @@ fn real_wallet_mempool_storage_lifecycle_reorg_reproof_conflict_exit() {
     );
 
     // --- 2. Reorg orphans the old anchor; wallet A re-proves for real. ----
-    st.rollback_to(common105_id).unwrap();
+    st.rollback_to(common104_id).unwrap();
     let body106b = seal_connect_v1(
         &mut st,
-        common105_ts + 120,
-        foreign_coinbase(106, 0, 0x9201),
+        common104_ts + 120,
+        foreign_coinbase(105, 0, 0x9201),
         Vec::new(),
     );
     let reorg1 = a.scan_block(&body106b, &prover).unwrap();
-    assert_eq!(reorg1.reorg.as_ref().unwrap().common_ancestor_height, 105);
+    assert_eq!(reorg1.reorg.as_ref().unwrap().common_ancestor_height, 104);
     b.scan_block(&body106b, &prover).unwrap();
+    let body106b2 = seal_connect_v1(
+        &mut st,
+        common104_ts + 2 * 120,
+        foreign_coinbase(106, 0, 0x9203),
+        Vec::new(),
+    );
+    a.scan_block(&body106b2, &prover).unwrap();
+    b.scan_block(&body106b2, &prover).unwrap();
     assert!(a.pending(&p1.txid).is_none());
     let p2 = a
         .pending_outgoings()
@@ -1370,7 +1743,7 @@ fn real_wallet_mempool_storage_lifecycle_reorg_reproof_conflict_exit() {
     assert_eq!(template2[0], p2.tx);
     let body107b = seal_connect_v1(
         &mut st,
-        common105_ts + 2 * 120,
+        common104_ts + 3 * 120,
         foreign_coinbase(107, 7, 0x9202),
         template2,
     );
@@ -1392,16 +1765,24 @@ fn real_wallet_mempool_storage_lifecycle_reorg_reproof_conflict_exit() {
     assert_eq!(b.notes().count(), 2);
 
     // --- 3. Second reorg + old real proof P1 as canonical conflicting spend.
-    st.rollback_to(common105_id).unwrap();
+    st.rollback_to(common104_id).unwrap();
     let body106c = seal_connect_v1(
         &mut st,
-        common105_ts + 120,
-        foreign_coinbase(106, 0, 0x9301),
+        common104_ts + 120,
+        foreign_coinbase(105, 0, 0x9301),
         Vec::new(),
     );
     let reorg2 = a.scan_block(&body106c, &prover).unwrap();
-    assert_eq!(reorg2.reorg.as_ref().unwrap().common_ancestor_height, 105);
+    assert_eq!(reorg2.reorg.as_ref().unwrap().common_ancestor_height, 104);
     b.scan_block(&body106c, &prover).unwrap();
+    let body106c2 = seal_connect_v1(
+        &mut st,
+        common104_ts + 2 * 120,
+        foreign_coinbase(106, 0, 0x9303),
+        Vec::new(),
+    );
+    a.scan_block(&body106c2, &prover).unwrap();
+    b.scan_block(&body106c2, &prover).unwrap();
     // P2's anchor root (height 105) is still canonical, so the wallet keeps
     // the same P2 transaction pending without reusing any orphaned proof.
     let requeued = a.pending(&p2.txid).unwrap();
@@ -1424,7 +1805,7 @@ fn real_wallet_mempool_storage_lifecycle_reorg_reproof_conflict_exit() {
     assert_eq!(template3[0], p1.tx);
     let body107c = seal_connect_v1(
         &mut st,
-        common105_ts + 2 * 120,
+        common104_ts + 3 * 120,
         foreign_coinbase(107, 7, 0x9302),
         template3,
     );
@@ -1495,7 +1876,7 @@ fn real_wallet_mempool_storage_lifecycle_reorg_reproof_conflict_exit() {
     assert_eq!(template4[0], exit.tx);
     let body108 = seal_connect_v1(
         &mut st,
-        common105_ts + 3 * 120,
+        common104_ts + 4 * 120,
         foreign_coinbase(108, 7, 0x9402),
         template4,
     );

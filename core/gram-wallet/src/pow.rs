@@ -1492,10 +1492,14 @@ impl PowWallet {
     }
 
     fn persist(&self) -> Result<(), PowWalletError> {
+        self.persist_state(&self.state)
+    }
+
+    fn persist_state(&self, state: &WalletState) -> Result<(), PowWalletError> {
         let Some(db) = &self.db else {
             return Ok(());
         };
-        let bytes = self.state.encode_snapshot();
+        let bytes = state.encode_snapshot();
         let mut txn = db.begin_write().map_err(persist)?;
         txn.set_durability(Durability::Immediate).map_err(persist)?;
         {
@@ -1791,19 +1795,29 @@ impl PowWallet {
                 "header chain id is not this wallet's chain".into(),
             ));
         }
+        // HIGH-3: stage every mutation on a private working copy. Any error
+        // (including an invalid competing block after rollback) leaves the
+        // live wallet, its telemetry and the durable redb snapshot untouched.
+        let mut staged = PowWallet {
+            keys: self.keys.clone(),
+            state: self.state.clone(),
+            tree: self.tree.clone(),
+            db: None,
+            telemetry: self.telemetry,
+        };
         let mut events = Vec::new();
         let mut reorg = None;
         if height == 0 {
             if block.header.parent_block_id != [0u8; 64] {
                 return Err(PowWalletError::InvalidBlock("genesis parent must be zero".into()));
             }
-            if self.state.tip_height().is_some() {
+            if staged.state.tip_height().is_some() {
                 return Err(PowWalletError::InvalidBlock(
                     "a different genesis block was already scanned".into(),
                 ));
             }
         } else {
-            let tip = self.state.tip_height().ok_or(PowWalletError::NoTip)?;
+            let tip = staged.state.tip_height().ok_or(PowWalletError::NoTip)?;
             let parent_height = height - 1;
             if parent_height > tip {
                 return Err(PowWalletError::MissingAncestor {
@@ -1811,7 +1825,7 @@ impl PowWallet {
                     need: parent_height,
                 });
             }
-            let parent_matches = self
+            let parent_matches = staged
                 .state
                 .scanned
                 .get(&parent_height)
@@ -1827,7 +1841,8 @@ impl PowWallet {
                 let common = (0..=parent_height)
                     .rev()
                     .find(|candidate| {
-                        self.state
+                        staged
+                            .state
                             .scanned
                             .get(candidate)
                             .map(|record| record.block_id == block.header.parent_block_id)
@@ -1840,18 +1855,27 @@ impl PowWallet {
                 Some(common)
             };
             if let Some(ancestor) = rollback_height {
-                if let Some(info) = self.rollback_to_internal(ancestor, &mut events)? {
+                if let Some(info) = staged.rollback_to_internal(ancestor, &mut events)? {
                     reorg = Some(info);
                 }
-                self.revalidate_pending(prover, &mut events);
+                // No premature revalidate_pending here: the competing block
+                // must be prepared/applied first (coinbase activation leaves
+                // from the new branch are not in the working tree yet).
             }
         }
-        let prepared = self.prepare_block(block)?;
+        let prepared = staged.prepare_block(block)?;
         let telemetry = prepared.telemetry;
-        self.telemetry.add(&telemetry);
-        self.apply_prepared(prepared, &mut events)?;
-        self.revalidate_pending(prover, &mut events);
-        self.persist()?;
+        staged.apply_prepared(prepared, &mut events)?;
+        // Exactly one pending revalidation, after the whole new block is in
+        // the staged state/tree.
+        staged.revalidate_pending(prover, &mut events);
+        staged.telemetry.add(&telemetry);
+        // Persist the complete staged snapshot before exposing it in memory.
+        // A redb failure also leaves self unchanged (disk keeps the old row).
+        self.persist_state(&staged.state)?;
+        self.state = staged.state;
+        self.tree = staged.tree;
+        self.telemetry = staged.telemetry;
         Ok(ScanOutcome {
             block_id,
             height,

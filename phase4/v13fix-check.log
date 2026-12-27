@@ -1,0 +1,6 @@
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+    Checking gram-wallet v0.1.0 (/home/gram/gram/core/gram-wallet)
+    Checking gram-mempool v0.1.0 (/home/gram/gram/gram-mempool)
+    Finished `release` profile [optimized] target(s) in 10.76s

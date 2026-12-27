@@ -34,7 +34,7 @@ use gram_pow::{
     validate_turnstile_exit_v1, CiphertextV1, DigestV1, PowError, TxKindV1, COINBASE_V1_MAX_LEN,
     CT_V1_LEN, EXIT_OPENINGS_V1_LEN, HEADER_LEN, MAX_BLOCK_BYTES, MAX_REGULAR_TXS,
 };
-use gram_storage::{Storage, StorageError};
+use gram_storage::{coinbase_output_commitment_v1, Storage, StorageError};
 use gram_types::{hash_tagged, Hash};
 use p3_field::PrimeField32;
 use sha2::{Digest as _, Sha512};
@@ -61,6 +61,10 @@ pub const TOKEN_PERIOD_SECS: u64 = 10;
 pub const REPROOF_COOLDOWN_BLOCKS: u64 = 6;
 pub const SEEN_HISTORY_CAP: usize = 16_384;
 pub const MAX_TRACKED_PEERS: usize = 256;
+/// Canonical coinbase maturity (100 blocks). At tip T, coinbase outputs from
+/// heights `T.saturating_sub(COINBASE_MATURITY - 1).max(1)..=T` are still in
+/// the immature ring and absent from the active commitment leaves.
+pub const COINBASE_MATURITY: u64 = gram_pow::MATURITY_BLOCKS;
 
 /// Maximum canonical ProofV1 wire size (512 KiB).
 pub const MAX_PROOF_BYTES: usize = MAX_PROOF_V1_BYTES;
@@ -145,6 +149,43 @@ impl ChainStateView for Storage {
                 Ok(Some(leaf)) if &leaf == commitment => return true,
                 Ok(Some(_)) => {}
                 _ => return true,
+            }
+        }
+        let Ok(tip) = Storage::tip(self) else {
+            return true;
+        };
+        if tip.height >= 1 {
+            let window_start = tip
+                .height
+                .saturating_sub(COINBASE_MATURITY.saturating_sub(1))
+                .max(1);
+            let g_pool1 = Storage::g_pool1(self);
+            let mut block_id = tip.block_id;
+            let mut height = tip.height;
+            while height >= window_start {
+                let Ok(Some(header)) = Storage::header_by_id(self, &block_id) else {
+                    return true;
+                };
+                if header.height != height {
+                    return true;
+                }
+                let Ok(Some(body)) = Storage::block_by_id(self, &block_id) else {
+                    return true;
+                };
+                if let Some(coinbase) = &body.coinbase {
+                    for output in &coinbase.outputs {
+                        match coinbase_output_commitment_v1(&g_pool1, output) {
+                            Ok(candidate) if &candidate == commitment => return true,
+                            Ok(_) => {}
+                            Err(_) => return true,
+                        }
+                    }
+                }
+                if height == window_start {
+                    break;
+                }
+                block_id = header.parent_block_id;
+                height -= 1;
             }
         }
         false
@@ -763,36 +804,66 @@ impl Mempool {
             .map(|budget| budget.tokens.available(now))
     }
 
-    fn can_fit_new(&self, encoded_len: usize) -> bool {
-        let Some(count) = self.accepted.len().checked_add(1) else {
-            return false;
-        };
-        let Some(bytes) = self.accepted_bytes.checked_add(encoded_len) else {
-            return false;
-        };
-        count <= self.config.max_accepted_transactions && bytes <= self.config.max_accepted_bytes
-    }
-
-    fn can_fit_replacing(
+    /// Deterministic accepted-pool eviction plan. Accepted entries are ordered
+    /// worst-first: exact fee rate ascending, then txid descending. The plan is
+    /// the minimal prefix needed to free transaction-count and byte budgets.
+    /// A candidate is eligible only when its fee rate is strictly higher than
+    /// every victim; equal-rate churn is rejected. An empty plan is a direct
+    /// fit. `None` means `MempoolFull` (no mutation has occurred).
+    fn eviction_plan(
         &self,
         txid: &Hash,
+        fee: u64,
         encoded_len: usize,
         replaces: bool,
-    ) -> bool {
-        if !replaces {
-            return self.can_fit_new(encoded_len);
+    ) -> Option<Vec<Hash>> {
+        let replaces = replaces && self.accepted.contains_key(txid);
+        let (mut projected_count, mut projected_bytes) = if replaces {
+            let old = self.accepted.get(txid)?;
+            (
+                self.accepted.len().checked_sub(1)?,
+                self.accepted_bytes.checked_sub(old.encoded_len)?,
+            )
+        } else {
+            (self.accepted.len(), self.accepted_bytes)
+        };
+        let mut victims: Vec<&AcceptedEntry> = self
+            .accepted
+            .values()
+            .filter(|entry| !(replaces && &entry.txid == txid))
+            .collect();
+        victims.sort_by(|left, right| {
+            fee_rate_cmp(
+                left.item.statement.fee,
+                left.encoded_len,
+                right.item.statement.fee,
+                right.encoded_len,
+                &left.txid,
+                &right.txid,
+            )
+            .reverse()
+        });
+        let mut plan = Vec::new();
+        let mut index = 0usize;
+        while projected_count
+            .checked_add(1)
+            .map_or(true, |count| count > self.config.max_accepted_transactions)
+            || projected_bytes
+                .checked_add(encoded_len)
+                .map_or(true, |bytes| bytes > self.config.max_accepted_bytes)
+        {
+            let victim = victims.get(index)?;
+            let candidate_scaled = (fee as u128) * (victim.encoded_len as u128);
+            let victim_scaled = (victim.item.statement.fee as u128) * (encoded_len as u128);
+            if candidate_scaled <= victim_scaled {
+                return None;
+            }
+            plan.push(victim.txid);
+            projected_count = projected_count.checked_sub(1)?;
+            projected_bytes = projected_bytes.checked_sub(victim.encoded_len)?;
+            index += 1;
         }
-        let Some(old) = self.accepted.get(txid) else {
-            return self.can_fit_new(encoded_len);
-        };
-        let Some(base) = self.accepted_bytes.checked_sub(old.encoded_len) else {
-            return false;
-        };
-        let Some(bytes) = base.checked_add(encoded_len) else {
-            return false;
-        };
-        self.accepted.len() <= self.config.max_accepted_transactions
-            && bytes <= self.config.max_accepted_bytes
+        Some(plan)
     }
 
     fn validate_static(
@@ -941,39 +1012,23 @@ impl Mempool {
         }
     }
 
-    fn record_proof_attempt(
-        &mut self,
-        txid: Hash,
-        proof_sha512: [u8; 64],
-        tip_height: u64,
-        accepted_exists: bool,
-    ) {
-        if self.config.max_seen == 0 {
-            return;
+    fn clamp_seen_to_tip(&mut self, tip_height: u64) {
+        for record in self.seen.values_mut() {
+            if let Some(last) = record.last_job_height {
+                if last > tip_height {
+                    record.last_job_height = Some(tip_height);
+                }
+            }
         }
-        let seq = self.next_seq();
-        let stored_hash = if accepted_exists {
-            self.accepted
-                .get(&txid)
-                .map(|entry| sha512_64(&entry.item.proof))
-                .unwrap_or(proof_sha512)
-        } else {
-            proof_sha512
-        };
-        if let Some(record) = self.seen.get_mut(&txid) {
-            record.last_job_height = Some(tip_height);
-            record.last_proof_sha512 = stored_hash;
-            record.last_seq = seq;
-        } else {
-            self.seen.insert(
-                txid,
-                SeenRecord {
-                    last_job_height: Some(tip_height),
-                    last_proof_sha512: stored_hash,
-                    last_seq: seq,
-                },
-            );
-            self.trim_seen();
+    }
+
+    fn clamp_seen_for_txid(&mut self, txid: &Hash, tip_height: u64) {
+        if let Some(record) = self.seen.get_mut(txid) {
+            if let Some(last) = record.last_job_height {
+                if last > tip_height {
+                    record.last_job_height = Some(tip_height);
+                }
+            }
         }
     }
 
@@ -989,36 +1044,13 @@ impl Mempool {
         let seq = self.next_seq();
         if let Some(record) = self.seen.get_mut(&txid) {
             record.last_proof_sha512 = proof_sha512;
+            record.last_job_height = Some(tip_height);
             record.last_seq = seq;
-            if record.last_job_height.is_none() {
-                record.last_job_height = Some(tip_height);
-            }
         } else {
             self.seen.insert(
                 txid,
                 SeenRecord {
                     last_job_height: Some(tip_height),
-                    last_proof_sha512: proof_sha512,
-                    last_seq: seq,
-                },
-            );
-            self.trim_seen();
-        }
-    }
-
-    fn note_block_transaction_seen(&mut self, txid: Hash, proof_sha512: [u8; 64]) {
-        if self.config.max_seen == 0 {
-            return;
-        }
-        let seq = self.next_seq();
-        if let Some(record) = self.seen.get_mut(&txid) {
-            record.last_proof_sha512 = proof_sha512;
-            record.last_seq = seq;
-        } else {
-            self.seen.insert(
-                txid,
-                SeenRecord {
-                    last_job_height: None,
                     last_proof_sha512: proof_sha512,
                     last_seq: seq,
                 },
@@ -1225,12 +1257,16 @@ impl Mempool {
         let known_proof = self.known_accepted_proof_sha512(&txid);
         let is_reproof = known_proof.map_or(false, |known| known != proof_sha512);
         let tip_height = info.tip_height;
+        self.clamp_seen_for_txid(&txid, tip_height);
 
         // Exact receipt bytes may re-enter without a verifier or proof token,
         // but only when this is not a replacement with different proof bytes.
         if !is_reproof && self.receipts.contains_key(&info.receipt_key) {
-            if !self.can_fit_new(info.encoded_len) {
-                return Err(MempoolError::MempoolFull);
+            let victims = self
+                .eviction_plan(&txid, item.statement.fee, info.encoded_len, false)
+                .ok_or(MempoolError::MempoolFull)?;
+            for victim in victims {
+                let _ = self.remove_accepted_entry(&victim);
             }
             self.touch_receipt(&info.receipt_key);
             self.orphan_pool.remove(&txid);
@@ -1249,7 +1285,7 @@ impl Mempool {
                 .get(&txid)
                 .and_then(|record| record.last_job_height)
                 .or_else(|| {
-                    if replaces_accepted || self.orphan_pool.contains_key(&txid) {
+                    if replaces_accepted {
                         Some(tip_height)
                     } else {
                         None
@@ -1264,17 +1300,21 @@ impl Mempool {
             }
         }
 
+        // Zero-token capacity/eviction precheck before peer/global charges and
+        // before any queue mutation. The plan is re-evaluated at finish time.
+        let _queued_plan = self
+            .eviction_plan(
+                &txid,
+                item.statement.fee,
+                info.encoded_len,
+                replaces_accepted,
+            )
+            .ok_or(MempoolError::MempoolFull)?;
+
         self.charge_proof_start(peer, now)?;
 
         // Old accepted proof and its receipts are deliberately NOT touched
         // here: the replacement swaps only after the new proof succeeds.
-        self.orphan_pool.remove(&txid);
-        self.record_proof_attempt(
-            txid,
-            proof_sha512,
-            tip_height,
-            replaces_accepted,
-        );
         self.pending_bytes = self.pending_bytes.saturating_add(info.encoded_len);
         self.pending.insert(
             txid,
@@ -1395,18 +1435,27 @@ impl Mempool {
                 }
                 let replaces_accepted = self.accepted.contains_key(txid);
                 self.check_mempool_conflicts(txid, &info.effects, replaces_accepted)?;
-                if !self.can_fit_replacing(txid, entry.encoded_len, replaces_accepted) {
-                    return Err(MempoolError::MempoolFull);
-                }
+                let victims = self
+                    .eviction_plan(
+                        txid,
+                        entry.item.statement.fee,
+                        entry.encoded_len,
+                        replaces_accepted,
+                    )
+                    .ok_or(MempoolError::MempoolFull)?;
 
                 // All fallible checks passed. Commit the accepted swap and
                 // receipt swap together with no further fallible operations.
                 if replaces_accepted {
                     let _ = self.remove_accepted_entry(txid);
                 }
+                for victim in victims {
+                    let _ = self.remove_accepted_entry(&victim);
+                }
                 self.evict_receipts_for_txid(txid);
                 self.insert_receipt(entry.receipt_key);
                 self.mark_accepted_proof(*txid, info.receipt_key.proof_sha512, info.tip_height);
+                self.orphan_pool.remove(txid);
                 self.insert_accepted_unchecked(AcceptedEntry {
                     item: entry.item,
                     txid: entry.txid,
@@ -1441,8 +1490,6 @@ impl Mempool {
                 removed_from_mempool.push(txid);
             }
             self.orphan_pool.remove(&txid);
-            let proof_sha512 = sha512_64(&item.proof);
-            self.note_block_transaction_seen(txid, proof_sha512);
             if self.config.max_orphans == 0 {
                 rejected.push(txid);
                 continue;
@@ -1509,6 +1556,19 @@ impl Mempool {
         }
     }
 
+    /// Variant of [`Self::on_block_disconnect`] for callers that already know
+    /// the post-disconnect canonical tip height. It clamps stored proof
+    /// cooldown anchors before moving transactions to the orphan pool.
+    pub fn on_block_disconnect_at(
+        &mut self,
+        block_id: Hash,
+        transactions: &[MempoolTx],
+        tip_height: u64,
+    ) -> DisconnectOutcome {
+        self.clamp_seen_to_tip(tip_height);
+        self.on_block_disconnect(block_id, transactions)
+    }
+
     fn classify_orphan_error(&self, error: &MempoolError) -> OrphanDropReason {
         match error {
             MempoolError::BadAnchor => OrphanDropReason::AnchorNotAllowed,
@@ -1529,6 +1589,7 @@ impl Mempool {
         block_id: &Hash,
         view: &impl ChainStateView,
     ) -> ResurrectOutcome {
+        self.clamp_seen_to_tip(view.tip_height());
         let mut dropped = Vec::new();
         let old_pool = std::mem::take(&mut self.orphan_pool);
         let mut candidates: Vec<(OrphanEntry, StaticInfo)> = Vec::new();
@@ -1615,19 +1676,30 @@ impl Mempool {
                 });
                 continue;
             }
-            if !self.can_fit_new(entry.encoded_len) {
-                dropped.push(OrphanDrop {
-                    txid: entry.txid,
-                    reason: OrphanDropReason::PoolFull,
-                });
-                continue;
-            }
+            let victims = match self.eviction_plan(
+                &entry.txid,
+                entry.item.statement.fee,
+                entry.encoded_len,
+                false,
+            ) {
+                Some(victims) => victims,
+                None => {
+                    dropped.push(OrphanDrop {
+                        txid: entry.txid,
+                        reason: OrphanDropReason::PoolFull,
+                    });
+                    continue;
+                }
+            };
             if !self.touch_receipt(&info.receipt_key) {
                 dropped.push(OrphanDrop {
                     txid: entry.txid,
                     reason: OrphanDropReason::NoCachedReceipt,
                 });
                 continue;
+            }
+            for victim in victims {
+                let _ = self.remove_accepted_entry(&victim);
             }
             self.mark_accepted_proof(
                 entry.txid,
@@ -1653,6 +1725,7 @@ impl Mempool {
     /// Remove entries invalidated by the current canonical view. Receipts are
     /// retained: proof validity is independent of later canonical state.
     pub fn reconcile(&mut self, view: &impl ChainStateView) -> ReconcileOutcome {
+        self.clamp_seen_to_tip(view.tip_height());
         let mut removed_accepted = Vec::new();
         let mut removed_pending = Vec::new();
         let mut removed_orphans = Vec::new();

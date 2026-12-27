@@ -21,6 +21,7 @@ use gram_pow::{
 };
 use gram_types::Hash;
 use p3_field::PrimeField32;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub mod pow;
 
@@ -165,7 +166,7 @@ impl AddressBundle {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct WalletKeys {
     pub g_chain: Hash,
     pub g_pool1: DigestV1,
@@ -204,16 +205,16 @@ impl WalletKeys {
         sk_info.extend_from_slice(INFO_SK_V1);
         sk_info.extend_from_slice(&g_bytes);
         sk_info.extend_from_slice(&account.to_le_bytes());
-        let mut sk_bytes = [0u8; 16];
-        hkdf_sha512(seed, &g_bytes, &sk_info, &mut sk_bytes)?;
+        let mut sk_bytes = Zeroizing::new([0u8; 16]);
+        hkdf_sha512(seed, &g_bytes, &sk_info, &mut sk_bytes[..])?;
         let sk = words_from_bytes_v1(&sk_bytes);
 
         let mut kem_info = Vec::with_capacity(INFO_KEM_SEED_V1.len() + 48 + 4);
         kem_info.extend_from_slice(INFO_KEM_SEED_V1);
         kem_info.extend_from_slice(&g_bytes);
         kem_info.extend_from_slice(&account.to_le_bytes());
-        let mut kem_seed = [0u8; ML_KEM_1024_KEYGEN_SEED_LEN];
-        hkdf_sha512(seed, &g_bytes, &kem_info, &mut kem_seed)?;
+        let mut kem_seed = Zeroizing::new([0u8; ML_KEM_1024_KEYGEN_SEED_LEN]);
+        hkdf_sha512(seed, &g_bytes, &kem_info, &mut kem_seed[..])?;
         let kem = ml_kem::generate_key_pair(&kem_seed);
 
         let g_field = digest_to_field_v1(&g_pool1)?;
@@ -279,32 +280,55 @@ impl WalletKeys {
         let mut kem_ct = [0u8; CT_V1_KEM_LEN];
         kem_ct.copy_from_slice(&ciphertext[CT_V1_KEM_RANGE]);
         telemetry.kem_decaps += 1;
-        let shared_secret = ml_kem::decapsulate(&self.kem.decapsulation_key, &kem_ct)
-            .map_err(|_| WalletError::NotMine)?;
-        let g_bytes = encode_digest_v1(&self.g_pool1).map_err(|_| WalletError::InvalidDigest)?;
+        let shared_secret = match ml_kem::decapsulate(&self.kem.decapsulation_key, &kem_ct) {
+            Ok(secret) => Zeroizing::new(secret),
+            Err(_) => return Err(WalletError::NotMine),
+        };
+        let g_bytes = match encode_digest_v1(&self.g_pool1) {
+            Ok(bytes) => bytes,
+            Err(_) => return Err(WalletError::NotMine),
+        };
         if !verify_view_tag_v1(tag, &shared_secret, &g_bytes) {
             return Err(WalletError::NotMine);
         }
         telemetry.view_tag_hits += 1;
         let (key, nonce) = aead_key_nonce_v1(&shared_secret, &g_bytes);
+        let key = Zeroizing::new(key);
+        let nonce = Zeroizing::new(nonce);
         let aad = note_aead_aad_v1(&g_bytes, ciphertext);
         telemetry.aead_decrypts += 1;
-        let plaintext = aes256_gcm_decrypt(
+        let plaintext = match aes256_gcm_decrypt(
             &key,
             &nonce,
             &ciphertext[CT_V1_AEAD_RANGE],
             &aad,
-        )
-        .map_err(|_| WalletError::NotMine)?;
-        let (value, rho, rcm) = decode_note_plaintext_v1(&plaintext)?;
-        let commitment = note_commitment_v1(&self.g_pool1, value, &self.pk, &rho, &rcm)
-            .map_err(|_| WalletError::InvalidDigest)?;
+        ) {
+            Ok(plaintext) => Zeroizing::new(plaintext),
+            Err(_) => return Err(WalletError::NotMine),
+        };
+        let (value, rho, rcm) = match decode_note_plaintext_v1(&plaintext) {
+            Ok(opened) => opened,
+            Err(_) => return Err(WalletError::NotMine),
+        };
+        let commitment = match note_commitment_v1(&self.g_pool1, value, &self.pk, &rho, &rcm) {
+            Ok(commitment) => commitment,
+            Err(_) => return Err(WalletError::NotMine),
+        };
         if commitment != *expected_commitment {
-            return Err(WalletError::CommitmentMismatch);
+            return Err(WalletError::NotMine);
         }
-        let g_field = digest_to_field_v1(&self.g_pool1)?;
-        let sk_field = words_to_field_v1(&self.sk)?;
-        let rho_field = words_to_field_v1(&rho)?;
+        let g_field = match digest_to_field_v1(&self.g_pool1) {
+            Ok(field) => field,
+            Err(_) => return Err(WalletError::NotMine),
+        };
+        let sk_field = match words_to_field_v1(&self.sk) {
+            Ok(field) => field,
+            Err(_) => return Err(WalletError::NotMine),
+        };
+        let rho_field = match words_to_field_v1(&rho) {
+            Ok(field) => field,
+            Err(_) => return Err(WalletError::NotMine),
+        };
         let nullifier = field_to_digest_v1(&hash_nf_v1(&g_field, &sk_field, &rho_field));
         telemetry.plaintext_notes += 1;
         Ok(ScannedNote {
@@ -426,19 +450,26 @@ pub fn encrypt_note_v1_with_randomness(
     rcm: &[u32; 4],
     encapsulation_seed: &[u8; 32],
 ) -> Result<EncryptedNoteV1, WalletError> {
+    if value == 0 {
+        return Err(WalletError::InvalidNoteValue);
+    }
     recipient.validate(g_pool1)?;
     let g_bytes = encode_digest_v1(g_pool1).map_err(|_| WalletError::InvalidDigest)?;
-    let plaintext = note_plaintext_v1(value, rho, rcm)
-        .map_err(|_| WalletError::InvalidPlaintext)?;
+    let plaintext = Zeroizing::new(
+        note_plaintext_v1(value, rho, rcm).map_err(|_| WalletError::InvalidPlaintext)?,
+    );
     let commitment = note_commitment_v1(g_pool1, value, &recipient.pk, rho, rcm)
         .map_err(|_| WalletError::InvalidDigest)?;
     let (kem_ct, shared_secret) = ml_kem::encapsulate(&recipient.ek_kem, encapsulation_seed)?;
+    let shared_secret = Zeroizing::new(shared_secret);
     let tag = view_tag_v1(&shared_secret, &g_bytes);
     let empty_aead = [0u8; CT_V1_LEN - CT_V1_AEAD_RANGE.start];
     let base = normal_ct_v1(tag, &kem_ct, &empty_aead);
     let aad = note_aead_aad_v1(&g_bytes, &base);
     let (key, nonce) = aead_key_nonce_v1(&shared_secret, &g_bytes);
-    let aead = aes256_gcm_encrypt(&key, &nonce, &plaintext, &aad)?;
+    let key = Zeroizing::new(key);
+    let nonce = Zeroizing::new(nonce);
+    let aead = aes256_gcm_encrypt(&key, &nonce, &plaintext[..], &aad)?;
     let mut aead_bytes = [0u8; CT_V1_LEN - CT_V1_AEAD_RANGE.start];
     if aead.len() != aead_bytes.len() {
         return Err(WalletError::InvalidCiphertext);
@@ -460,7 +491,10 @@ pub fn encrypt_note_v1(
     rho: &[u32; 4],
     rcm: &[u32; 4],
 ) -> Result<EncryptedNoteV1, WalletError> {
-    let seed = os_random::<32>()?;
+    if value == 0 {
+        return Err(WalletError::InvalidNoteValue);
+    }
+    let seed = Zeroizing::new(os_random::<32>()?);
     encrypt_note_v1_with_randomness(g_pool1, recipient, value, rho, rcm, &seed)
 }
 

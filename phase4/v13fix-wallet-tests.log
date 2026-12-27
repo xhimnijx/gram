@@ -1,0 +1,36 @@
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+   Compiling gram-wallet v0.1.0 (/home/gram/gram/core/gram-wallet)
+    Finished `release` profile [optimized] target(s) in 1m 41s
+     Running unittests src/lib.rs (target/release/deps/gram_wallet-038b5cd5fb8f2c8f)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/v1_wallet.rs (target/release/deps/v1_wallet-766325d36faf76d8)
+
+running 13 tests
+test anchor_window_wraparound_reproofs_pending_synthetic ... ok
+test coinbase_maturity_activation_and_reorg_orphan_notes ... ok
+test dummy_normal_and_turnstile_exit_shapes_with_fee_and_config ... ok
+test durable_snapshot_round_trip ... ok
+test identity_ct_v1_fast_scan_and_200_foreign_output_telemetry ... ok
+test invalid_competing_block_is_atomic_in_memory_and_on_reopen ... ok
+test orphan_anchor_reproofs_with_new_witnesses_and_replacement ... ok
+test pending_input_conflict_drops_and_releases_reservations ... ok
+test randomized_multibranch_wallet_oracle_and_variable_maturity ... ok
+test real_proof_wallet_storage_e2e ... ok
+test real_wallet_mempool_storage_lifecycle_reorg_reproof_conflict_exit ... ok
+test scan_normal_collapses_post_decapsulation_failures_and_rejects_zero_encryption ... ok
+test valid_reorg_across_coinbase_activation_preserves_pending_and_reproves_once ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 497.14s
+
+   Doc-tests gram_wallet
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

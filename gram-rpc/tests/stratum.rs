@@ -278,7 +278,7 @@ fn stratum_invalid_low_difficulty_share_is_rejected_via_frozen_pow() {
 }
 
 #[test]
-fn stratum_duplicate_nonce_replay_is_rejected_without_accepted_increment() {
+fn stratum_invalid_nonce_twice_is_not_accepted_and_not_duplicate() {
     let backend = Arc::new(MockBackend::new());
     backend.set_next_target(small_target());
     let clock = Arc::new(ManualClock::new(1000));
@@ -299,27 +299,107 @@ fn stratum_duplicate_nonce_replay_is_rejected_without_accepted_increment() {
             "params": {"job_id": job_id, "nonce": nonce},
         })
     };
-    // First submission of nonce 0 is recorded in the job's submitted set.
-    client.send(submit("0"));
-    let first = client.recv();
-    assert_eq!(first["error"]["code"], ERR_LOW_DIFFICULTY);
-    assert_eq!(handle.accepted_shares(), 0);
-    // Replaying exactly (job_id, nonce) is rejected as duplicate before any
-    // Argon2 work and must not increment accepted_shares.
-    client.send(submit("0"));
-    let replay = client.recv();
-    assert_eq!(replay["error"]["code"], ERR_DUPLICATE_SHARE);
-    assert!(replay["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("duplicate share"));
-    assert_eq!(replay["error"]["data"]["reason"], "duplicate");
-    assert_eq!(handle.accepted_shares(), 0);
-    // A distinct nonce is not a replay; it reaches the frozen PoW check.
+    // R2-MEDIUM-2: a low-difficulty share is never inserted into
+    // accepted_nonces, so the exact same invalid nonce may be submitted again
+    // and must produce LowDifficulty again (not Duplicate), with zero accepted.
+    for _ in 0..2 {
+        client.send(submit("0"));
+        let response = client.recv();
+        assert_eq!(response["error"]["code"], ERR_LOW_DIFFICULTY);
+        assert_eq!(handle.accepted_shares(), 0);
+    }
     client.send(submit("2"));
     let distinct = client.recv();
     assert_eq!(distinct["error"]["code"], ERR_LOW_DIFFICULTY);
     assert_eq!(handle.accepted_shares(), 0);
+    handle.shutdown().expect("shutdown");
+}
+
+/// Deterministic MockBackend job (one_payout, default target MAX_TARGET) has a
+/// known valid nonce 1180, precomputed with the frozen `gram_pow::Header::pow_tag`
+/// (Argon2d). Nonces 0..=129 were separately verified invalid for this exact
+/// mock template, so the valid-share tests below are deterministic.
+const VALID_SHARE_NONCE: u64 = 1180;
+
+fn submit_number(client: &mut Client, id: u64, job_id: &str, nonce: u64) -> Value {
+    client.send(json!({
+        "id": id,
+        "method": "mining.submit",
+        "params": {"job_id": job_id, "nonce": nonce},
+    }));
+    client.recv()
+}
+
+#[test]
+fn stratum_valid_share_is_accepted_once_and_duplicate_replay_rejected() {
+    let backend = Arc::new(MockBackend::new());
+    let clock = Arc::new(ManualClock::new(1000));
+    let config = StratumConfig::loopback(0, vec![one_payout()]);
+    let (handle, addr) = start(config, &backend, &clock);
+    let mut client = Client::connect(addr);
+    client.send(json!({"id": 1, "method": "mining.subscribe", "params": []}));
+    let response = client.recv();
+    assert_eq!(response["id"], 1);
+    let notification = client.recv();
+    let job_id = notification["params"][0].as_str().unwrap().to_string();
+
+    // An invalid nonce does not pollute accepted_nonces.
+    let invalid = submit_number(&mut client, 2, &job_id, 0);
+    assert_eq!(invalid["error"]["code"], ERR_LOW_DIFFICULTY);
+    assert_eq!(handle.accepted_shares(), 0);
+
+    // A share that meets the frozen Argon2d share target is accepted once.
+    let accepted = submit_number(&mut client, 3, &job_id, VALID_SHARE_NONCE);
+    assert_eq!(accepted["id"], 3);
+    assert!(accepted.get("error").is_none() || accepted["error"].is_null());
+    assert_eq!(accepted["result"]["accepted"], true);
+    assert_eq!(accepted["result"]["share_target_met"], true);
+    assert_eq!(handle.accepted_shares(), 1);
+
+    // Replaying the accepted (job_id, nonce) is a Duplicate, not another
+    // accepted share. (The valid share may also have met the network target
+    // and moved the mock tip; duplicate bookkeeping happens before tip/target.)
+    let replay = submit_number(&mut client, 4, &job_id, VALID_SHARE_NONCE);
+    assert_eq!(replay["error"]["code"], ERR_DUPLICATE_SHARE);
+    assert_eq!(replay["error"]["data"]["reason"], "duplicate");
+    assert_eq!(handle.accepted_shares(), 1);
+
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
+fn stratum_flood_100_invalid_shares_then_valid_share_succeeds() {
+    let backend = Arc::new(MockBackend::new());
+    let clock = Arc::new(ManualClock::new(1000));
+    let mut config = StratumConfig::loopback(0, vec![one_payout()]);
+    // Allow 101 submits + subscribe without hitting the per-connection buckets;
+    // the point of the test is the accepted/in-flight nonce accounting, not rate.
+    config.request_rate_burst = 256;
+    config.request_rate_refill_per_sec = 1;
+    config.share_rate_burst = 256;
+    config.share_rate_refill_per_sec = 1;
+    let (handle, addr) = start(config, &backend, &clock);
+    let mut client = Client::connect(addr);
+    client.send(json!({"id": 1, "method": "mining.subscribe", "params": []}));
+    let response = client.recv();
+    assert_eq!(response["id"], 1);
+    let notification = client.recv();
+    let job_id = notification["params"][0].as_str().unwrap().to_string();
+
+    // 100 distinct invalid nonces: each is LowDifficulty, never accepted, and
+    // never fills accepted_nonces or leaks an in-flight marker.
+    for nonce in 0u64..100 {
+        let response = submit_number(&mut client, 10 + nonce, &job_id, nonce);
+        assert_eq!(
+            response["error"]["code"], ERR_LOW_DIFFICULTY,
+            "nonce {nonce}: {response}"
+        );
+        assert_eq!(handle.accepted_shares(), 0);
+    }
+    // The deterministic valid nonce still succeeds after the invalid flood.
+    let accepted = submit_number(&mut client, 200, &job_id, VALID_SHARE_NONCE);
+    assert_eq!(accepted["result"]["accepted"], true);
+    assert_eq!(handle.accepted_shares(), 1);
     handle.shutdown().expect("shutdown");
 }
 

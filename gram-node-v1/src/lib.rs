@@ -35,8 +35,13 @@
 //!   orphan / resurrect / reconcile. Unknown-parent blocks are stored as
 //!   orphans; neither is treated as an InvalidBlock ban. Only actual
 //!   consensus/PoW/STARK failures return Err to gram-net.
+//! * A bounded parent->stored-child map (<=256 IDs) cascades stored orphan
+//!   descendants in height order after X connects, reorgs or is stored with a
+//!   full chain to genesis; resolved entries are removed. The net crate's
+//!   forward header scan skips already-stored orphan bodies, so ancestors are
+//!   requested before the known orphan and the cascade completes automatically.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -290,6 +295,9 @@ impl gram_net::Clock for NetClockBridge {
 }
 
 const SEEN_TXID_CAP: usize = 4096;
+/// Maximum stored orphan child IDs tracked for automatic parent->descendant
+/// cascade (R2-HIGH-2). The map is pruned whenever a child resolves.
+const MAX_ORPHAN_CHILDREN: usize = 256;
 /// Bounded proof-verification concurrency (2..=4). Verification runs without
 /// holding the storage, mempool or admission-queue locks.
 const MAX_CONCURRENT_PROOF_VERIFICATIONS: usize = 4;
@@ -339,6 +347,10 @@ struct NodeInner {
     mempool: Mutex<PoolMempool>,
     p2p: Mutex<Option<P2pHandle>>,
     seen_txids: Mutex<VecDeque<[u8; 64]>>,
+    /// Bounded parent -> stored child IDs for unknown-parent blocks. When a
+    /// parent becomes connected (or a side block is stored with a full chain
+    /// to genesis), stored descendants are re-evaluated in height order.
+    orphan_children: Mutex<HashMap<[u8; 64], Vec<[u8; 64]>>>,
     chain_name: String,
     /// Serializes the brief `submit` + `next_job` critical section only; it is
     /// released before expensive Plonky3 verification so other admissions and
@@ -360,6 +372,75 @@ impl NodeInner {
 
     fn known_txids(&self) -> Vec<[u8; 64]> {
         lock(&self.seen_txids).iter().copied().collect()
+    }
+
+    /// Remember that `child` (already stored by ID) waits for `parent`.
+    /// The total number of tracked child IDs is hard-bounded by
+    /// `MAX_ORPHAN_CHILDREN`; the oldest arbitrary parent entry is evicted.
+    fn remember_orphan_child(&self, parent: [u8; 64], child: [u8; 64]) {
+        let mut map = lock(&self.orphan_children);
+        let total: usize = map.values().map(Vec::len).sum();
+        if total >= MAX_ORPHAN_CHILDREN {
+            if let Some(key) = map.keys().next().copied() {
+                map.remove(&key);
+            }
+        }
+        let list = map.entry(parent).or_default();
+        if !list.contains(&child) {
+            list.push(child);
+        }
+    }
+
+    fn forget_orphan_child(&self, parent: [u8; 64], child: [u8; 64]) {
+        let mut map = lock(&self.orphan_children);
+        if let Some(list) = map.get_mut(&parent) {
+            list.retain(|candidate| candidate != &child);
+            if list.is_empty() {
+                map.remove(&parent);
+            }
+        }
+    }
+
+    fn forget_orphan_id(&self, child: [u8; 64]) {
+        let mut map = lock(&self.orphan_children);
+        let parents: Vec<[u8; 64]> = map
+            .iter()
+            .filter(|(_, children)| children.contains(&child))
+            .map(|(parent, _)| *parent)
+            .collect();
+        for parent in parents {
+            if let Some(list) = map.get_mut(&parent) {
+                list.retain(|candidate| candidate != &child);
+                if list.is_empty() {
+                    map.remove(&parent);
+                }
+            }
+        }
+    }
+
+    /// All tracked stored descendants reachable from `root` (excluding root),
+    /// bounded by `MAX_ORPHAN_CHILDREN`.
+    fn orphan_descendants(&self, root: [u8; 64]) -> Vec<[u8; 64]> {
+        let map = lock(&self.orphan_children);
+        let mut queue: VecDeque<[u8; 64]> = VecDeque::new();
+        if let Some(children) = map.get(&root) {
+            queue.extend(children.iter().copied());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        while let Some(id) = queue.pop_front() {
+            if !seen.insert(id) {
+                continue;
+            }
+            out.push(id);
+            if out.len() >= MAX_ORPHAN_CHILDREN {
+                break;
+            }
+            if let Some(children) = map.get(&id) {
+                queue.extend(children.iter().copied());
+            }
+        }
+        out
     }
 
     fn stop_p2p(&self) {
@@ -654,38 +735,37 @@ impl NodeV1Backend {
         }
     }
 
-    fn connect_block_local(&self, raw: &[u8], relay: bool) -> Result<SubmitBlockResult, RpcError> {
-        let body = BlockBody::decode(raw)
-            .map_err(|error| RpcError::rejected(format!("invalid block encoding: {error}")))?;
-        if body.header.height == 0 {
-            return Err(RpcError::rejected("genesis block cannot be submitted"));
-        }
+    /// Attach an already-stored block body. Handles both tip extension and a
+    /// non-tip known-parent candidate (journaled reorg when strictly better).
+    /// Never stores the block itself and never recurses into orphan cascade.
+    fn attach_stored_block_inner(
+        &self,
+        body: &BlockBody,
+        raw: &[u8],
+        relay: bool,
+    ) -> Result<SubmitBlockResult, RpcError> {
         let block_id = body.header.block_id();
         let mut storage = lock(&self.inner.storage);
         let tip = storage.tip().map_err(storage_internal)?;
-        // Canonical duplicates are benign on the P2P host (handled there) but
-        // RPC submitblock reports them as rejected, never as a side chain.
-        if body.header.height <= tip.height {
-            if let Some(canonical) = storage
-                .block_id_at_height(body.header.height)
-                .map_err(storage_internal)?
-            {
-                if canonical == block_id {
-                    return Err(RpcError::rejected("block is already canonical"));
-                }
-            }
-        }
         let parent_known = storage
             .header_by_id(&body.header.parent_block_id)
             .map_err(storage_internal)?
             .is_some();
-
-        // Case 1: extends the current canonical tip.
-        if parent_known
-            && body.header.parent_block_id == tip.block_id
+        if !parent_known {
+            return Ok(SubmitBlockResult {
+                block_id,
+                height: body.header.height,
+                state_root: body.header.state_root,
+                cumulative_work: [0u8; 32],
+                compact_relay: false,
+                status: SubmitBlockStatus::Orphan,
+            });
+        }
+        // Tip extension.
+        if body.header.parent_block_id == tip.block_id
             && body.header.height == tip.height.saturating_add(1)
         {
-            let outcome = storage.connect_block(&body).map_err(connect_error)?;
+            let outcome = storage.connect_block(body).map_err(connect_error)?;
             {
                 let mut mempool = lock(&self.inner.mempool);
                 let _ = mempool.reconcile(&*storage);
@@ -706,31 +786,12 @@ impl NodeV1Backend {
                 status: SubmitBlockStatus::Connected,
             });
         }
-
-        // Case 2: unknown parent. Static/PoW/proof validation and persistence
-        // only; the parent is unknown so this is an orphan, not an invalid block.
-        if !parent_known {
-            let stored = storage.store_block(&body).map_err(connect_error)?;
+        // Non-tip with a known parent: reorg only when strictly better work.
+        let Some(common) = find_common_ancestor(&storage, tip.block_id, block_id) else {
             drop(storage);
             self.note_p2p_header(&body.header);
             return Ok(SubmitBlockResult {
-                block_id: stored,
-                height: body.header.height,
-                state_root: body.header.state_root,
-                cumulative_work: [0u8; 32],
-                compact_relay: false,
-                status: SubmitBlockStatus::Orphan,
-            });
-        }
-
-        // Case 3: a non-tip block with a known parent. Persist/validate the
-        // candidate, then attempt a strictly-better-work journaled reorg.
-        let stored = storage.store_block(&body).map_err(connect_error)?;
-        let Some(common) = find_common_ancestor(&storage, tip.block_id, stored) else {
-            drop(storage);
-            self.note_p2p_header(&body.header);
-            return Ok(SubmitBlockResult {
-                block_id: stored,
+                block_id,
                 height: body.header.height,
                 state_root: body.header.state_root,
                 cumulative_work: [0u8; 32],
@@ -738,8 +799,8 @@ impl NodeV1Backend {
                 status: SubmitBlockStatus::Orphan,
             });
         };
-        // Capture the old canonical branch transactions for orphan/resurrection
-        // before the journal is created (bodies remain available by ID).
+        // Capture old canonical transactions for orphan/resurrection before
+        // the journal is created (bodies remain available by ID).
         let mut disconnected: Vec<([u8; 64], Vec<BlockTransaction>)> = Vec::new();
         let mut cursor = tip.block_id;
         while cursor != common {
@@ -754,7 +815,7 @@ impl NodeV1Backend {
             }
             cursor = header.parent_block_id;
         }
-        match storage.begin_reorg(common, stored) {
+        match storage.begin_reorg(common, block_id) {
             Ok(_journal) => match storage.resume_reorg() {
                 Ok(_outcome) => {
                     {
@@ -796,15 +857,13 @@ impl NodeV1Backend {
             | Err(StorageError::MissingBlock(_)) => {
                 drop(storage);
                 self.note_p2p_header(&body.header);
-                // Relay valid side-chain blocks too, so a later heavier fork can
-                // be assembled/attached by peers that did not receive it first.
                 let compact_relay = if relay {
                     self.relay_compact(raw, body.header.nonce)
                 } else {
                     false
                 };
                 Ok(SubmitBlockResult {
-                    block_id: stored,
+                    block_id,
                     height: body.header.height,
                     state_root: body.header.state_root,
                     cumulative_work: [0u8; 32],
@@ -813,6 +872,148 @@ impl NodeV1Backend {
                 })
             }
             Err(error) => Err(connect_error(error)),
+        }
+    }
+
+    fn connect_block_local(&self, raw: &[u8], relay: bool) -> Result<SubmitBlockResult, RpcError> {
+        let body = BlockBody::decode(raw)
+            .map_err(|error| RpcError::rejected(format!("invalid block encoding: {error}")))?;
+        if body.header.height == 0 {
+            return Err(RpcError::rejected("genesis block cannot be submitted"));
+        }
+        let block_id = body.header.block_id();
+        let mut storage = lock(&self.inner.storage);
+        let tip = storage.tip().map_err(storage_internal)?;
+        // Canonical duplicates are benign on the P2P host (handled there) but
+        // RPC submitblock reports them as rejected, never as a side chain.
+        if body.header.height <= tip.height {
+            if let Some(canonical) = storage
+                .block_id_at_height(body.header.height)
+                .map_err(storage_internal)?
+            {
+                if canonical == block_id {
+                    return Err(RpcError::rejected("block is already canonical"));
+                }
+            }
+        }
+        let parent_known = storage
+            .header_by_id(&body.header.parent_block_id)
+            .map_err(storage_internal)?
+            .is_some();
+
+        // Unknown parent: static/PoW/proof validation and persistence only.
+        // Track parent -> stored child for automatic forward cascade.
+        if !parent_known {
+            let stored = storage.store_block(&body).map_err(connect_error)?;
+            self.inner
+                .remember_orphan_child(body.header.parent_block_id, stored);
+            drop(storage);
+            self.note_p2p_header(&body.header);
+            return Ok(SubmitBlockResult {
+                block_id: stored,
+                height: body.header.height,
+                state_root: body.header.state_root,
+                cumulative_work: [0u8; 32],
+                compact_relay: false,
+                status: SubmitBlockStatus::Orphan,
+            });
+        }
+
+        // A block with a known parent is stored (tip extensions are persisted
+        // by connect_block itself) and then attached/reorged by the helper.
+        let is_tip_extension = body.header.parent_block_id == tip.block_id
+            && body.header.height == tip.height.saturating_add(1);
+        let stored = if is_tip_extension {
+            block_id
+        } else {
+            let stored = storage.store_block(&body).map_err(connect_error)?;
+            self.inner
+                .remember_orphan_child(body.header.parent_block_id, stored);
+            stored
+        };
+        drop(storage);
+
+        let result = self.attach_stored_block_inner(&body, raw, relay)?;
+        if !is_tip_extension {
+            match result.status {
+                // Parent still unknown after all: keep the pending link.
+                SubmitBlockStatus::Orphan => {}
+                _ => self
+                    .inner
+                    .forget_orphan_child(body.header.parent_block_id, stored),
+            }
+        }
+        if matches!(
+            result.status,
+            SubmitBlockStatus::Connected | SubmitBlockStatus::Reorged | SubmitBlockStatus::SideChain
+        ) {
+            self.cascade_stored_descendants(stored, relay);
+        }
+        Ok(result)
+    }
+
+    /// After X has connected, reorged or been stored as a full-chain side block,
+    /// re-evaluate every tracked stored descendant of X in ascending height
+    /// order. Each descendant is attached through the same strict/reorg helper;
+    /// resolved entries are removed from the bounded orphan map. Cascaded
+    /// blocks are not re-broadcast here (the caller's relay/note path covers X;
+    /// peers already learned the headers from the forward request logic).
+    fn cascade_stored_descendants(&self, root: [u8; 64], _relay: bool) {
+        let descendants = self.inner.orphan_descendants(root);
+        if descendants.is_empty() {
+            return;
+        }
+        let mut ordered: Vec<(u64, [u8; 64])> = Vec::new();
+        {
+            let storage = lock(&self.inner.storage);
+            for id in descendants {
+                match storage.header_by_id(&id) {
+                    Ok(Some(header)) => ordered.push((header.height, id)),
+                    _ => self.inner.forget_orphan_id(id),
+                }
+            }
+        }
+        ordered.sort_by_key(|(height, _)| *height);
+        for (height, child_id) in ordered {
+            let body = {
+                let storage = lock(&self.inner.storage);
+                if let Ok(Some(canonical)) = storage.block_id_at_height(height) {
+                    if canonical == child_id {
+                        drop(storage);
+                        self.inner.forget_orphan_id(child_id);
+                        continue;
+                    }
+                }
+                match storage.block_by_id(&child_id) {
+                    Ok(Some(body)) => body,
+                    _ => {
+                        drop(storage);
+                        self.inner.forget_orphan_id(child_id);
+                        continue;
+                    }
+                }
+            };
+            let raw = match body.encode() {
+                Ok(raw) => raw,
+                Err(_) => {
+                    self.inner.forget_orphan_id(child_id);
+                    continue;
+                }
+            };
+            match self.attach_stored_block_inner(&body, &raw, false) {
+                Ok(result) => match result.status {
+                    // Parent still unknown: keep the link for a later connect.
+                    SubmitBlockStatus::Orphan => {}
+                    _ => self
+                        .inner
+                        .forget_orphan_child(body.header.parent_block_id, child_id),
+                },
+                Err(_) => {
+                    // Invalid contextual descendant: drop it from cascade
+                    // tracking so it cannot poison or unboundedly retry later.
+                    self.inner.forget_orphan_id(child_id);
+                }
+            }
         }
     }
 
@@ -1522,6 +1723,7 @@ impl NodeV1 {
             mempool: Mutex::new(PoolMempool::new(config.mempool.clone())),
             p2p: Mutex::new(None),
             seen_txids: Mutex::new(VecDeque::new()),
+            orphan_children: Mutex::new(HashMap::new()),
             chain_name: config.chain_name.clone(),
             admission_queue: Mutex::new(()),
             proof_gate: ProofGate::new(),

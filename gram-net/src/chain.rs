@@ -296,7 +296,6 @@ impl HeaderChain {
         }
         let mut pending: HashMap<Hash, HeaderNode> = HashMap::with_capacity(headers.len());
         let mut validated = Vec::with_capacity(headers.len());
-        let mut evicted_nodes: Vec<HeaderNode> = Vec::new();
         let validation = (|| -> Result<(), HeaderChainError> {
             for raw in headers {
                 let header = Header::decode(raw)
@@ -361,43 +360,6 @@ impl HeaderChain {
                     .map_err(|error| HeaderChainError::Arithmetic(error.to_string()))?;
                 let chain_work = add_work(&parent.chain_work, &work);
 
-                if self.nodes.len().saturating_add(pending.len()) >= self.max_headers {
-                    // Deterministic bounded-store policy: protect genesis and
-                    // every ancestor of the best tip, plus every pending chain.
-                    // Evict the lowest-work dead-fork leaf, never its ancestors.
-                    let mut protected: HashSet<Hash> =
-                        self.active_path.iter().copied().collect();
-                    for node in pending.values() {
-                        self.protect_ancestors(node.id, &pending, &mut protected);
-                    }
-                    self.protect_ancestors(parent_id, &pending, &mut protected);
-                    let mut blocked_parents: HashSet<Hash> =
-                        pending.values().map(|node| node.parent).collect();
-                    blocked_parents.insert(parent_id);
-                    let Some((leaf_id, leaf_work)) =
-                        self.lowest_dead_leaf(&protected, &blocked_parents)
-                    else {
-                        return Err(HeaderChainError::StoreFull {
-                            max: self.max_headers,
-                        });
-                    };
-                    let extends_best_tip = parent_id == self.best;
-                    if !extends_best_tip && !work_is_strictly_greater(&chain_work, &leaf_work) {
-                        return Err(HeaderChainError::StoreFull {
-                            max: self.max_headers,
-                        });
-                    }
-                    let Some(leaf) = self.nodes.remove(&leaf_id) else {
-                        return Err(HeaderChainError::StoreFull {
-                            max: self.max_headers,
-                        });
-                    };
-                    if let Some(leaf_parent) = self.nodes.get_mut(&leaf.parent) {
-                        leaf_parent.children = leaf_parent.children.saturating_sub(1);
-                    }
-                    evicted_nodes.push(leaf);
-                }
-
                 let timestamp = header.timestamp;
                 let node = HeaderNode {
                     header,
@@ -424,19 +386,64 @@ impl HeaderChain {
             Ok(())
         })();
         if let Err(error) = validation {
-            // Restore evicted dead-fork leaves if any later header in the
-            // batch fails; failed batches remain all-or-nothing.
-            for node in evicted_nodes.into_iter().rev() {
-                let parent = node.parent;
-                self.nodes.insert(node.id, node);
-                if let Some(parent_node) = self.nodes.get_mut(&parent) {
-                    parent_node.children = parent_node.children.saturating_add(1);
-                }
-            }
             return Err(error);
         }
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
 
+        let mut tip_iter = pending.values();
+        let first_tip = tip_iter.next().expect("pending is non-empty");
+        let mut tip_id = first_tip.id;
+        let mut tip_work = first_tip.chain_work;
+        for node in tip_iter {
+            if better_work(&node.chain_work, &node.id, &tip_work, &tip_id) {
+                tip_id = node.id;
+                tip_work = node.chain_work;
+            }
+        }
+        let batch_wins = better_work(&tip_work, &tip_id, &self.best_work, &self.best);
+        let needed = self
+            .nodes
+            .len()
+            .saturating_add(pending.len())
+            .saturating_sub(self.max_headers);
+        let mut protected: HashSet<Hash> = HashSet::new();
+        protected.insert(self.genesis_id);
+        if batch_wins {
+            // The new batch replaces best_tip; the old best branch may now be
+            // reclaimed, but genesis and every ancestor of the winning tip are
+            // never evicted.
+            self.protect_ancestors(tip_id, &pending, &mut protected);
+        } else {
+            // Losing batch: both the old best path and the batch's fork
+            // ancestry are protected; only dead-fork leaves are reclaimable.
+            self.protect_ancestors(self.best, &pending, &mut protected);
+            self.protect_ancestors(tip_id, &pending, &mut protected);
+        }
+        let evictions = if needed == 0 {
+            Vec::new()
+        } else {
+            self.select_evictions(
+                &pending,
+                &protected,
+                needed,
+                &tip_work,
+                batch_wins,
+            )?
+        };
         let old_best = self.best;
+        if batch_wins {
+            self.best = tip_id;
+            self.best_work = tip_work;
+        }
+        for id in evictions {
+            if let Some(node) = self.nodes.remove(&id) {
+                if let Some(parent_node) = self.nodes.get_mut(&node.parent) {
+                    parent_node.children = parent_node.children.saturating_sub(1);
+                }
+            }
+        }
         let mut parents = Vec::with_capacity(pending.len());
         for (_, node) in pending {
             parents.push(node.parent);
@@ -455,6 +462,61 @@ impl HeaderChain {
             self.rebuild_active_path()?;
         }
         Ok(validated)
+    }
+
+    /// Simulate `needed` deterministic dead-fork evictions against the current
+    /// store plus the pending batch, then return the selected victim IDs.
+    /// Nothing is mutated until the whole selection succeeds.
+    fn select_evictions(
+        &self,
+        pending: &HashMap<Hash, HeaderNode>,
+        protected: &HashSet<Hash>,
+        needed: usize,
+        batch_tip_work: &[u8; 32],
+        batch_wins: bool,
+    ) -> Result<Vec<Hash>, HeaderChainError> {
+        let mut simulated_children: HashMap<Hash, u32> = self
+            .nodes
+            .iter()
+            .map(|(id, node)| (*id, node.children))
+            .collect();
+        for node in pending.values() {
+            if let Some(count) = simulated_children.get_mut(&node.parent) {
+                *count = count.saturating_add(1);
+            }
+        }
+        let mut removed: HashSet<Hash> = HashSet::with_capacity(needed);
+        let mut evicted = Vec::with_capacity(needed);
+        for _ in 0..needed {
+            let candidate = self
+                .nodes
+                .values()
+                .filter(|node| node.height > 0)
+                .filter(|node| !protected.contains(&node.id))
+                .filter(|node| !removed.contains(&node.id))
+                .filter(|node| simulated_children.get(&node.id).copied().unwrap_or(0) == 0)
+                .min_by(|a, b| {
+                    compare_work(&a.chain_work, &b.chain_work)
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+                .map(|node| (node.id, node.parent, node.chain_work));
+            let Some((leaf_id, parent_id, leaf_work)) = candidate else {
+                return Err(HeaderChainError::StoreFull {
+                    max: self.max_headers,
+                });
+            };
+            if !batch_wins && !work_is_strictly_greater(batch_tip_work, &leaf_work) {
+                return Err(HeaderChainError::StoreFull {
+                    max: self.max_headers,
+                });
+            }
+            if let Some(count) = simulated_children.get_mut(&parent_id) {
+                *count = count.saturating_sub(1);
+            }
+            removed.insert(leaf_id);
+            evicted.push(leaf_id);
+        }
+        Ok(evicted)
     }
 
     /// Mark every ancestor of `start` (including `start`) as protected. Active
@@ -479,26 +541,6 @@ impl HeaderChain {
                 _ => break,
             }
         }
-    }
-
-    /// Lowest-cumulative-work non-best-path leaf with no children. Genesis and
-    /// all protected best-path/pending ancestors are excluded. Ties break by
-    /// lexicographically smaller block ID for deterministic eviction.
-    fn lowest_dead_leaf(
-        &self,
-        protected: &HashSet<Hash>,
-        blocked_parents: &HashSet<Hash>,
-    ) -> Option<(Hash, [u8; 32])> {
-        self.nodes
-            .values()
-            .filter(|node| node.height > 0)
-            .filter(|node| node.children == 0)
-            .filter(|node| !protected.contains(&node.id))
-            .filter(|node| !blocked_parents.contains(&node.id))
-            .min_by(|a, b| {
-                compare_work(&a.chain_work, &b.chain_work).then_with(|| a.id.cmp(&b.id))
-            })
-            .map(|node| (node.id, node.chain_work))
     }
 
     fn previous_timestamps(
@@ -836,5 +878,81 @@ mod tests {
         assert!(!chain.contains(&expected_victim));
         assert!(chain.active_path().contains(&best_id));
         assert!(chain.active_path().contains(&child_id));
+    }
+
+    #[test]
+    fn full_store_batch_higher_work_evicts_old_best_branch_atomically() {
+        let (g, genesis, chain) = chain_fixture();
+        let mut chain = chain.with_max_headers(7);
+        let base = genesis.timestamp;
+        let now_ms = (base + 5_000) * 1_000;
+        let c1 = next_header(&genesis, g, 1, MAX_TARGET, base + 120);
+        let c2_time = c1.timestamp + 120;
+        let c2_target = asert_target(2, c1.timestamp, c1.timestamp).unwrap();
+        let c2 = next_header(&c1, g, 2, c2_target, c2_time);
+        let d1 = next_header(&genesis, g, 1, MAX_TARGET, base + 130);
+        let d2_time = d1.timestamp + 120;
+        let d2_target = asert_target(2, d1.timestamp, d1.timestamp).unwrap();
+        let d2 = next_header(&d1, g, 2, d2_target, d2_time);
+        chain
+            .insert_headers_for_test(
+                &[c1.encode(), c2.encode(), d1.encode(), d2.encode()],
+                now_ms,
+            )
+            .unwrap();
+        assert_eq!(chain.len(), 5);
+        assert_eq!(chain.best_height(), 2);
+
+        let f1 = next_header(&genesis, g, 1, MAX_TARGET, base + 140);
+        let f2_time = f1.timestamp + 120;
+        let f2_target = asert_target(2, f1.timestamp, f1.timestamp).unwrap();
+        let f2 = next_header(&f1, g, 2, f2_target, f2_time);
+        let f3_time = f2.timestamp + 120;
+        let f3_target = asert_target(3, f2.timestamp, f1.timestamp).unwrap();
+        let f3 = next_header(&f2, g, 3, f3_target, f3_time);
+        let f3_id = f3.block_id();
+        let validated = chain
+            .insert_headers_for_test(
+                &[f1.encode(), f2.encode(), f3.encode()],
+                now_ms,
+            )
+            .unwrap();
+        assert_eq!(validated.len(), 3);
+        assert_eq!(chain.len(), 7);
+        assert_eq!(chain.best_tip().0, f3_id);
+        assert_eq!(chain.best_height(), 3);
+        assert!(chain.active_path().contains(&genesis.block_id()));
+        assert!(chain.active_path().contains(&f1.block_id()));
+        assert!(chain.active_path().contains(&f2.block_id()));
+        assert!(chain.active_path().contains(&f3_id));
+    }
+
+    #[test]
+    fn tight_store_tie_break_evicts_junk_and_advances_b2() {
+        let (g, genesis, chain) = chain_fixture();
+        let mut chain = chain.with_max_headers(3);
+        let base = genesis.timestamp;
+        let now_ms = (base + 5_000) * 1_000;
+        let junk = next_header(&genesis, g, 1, MAX_TARGET, base + 100);
+        let b1 = next_header(&genesis, g, 1, MAX_TARGET, base + 200);
+        chain
+            .insert_headers_for_test(&[junk.encode(), b1.encode()], now_ms)
+            .unwrap();
+        assert_eq!(chain.len(), 3);
+        assert_eq!(chain.best_height(), 1);
+        let b2_time = b1.timestamp + 120;
+        let b2_target = asert_target(2, b1.timestamp, b1.timestamp).unwrap();
+        let b2 = next_header(&b1, g, 2, b2_target, b2_time);
+        let b2_id = b2.block_id();
+        chain
+            .insert_headers_for_test(&[b2.encode()], now_ms)
+            .unwrap();
+        assert_eq!(chain.len(), 3);
+        assert_eq!(chain.best_tip().0, b2_id);
+        assert_eq!(chain.best_height(), 2);
+        assert!(!chain.contains(&junk.block_id()));
+        assert!(chain.contains(&genesis.block_id()));
+        assert!(chain.contains(&b1.block_id()));
+        assert!(chain.contains(&b2_id));
     }
 }

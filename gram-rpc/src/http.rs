@@ -22,10 +22,18 @@ use crate::error::{
 use crate::jsonrpc;
 
 const READ_CHUNK: usize = 8192;
+/// Global RAII budget for concurrent bodies above the ordinary 64 KiB limit.
+const LARGE_BODY_GLOBAL_BUDGET: usize = 32 * 1024 * 1024;
+/// The streaming lexer may skip at most this much leading JSON whitespace.
+const LEXER_LEADING_WS_LIMIT: usize = 64 * 1024;
+/// Before a top-level method is confirmed, at most 1 MiB is buffered.
+const PRE_METHOD_BODY_LIMIT: usize = 1024 * 1024;
 
 struct Shared {
     stop: AtomicBool,
     active: AtomicUsize,
+    /// Sum of declared body sizes of in-flight requests above 64 KiB.
+    large_body_used: AtomicUsize,
 }
 
 impl Shared {
@@ -33,6 +41,7 @@ impl Shared {
         Self {
             stop: AtomicBool::new(false),
             active: AtomicUsize::new(0),
+            large_body_used: AtomicUsize::new(0),
         }
     }
 
@@ -70,6 +79,43 @@ impl Shared {
                 Ok(_) => return,
                 Err(actual) => current = actual,
             }
+        }
+    }
+}
+
+struct LargeBodyPermit {
+    shared: Arc<Shared>,
+    bytes: usize,
+}
+
+impl Drop for LargeBodyPermit {
+    fn drop(&mut self) {
+        self.shared
+            .large_body_used
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+fn reserve_large_body(shared: &Arc<Shared>, bytes: usize) -> Option<LargeBodyPermit> {
+    let mut used = shared.large_body_used.load(Ordering::Acquire);
+    loop {
+        let next = used.checked_add(bytes)?;
+        if next > LARGE_BODY_GLOBAL_BUDGET {
+            return None;
+        }
+        match shared.large_body_used.compare_exchange_weak(
+            used,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                return Some(LargeBodyPermit {
+                    shared: shared.clone(),
+                    bytes,
+                })
+            }
+            Err(actual) => used = actual,
         }
     }
 }
@@ -606,67 +652,328 @@ fn send_http_error(
 ) -> std::io::Result<()> {
     let error = RpcError::new(code, message);
     let body = error_envelope_bytes(Value::Null, &error);
-    send_json_response(stream, status, reason, &body, close, extra_headers)
-}
-
-enum LargeMethod {
-    SubmitBlock,
-    SendRawTransaction,
-}
-
-/// Inspect at most the first 8 KiB of a JSON body for the top-level-ish
-/// `"method"` member. This is only an early admission check; the full JSON-RPC
-/// parser still validates the body and enforces the method limit afterwards.
-fn sniff_http_method(prefix: &[u8]) -> Option<LargeMethod> {
-    let needle = b"\"method\"";
-    let mut at = 0usize;
-    while at < prefix.len() {
-        let relative = find_bytes(&prefix[at..], needle)?;
-        let found = at + relative;
-        let mut index = found + needle.len();
-        let skip_ws = |bytes: &[u8], index: &mut usize| {
-            while *index < bytes.len()
-                && matches!(bytes[*index], b' ' | b'\t' | b'\r' | b'\n')
-            {
-                *index += 1;
+    let result = send_json_response(stream, status, reason, &body, close, extra_headers)?;
+    if close {
+        // R2-LOW-1: half-close the write side, then briefly drain unread request
+        // bytes so Windows/Linux clients receive the 431/413 response instead
+        // of a connection reset. Bounded to 64 KiB and a 50 ms read timeout.
+        let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+        let mut remaining = 64 * 1024usize;
+        let mut sink = [0u8; 8192];
+        while remaining > 0 {
+            let want = remaining.min(sink.len());
+            match stream.read(&mut sink[..want]) {
+                Ok(0) => break,
+                Ok(read) => remaining -= read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
-        };
-        skip_ws(prefix, &mut index);
-        if index >= prefix.len() || prefix[index] != b':' {
-            at = found + 1;
-            continue;
         }
-        index += 1;
-        skip_ws(prefix, &mut index);
-        if index >= prefix.len() || prefix[index] != b'"' {
-            at = found + 1;
-            continue;
-        }
-        index += 1;
-        let start = index;
-        while index < prefix.len()
-            && prefix[index] != b'"'
-            && prefix[index] != b'\\'
-            && index - start <= 64
-        {
-            index += 1;
-        }
-        if index >= prefix.len() || prefix[index] != b'"' {
-            at = found + 1;
-            continue;
-        }
-        let name = &prefix[start..index];
-        if name == b"submitblock" {
-            return Some(LargeMethod::SubmitBlock);
-        }
-        if name == b"sendrawtransaction" {
-            return Some(LargeMethod::SendRawTransaction);
-        }
-        // The first well-formed `"method":"<other>"` cannot be re-labelled by
-        // a later string in the same JSON body.
-        return None;
     }
-    None
+    Ok(result)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TopKey {
+    Jsonrpc,
+    Id,
+    Method,
+    Params,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringRole {
+    Key,
+    MethodValue,
+    Other,
+}
+
+enum LexDecision {
+    NeedMore,
+    /// The top-level `"method"` string value is complete; this is the hard
+    /// body cap for that method (16 MiB / 1 MiB / ordinary 64 KiB).
+    Method { cap: usize },
+    Reject { message: &'static str },
+}
+
+/// Panic-free incremental JSON lexer for request bodies above the ordinary
+/// 64 KiB limit. It tracks string escapes and container nesting, and inspects
+/// ONLY depth-1 member keys/values:
+///   * leading JSON whitespace is skipped up to 64 KiB before the root `{`;
+///   * depth-1 keys are limited to jsonrpc/id/method/params (anything else is
+///     rejected immediately, stopping pad abuse);
+///   * `"method"` inside nested params/objects is ignored (depth >= 2);
+///   * the top-level method value is returned as soon as its closing quote is
+///     seen so the caller can enforce the method cap before reading further.
+struct LargeBodyLexer {
+    max_body: usize,
+    submit_limit: usize,
+    sendraw_limit: usize,
+    started: bool,
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+    role: Option<StringRole>,
+    key_buf: Vec<u8>,
+    method_buf: Vec<u8>,
+    method_overflow: bool,
+    pending_key: Option<TopKey>,
+    top_expect_key: bool,
+    value_key: Option<TopKey>,
+    primitive: bool,
+    leading_whitespace: usize,
+    decided: Option<usize>,
+}
+
+impl LargeBodyLexer {
+    fn new(config: &RpcConfig) -> Self {
+        Self {
+            max_body: config.max_body_bytes,
+            submit_limit: config.max_submit_block_bytes,
+            sendraw_limit: config.max_send_raw_transaction_bytes,
+            started: false,
+            depth: 0,
+            in_string: false,
+            escaped: false,
+            role: None,
+            key_buf: Vec::new(),
+            method_buf: Vec::new(),
+            method_overflow: false,
+            pending_key: None,
+            top_expect_key: false,
+            value_key: None,
+            primitive: false,
+            leading_whitespace: 0,
+            decided: None,
+        }
+    }
+
+    fn method_cap(&self, method: &[u8], overflow: bool) -> usize {
+        if overflow {
+            return self.max_body;
+        }
+        match method {
+            b"submitblock" => self.submit_limit,
+            b"sendrawtransaction" => self.sendraw_limit,
+            _ => self.max_body,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) -> LexDecision {
+        if let Some(cap) = self.decided {
+            return LexDecision::Method { cap };
+        }
+        for &byte in bytes {
+            if !self.started {
+                if byte.is_ascii_whitespace() {
+                    self.leading_whitespace += 1;
+                    if self.leading_whitespace > LEXER_LEADING_WS_LIMIT {
+                        return LexDecision::Reject {
+                            message: "leading JSON whitespace exceeds 64 KiB",
+                        };
+                    }
+                    continue;
+                }
+                if byte == b'{' {
+                    self.started = true;
+                    self.depth = 1;
+                    self.top_expect_key = true;
+                    continue;
+                }
+                return LexDecision::Reject {
+                    message: "large JSON-RPC body must start with an object",
+                };
+            }
+            if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                    self.push_string_byte(byte);
+                    continue;
+                }
+                if byte == b'\\' {
+                    self.escaped = true;
+                    continue;
+                }
+                if byte == b'"' {
+                    self.in_string = false;
+                    match self.role.take() {
+                        Some(StringRole::Key) if self.depth == 1 => {
+                            let key = match std::str::from_utf8(&self.key_buf) {
+                                Ok(text) => text.to_string(),
+                                Err(_) => String::new(),
+                            };
+                            let parsed = match key.as_str() {
+                                "jsonrpc" => TopKey::Jsonrpc,
+                                "id" => TopKey::Id,
+                                "method" => TopKey::Method,
+                                "params" => TopKey::Params,
+                                _ => {
+                                    return LexDecision::Reject {
+                                        message: "unknown top-level JSON-RPC member",
+                                    }
+                                }
+                            };
+                            self.pending_key = Some(parsed);
+                            self.top_expect_key = false;
+                        }
+                        Some(StringRole::MethodValue) if self.depth == 1 => {
+                            let cap = self.method_cap(&self.method_buf, self.method_overflow);
+                            self.decided = Some(cap);
+                            return LexDecision::Method { cap };
+                        }
+                        Some(StringRole::Other) if self.depth == 1 => {
+                            self.value_key = None;
+                        }
+                        _ => {}
+                    }
+                    self.key_buf.clear();
+                    self.method_buf.clear();
+                    self.method_overflow = false;
+                    continue;
+                }
+                self.push_string_byte(byte);
+                continue;
+            }
+
+            if self.depth == 0 {
+                if byte.is_ascii_whitespace() {
+                    continue;
+                }
+                return LexDecision::Reject {
+                    message: "unexpected trailing data after JSON-RPC object",
+                };
+            }
+            if self.depth == 1 {
+                if self.primitive {
+                    if byte == b',' {
+                        self.primitive = false;
+                        self.value_key = None;
+                        self.top_expect_key = true;
+                        continue;
+                    }
+                    if byte == b'}' {
+                        return LexDecision::Reject {
+                            message: "JSON-RPC request is missing a top-level method",
+                        };
+                    }
+                    continue;
+                }
+                if let Some(kind) = self.value_key {
+                    if byte.is_ascii_whitespace() {
+                        continue;
+                    }
+                    if byte == b'"' {
+                        self.in_string = true;
+                        self.escaped = false;
+                        self.role = Some(if kind == TopKey::Method {
+                            StringRole::MethodValue
+                        } else {
+                            StringRole::Other
+                        });
+                        self.method_buf.clear();
+                        self.method_overflow = false;
+                        continue;
+                    }
+                    if kind == TopKey::Method {
+                        return LexDecision::Reject {
+                            message: "top-level method must be a JSON string",
+                        };
+                    }
+                    if byte == b'{' || byte == b'[' {
+                        self.depth += 1;
+                        continue;
+                    }
+                    // number / true / false / null at depth 1
+                    self.primitive = true;
+                    continue;
+                }
+                if let Some(kind) = self.pending_key.take() {
+                    if byte == b':' {
+                        self.value_key = Some(kind);
+                        continue;
+                    }
+                    return LexDecision::Reject {
+                        message: "malformed top-level JSON-RPC member",
+                    };
+                }
+                if byte.is_ascii_whitespace() {
+                    continue;
+                }
+                if self.top_expect_key {
+                    if byte == b'"' {
+                        self.in_string = true;
+                        self.escaped = false;
+                        self.role = Some(StringRole::Key);
+                        self.key_buf.clear();
+                        continue;
+                    }
+                    return LexDecision::Reject {
+                        message: "malformed top-level JSON-RPC object",
+                    };
+                }
+                if byte == b',' {
+                    self.top_expect_key = true;
+                    continue;
+                }
+                if byte == b'}' {
+                    return LexDecision::Reject {
+                        message: "JSON-RPC request is missing a top-level method",
+                    };
+                }
+                return LexDecision::Reject {
+                    message: "malformed top-level JSON-RPC object",
+                };
+            }
+            // depth >= 2: only string-escape and container nesting tracking.
+            if byte == b'"' {
+                self.in_string = true;
+                self.escaped = false;
+                self.role = Some(StringRole::Other);
+                continue;
+            }
+            if byte == b'{' || byte == b'[' {
+                self.depth += 1;
+                continue;
+            }
+            if byte == b'}' || byte == b']' {
+                self.depth = self.depth.saturating_sub(1);
+                if self.depth == 1 {
+                    self.value_key = None;
+                    self.primitive = false;
+                }
+                continue;
+            }
+            // commas, colons, primitives, whitespace at nested depth: ignored.
+        }
+        LexDecision::NeedMore
+    }
+
+    fn push_string_byte(&mut self, byte: u8) {
+        if self.depth != 1 {
+            return;
+        }
+        match self.role {
+            Some(StringRole::Key) => {
+                if self.key_buf.len() < 64 {
+                    self.key_buf.push(byte);
+                } else {
+                    // An over-long key can never be an allowed top-level key.
+                    self.key_buf.clear();
+                    self.key_buf.push(0);
+                }
+            }
+            Some(StringRole::MethodValue) => {
+                if self.method_buf.len() < 64 {
+                    self.method_buf.push(byte);
+                } else {
+                    self.method_overflow = true;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn serve_connection(
@@ -909,13 +1216,85 @@ fn serve_connection(
         buffer.drain(..body_start + available);
         let mut remaining = declared_len - available;
 
-        // MEDIUM-7: bodies above the ordinary 64 KiB limit are authorized only
-        // after inspecting at most the first 8 KiB for the JSON method key.
-        // Anything other than submitblock (16 MiB) / sendrawtransaction
-        // (1 MiB) is rejected 413 immediately, without reading the rest.
+        // R2-MEDIUM-1: bodies above the ordinary 64 KiB limit are admitted by
+        // an incremental, depth-aware JSON lexer. It never trusts a nested
+        // "method" string and never reads pad bytes past an already-known cap.
+        // The RAII permit keeps the global 32 MiB large-body budget truthful
+        // across concurrent connections and is released on every exit path.
+        let mut _large_body_permit: Option<LargeBodyPermit> = None;
         if declared_len > config.max_body_bytes {
-            let inspect_len = declared_len.min(8 * 1024);
-            while body.len() < inspect_len && remaining > 0 {
+            let Some(permit) = reserve_large_body(shared, declared_len) else {
+                send_http_error(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    ERR_UNAVAILABLE,
+                    "global large-body budget exhausted",
+                    true,
+                    &[],
+                )?;
+                return Ok(());
+            };
+            _large_body_permit = Some(permit);
+            let mut lexer = LargeBodyLexer::new(config);
+            let mut fed = 0usize;
+            loop {
+                if fed < body.len() {
+                    match lexer.feed(&body[fed..]) {
+                        LexDecision::NeedMore => fed = body.len(),
+                        LexDecision::Method { cap } => {
+                            if declared_len > cap || body.len() > cap {
+                                send_http_error(
+                                    &mut stream,
+                                    413,
+                                    "Payload Too Large",
+                                    ERR_UNAVAILABLE,
+                                    "request body exceeds the limit for this method",
+                                    true,
+                                    &[],
+                                )?;
+                                return Ok(());
+                            }
+                            break;
+                        }
+                        LexDecision::Reject { message } => {
+                            send_http_error(
+                                &mut stream,
+                                400,
+                                "Bad Request",
+                                ERR_INVALID_REQUEST,
+                                message,
+                                true,
+                                &[],
+                            )?;
+                            return Ok(());
+                        }
+                    }
+                }
+                if body.len() >= declared_len {
+                    send_http_error(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        ERR_INVALID_REQUEST,
+                        "large JSON-RPC body has no top-level method",
+                        true,
+                        &[],
+                    )?;
+                    return Ok(());
+                }
+                if body.len() >= PRE_METHOD_BODY_LIMIT {
+                    send_http_error(
+                        &mut stream,
+                        413,
+                        "Payload Too Large",
+                        ERR_UNAVAILABLE,
+                        "request exceeds the default method limit before a method was confirmed",
+                        true,
+                        &[],
+                    )?;
+                    return Ok(());
+                }
                 if shared.stop.load(Ordering::SeqCst) {
                     return Ok(());
                 }
@@ -933,10 +1312,9 @@ fn serve_connection(
                         return Ok(());
                     }
                 }
-                let want = (inspect_len - body.len()).min(READ_CHUNK).min(remaining);
-                if want == 0 {
-                    break;
-                }
+                let want = (declared_len - body.len())
+                    .min(READ_CHUNK)
+                    .min(PRE_METHOD_BODY_LIMIT - body.len());
                 let mut chunk = [0u8; READ_CHUNK];
                 match stream.read(&mut chunk[..want]) {
                     Ok(0) => return Ok(()),
@@ -954,38 +1332,10 @@ fn serve_connection(
                     Err(_) => return Ok(()),
                 }
             }
-            let Some(large) = sniff_http_method(&body[..body.len().min(8 * 1024)]) else {
-                send_http_error(
-                    &mut stream,
-                    413,
-                    "Payload Too Large",
-                    ERR_UNAVAILABLE,
-                    "request body exceeds the default method limit",
-                    true,
-                    &[],
-                )?;
-                return Ok(());
-            };
-            let method_limit = match large {
-                LargeMethod::SubmitBlock => config.max_submit_block_bytes,
-                LargeMethod::SendRawTransaction => config.max_send_raw_transaction_bytes,
-            };
-            if declared_len > method_limit {
-                send_http_error(
-                    &mut stream,
-                    413,
-                    "Payload Too Large",
-                    ERR_UNAVAILABLE,
-                    "request body exceeds the limit for this method",
-                    true,
-                    &[],
-                )?;
-                return Ok(());
-            }
         }
         if remaining > 0 {
             // Safe to reserve now: declared_len is bounded by the hard method
-            // limit validated above / at the top of this function.
+            // limit validated by the lexer / the ordinary 64 KiB cap.
             body.reserve(remaining);
         }
         while remaining > 0 {

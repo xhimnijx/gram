@@ -692,6 +692,131 @@ fn submitblock_limit_is_hard_capped_by_config_validation() {
     assert!(matches!(error, gram_rpc::error::ServerError::Config(_)));
 }
 
+fn raw_large_request(addr: SocketAddr, declared_len: usize, prefix: &[u8]) -> (u16, String, Vec<u8>) {
+    let head = format!(
+        "POST /rpc HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {declared_len}\r\nConnection: close\r\n\r\n"
+    );
+    let mut request = head.into_bytes();
+    request.extend_from_slice(prefix);
+    raw_exchange(addr, &request)
+}
+
+#[test]
+fn streaming_lexer_top_level_only_rejects_pad_abuse_early() {
+    let backend = Arc::new(MockBackend::new());
+    let (handle, addr) = start(RpcConfig::loopback(0), &backend);
+
+    // The nested params object contains a fake "method":"submitblock"; only the
+    // depth-1 method (getblockchaininfo) counts, so the ordinary 64 KiB cap
+    // applies and the connection is rejected 413 after only this short prefix.
+    let prefix = br#"{"jsonrpc":"2.0","id":1,"params":[{"method":"submitblock"}],"method":"getblockchaininfo","padding":["#;
+    let (status, _, _) = raw_large_request(addr, 2_200_000, prefix);
+    assert_eq!(status, 413);
+
+    // Same shape with the top-level method first: reject before reading the
+    // declared 2 MiB padding.
+    let prefix = br#"{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":["#;
+    let (status, _, _) = raw_large_request(addr, 2_200_000, prefix);
+    assert_eq!(status, 413);
+
+    // Unknown depth-1 keys are rejected immediately as a bad request.
+    let prefix = br#"{"jsonrpc":"2.0","id":1,"extra":"#;
+    let (status, _, _) = raw_large_request(addr, 200_000, prefix);
+    assert_eq!(status, 400);
+
+    // Leading whitespace beyond 64 KiB before the root object is rejected.
+    let spaces = vec![b' '; 65_600];
+    let (status, _, _) = raw_large_request(addr, 65_700, &spaces);
+    assert_eq!(status, 400);
+
+    // The server remains healthy after all early lexer rejections.
+    let mut client = RpcClient::new(addr);
+    assert_eq!(call_ok(&mut client, "getblockchaininfo", json!([]))["blocks"], 0);
+    handle.shutdown().expect("clean shutdown");
+}
+
+#[test]
+fn streaming_lexer_accepts_params_before_method_and_leading_spaces() {
+    let backend = Arc::new(MockBackend::new());
+    let (handle, addr) = start(RpcConfig::loopback(0), &backend);
+
+    // Valid large sendrawtransaction body where ~70 KiB of params precedes the
+    // top-level method key. Before the method is seen the lexer buffers up to
+    // 1 MiB; after confirming sendrawtransaction the 1 MiB cap applies.
+    let mut body = br#"{"jsonrpc":"2.0","id":1,"params":["#.to_vec();
+    body.extend(std::iter::repeat(b' ').take(70_000));
+    body.extend_from_slice(br#""00"],"method":"sendrawtransaction"}"#);
+    assert!(body.len() > 64 * 1024);
+    let (status, _, payload) = post_raw(addr, &body, "");
+    assert_eq!(status, 200);
+    let response: Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(response["result"]["status"], "accepted");
+    assert_eq!(response["result"]["relay"], "stem");
+
+    // Valid >64 KiB submitblock body with 10 KiB leading JSON whitespace.
+    let mut body = vec![b' '; 10_000];
+    body.extend_from_slice(
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"submitblock\",\"params\":[\"{}\"]}}",
+            "00".repeat(70_000)
+        )
+        .as_bytes(),
+    );
+    assert!(body.len() > 64 * 1024);
+    let (status, _, payload) = post_raw(addr, &body, "");
+    assert_eq!(status, 200);
+    let response: Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(response["error"]["code"], ERR_REJECTED);
+
+    handle.shutdown().expect("clean shutdown");
+}
+
+#[test]
+fn large_body_budget_returns_503_when_exhausted_and_recovers() {
+    use std::io::Write;
+    let backend = Arc::new(MockBackend::new());
+    let (handle, addr) = start(RpcConfig::loopback(0), &backend);
+    let sixteen_mib = 16 * 1024 * 1024usize;
+    let prefix = br#"{"jsonrpc":"2.0","id":1,"method":"submitblock","params":["00"]}"#;
+    let head = format!(
+        "POST /rpc HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {sixteen_mib}\r\nConnection: close\r\n\r\n"
+    );
+
+    let mut first = TcpStream::connect(addr).unwrap();
+    let mut second = TcpStream::connect(addr).unwrap();
+    first.write_all(head.as_bytes()).unwrap();
+    first.write_all(prefix).unwrap();
+    first.flush().unwrap();
+    second.write_all(head.as_bytes()).unwrap();
+    second.write_all(prefix).unwrap();
+    second.flush().unwrap();
+    // Let both connections acquire their 16 MiB RAII budget permits and block
+    // reading their declared remaining bodies.
+    std::thread::sleep(Duration::from_millis(500));
+    // A third >64 KiB request exceeds the global 32 MiB budget -> 503.
+    let (status, _, _) = raw_large_request(addr, sixteen_mib, prefix);
+    assert_eq!(status, 503);
+
+    // Closing the two stalled connections releases both permits; normal and
+    // large requests work again.
+    drop(first);
+    drop(second);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut client = RpcClient::new(addr);
+    loop {
+        if client.call("getblockchaininfo", json!([])).is_ok() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "budget permit was not released");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // A 100 KiB sendrawtransaction can acquire budget again after release.
+    let raw = vec![0x11u8; 50_000];
+    let result = call_ok(&mut client, "sendrawtransaction", json!([encode_hex(&raw)]));
+    assert_eq!(result["status"], "accepted");
+    handle.shutdown().expect("clean shutdown");
+}
+
 fn post_raw_with_host(
     addr: SocketAddr,
     body: &[u8],

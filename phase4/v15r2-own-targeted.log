@@ -1,0 +1,156 @@
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+    Finished `release` profile [optimized] target(s) in 1.56s
+     Running unittests src/lib.rs (target/release/deps/gram_net-f9cddc57665e91fd)
+
+running 35 tests
+test block::tests::siphash24_reference_vector ... ok
+test chain::tests::invalid_parent_asert_timestamp_and_pow_are_rejected_without_storage ... ok
+test block::tests::block_roundtrip_and_compact_shape ... ok
+test chain::tests::headers_are_validated_before_storage_and_better_work_wins_a_fork ... ok
+test chain::tests::locators_stop_hash_and_max_headers_are_bounded ... ok
+test chain::tests::full_store_batch_higher_work_evicts_old_best_branch_atomically ... ok
+test chain::tests::tight_store_tie_break_evicts_junk_and_advances_b2 ... ok
+test dandelion::tests::incoming_assignment_is_deterministic_and_avoids_sender ... ok
+test dandelion::tests::outbound_zero_or_one_is_safe_and_never_stems ... ok
+test dandelion::tests::local_stem_embargo_and_epoch_rotation ... ok
+test dandelion::tests::lru_stem_table_is_bounded_and_eviction_fluffs ... ok
+test frame::tests::frame_roundtrip_and_tag_tamper_closes ... ok
+test frame::tests::oversize_length_is_rejected_before_allocation ... ok
+test frame::tests::nonce_guard_rejects_replay_and_overflow ... ok
+test frame::tests::wrong_direction_fails_authentication ... ok
+test chain::tests::max_headers_evicts_lowest_work_dead_leaf_and_admits_higher_work ... ok
+test handshake::tests::invalid_timeout_and_service_bits_are_transcript_bound ... ok
+test message::tests::blocktxn_indices_are_strictly_increasing_and_limited ... ok
+test message::tests::message_roundtrips_and_bounds_are_enforced ... ok
+test message::tests::stemtx_is_distinct_from_fluff_tx_and_bounded ... ok
+test handshake::tests::mainnet_and_testnet_network_mismatch_is_rejected_before_kdf ... ok
+test handshake::tests::peer_id_pin_mismatch_is_rejected ... ok
+test node::loopback_tests::unavailable_block_lru_is_per_peer_and_capped_at_256 ... ok
+test node::loopback_tests::unknown_parent_host_error_is_penalized_and_queued_requests_headers ... ok
+test peer::tests::bogon_filter_and_stale_cache_avoid_bad_seeds ... ok
+test peer::tests::outbound_diversity_and_inbound_eviction ... ok
+test peer::tests::peer_score_ban_decay_uses_injected_clock ... ok
+test socks::tests::oversized_or_empty_domain_is_rejected_before_connect ... ok
+test socks::tests::proxies_ipv4_ipv6_and_domain_remote_dns ... ok
+test block::tests::compact_vs_full_size_measurement_15kb_vs_5_3mb ... ok
+test socks::tests::refused_proxy_or_malformed_reply_never_falls_back_to_direct ... ok
+test handshake::tests::gramnet1_loopback_handshake_confirms_and_exchanges_encrypted_frames ... ok
+test node::loopback_tests::startup_hydrates_host_canonical_headers_without_remining ... ok
+test frame::tests::exact_max_plaintext_plus_tag_wire_roundtrip ... ok
+test node::loopback_tests::real_loopback_nodes_exchange_encrypted_tx_and_compact_block ... ok
+
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.04s
+
+     Running tests/v1_5.rs (target/release/deps/v1_5-dd081ee34b44418d)
+
+running 3 tests
+test strict_validator_rejection_falls_back_instead_of_accepting ... ok
+test compact_collision_and_malformed_fall_back_to_getblock ... ok
+test compact_block_normal_mempool_reassembly_and_missing_only_fetch ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+   Doc-tests gram_net
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+NET=0
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+    Finished `release` profile [optimized] target(s) in 1.85s
+     Running unittests src/lib.rs (target/release/deps/gram_rpc-cfaa16f84a204fff)
+
+running 2 tests
+test target::tests::share_target_multiplies_and_clamps ... ok
+test target::tests::comparison_is_numeric_little_endian ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/rpc_http.rs (target/release/deps/rpc_http-5e5f83c33c25ce47)
+
+running 19 tests
+test config_loopback_token_and_bind_policy ... ok
+test constant_time_equality_matches_semantics ... ok
+test generated_token_is_csprng_and_redacted ... ok
+test header_terminator_beyond_limit_is_rejected_431 ... ok
+test large_body_method_sniff_rejects_before_reading_rest_and_allows_submitblock ... ok
+test bearer_auth_is_required_and_constant_time_checked ... ok
+test loopback_info_peerinfo_mempool_and_header_queries ... ok
+test oversized_bodies_and_http_smuggling_edges_are_rejected ... ok
+test malformed_json_batches_notifications_and_requests ... ok
+test shutdown_stops_listener_and_drop_is_graceful ... ok
+test streaming_lexer_accepts_params_before_method_and_leading_spaces ... ok
+test streaming_lexer_top_level_only_rejects_pad_abuse_early ... ok
+test host_origin_and_referer_are_strictly_allowlisted ... ok
+test submitblock_limit_is_hard_capped_by_config_validation ... ok
+test sendrawtransaction_uses_large_limit_and_reports_dandelion_stem ... ok
+test stripped_blocks_ranges_and_explicit_prune_policy ... ok
+test large_body_budget_returns_503_when_exhausted_and_recovers ... ok
+test template_with_128_payouts_and_submit_roundtrip ... ok
+test request_timeout_applies_to_slow_partial_request ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.61s
+
+     Running tests/stratum.rs (target/release/deps/stratum-31e47184f4ea7f63)
+
+running 11 tests
+test mock_clock_is_visible_as_rpc_clock ... ok
+test stratum_error_display_is_bounded ... ok
+test stratum_config_policy_and_payout_range ... ok
+test stratum_rejects_malformed_json_and_unknown_method_without_panicking ... ok
+test stratum_rate_limits_bounded_lines_and_requests ... ok
+test stratum_invalid_low_difficulty_share_is_rejected_via_frozen_pow ... ok
+test stratum_bearer_auth_and_payouts_1_to_128 ... ok
+test stratum_invalid_nonce_twice_is_not_accepted_and_not_duplicate ... ok
+test stratum_stale_expired_and_superseded_shares_are_rejected ... ok
+test stratum_valid_share_is_accepted_once_and_duplicate_replay_rejected ... ok
+test stratum_flood_100_invalid_shares_then_valid_share_succeeds ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.29s
+
+   Doc-tests gram_rpc
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+RPC=0
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+   Compiling gram-node-v1 v0.1.0 (/home/gram/gram/gram-node-v1)
+    Finished `release` profile [optimized] target(s) in 54.10s
+     Running tests/v1_node.rs (target/release/deps/v1_node-97684a7819f6053e)
+
+running 8 tests
+test nodev1_config_validation_and_non_strict_guard ... ok
+test nodev1_serves_real_stratum_config_when_payouts_present ... ok
+test nodev1_starts_real_storage_rpc_and_serves_chain_state ... ok
+test nodev1_prune_modes_serve_headers_but_prune_bodies_explicitly ... ok
+test nodev1_template_real_storage_strict_connect_and_views ... ok
+test nodev1_stored_orphan_descendant_cascades_when_parent_chain_arrives ... ok
+test nodev1_two_nodes_exchange_coinbase_block_over_real_p2p_loopback ... ok
+test nodev1_side_chain_orphan_and_heavier_fork_reorg_via_rpc ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.18s
+
+NODE=0
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+   Compiling gram-node-v1 v0.1.0 (/home/gram/gram/gram-node-v1)
+    Finished `release` profile [optimized] target(s) in 24.05s
+     Running tests/e2e_real_proof.rs (target/release/deps/e2e_real_proof-e7f85b89e68f3464)
+
+running 1 test
+test three_node_real_plonky3_archive_proofs_consensus_e2e has been running for over 60 seconds
+test three_node_real_plonky3_archive_proofs_consensus_e2e ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 118.76s
+
+E2E=0

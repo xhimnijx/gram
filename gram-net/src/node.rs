@@ -1346,33 +1346,6 @@ fn maybe_request_blocks(shared: &Arc<Shared>, preferred: Option<PeerId>) {
     if path.len() <= 1 {
         return;
     }
-    let start = match shared.host.active_tip() {
-        Some(tip) => match path.iter().position(|id| *id == tip) {
-            Some(index) => index + 1,
-            None => {
-                // Active tip is on another branch (a heavier competing branch
-                // just won headers-first). Walk back to the highest block on
-                // the best path that is already stored locally, then request
-                // the missing heavier-branch bodies in height order.
-                let mut start = 1usize;
-                for (index, id) in path.iter().enumerate().rev() {
-                    if index == 0 {
-                        start = 1;
-                        break;
-                    }
-                    if shared.host.block_by_id(id).is_some() {
-                        start = index + 1;
-                        break;
-                    }
-                }
-                start
-            }
-        },
-        None => 1,
-    };
-    if start >= path.len() {
-        return;
-    }
     let peers: Vec<PeerInfo> = shared
         .peers
         .lock()
@@ -1392,7 +1365,10 @@ fn maybe_request_blocks(shared: &Arc<Shared>, preferred: Option<PeerId>) {
         *per_peer.entry(entry.peer).or_insert(0) += 1;
     }
     let mut to_request = Vec::new();
-    for (height, id) in path.iter().enumerate().skip(start) {
+    // Always walk the best path forward from height 1, skipping only blocks
+    // already inflight or addressable via the host (`block_by_id`). A stored
+    // orphan higher on the path must not hide missing lower ancestors.
+    for (height, id) in path.iter().enumerate().skip(1) {
         if to_request.len() >= 4
             || inflight.len() >= shared.cfg.max_inflight_blocks
         {
@@ -1658,20 +1634,12 @@ fn handle_message(shared: &Arc<Shared>, peer_id: PeerId, message: Message) {
                         block_id,
                         acceptance,
                     });
-                    if !parent_known {
+                    if !parent_known && matches!(acceptance, BlockAcceptance::Queued) {
                         let _ = request_headers_from(shared, Some(peer_id));
                     }
                     maybe_request_blocks(shared, Some(peer_id));
                 }
-                Err(_) => {
-                    if parent_known {
-                        penalize(shared, peer_id, Misbehavior::InvalidBlock);
-                    } else {
-                        // Unknown-parent blocks are orphan candidates, not
-                        // misbehavior: ask for the missing header chain.
-                        let _ = request_headers_from(shared, Some(peer_id));
-                    }
-                }
+                Err(_) => penalize(shared, peer_id, Misbehavior::InvalidBlock),
             }
         }
         Message::CompactBlock(compact) => {
@@ -2221,5 +2189,146 @@ mod loopback_tests {
         assert!(!unavailable.contains(2, &id(299)));
         unavailable.remove_peer(1);
         assert!(!unavailable.contains(1, &id(299)));
+    }
+
+    #[derive(Clone, Copy)]
+    enum BlockDecision {
+        Error,
+        Queued,
+    }
+
+    struct DecisionHost {
+        decision: BlockDecision,
+    }
+
+    impl NetHost for DecisionHost {
+        fn accept_header(&self, _id: &Hash, _header: &HeaderBytes) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn accept_block(&self, block: &[u8]) -> Result<BlockAcceptance, String> {
+            decode_block_v1(block).map_err(|error| error.to_string())?;
+            match self.decision {
+                BlockDecision::Error => Err("strict host rejected block".into()),
+                BlockDecision::Queued => Ok(BlockAcceptance::Queued),
+            }
+        }
+
+        fn block_by_id(&self, _id: &Hash) -> Option<Vec<u8>> {
+            None
+        }
+
+        fn known_txids(&self) -> Vec<Hash> {
+            Vec::new()
+        }
+
+        fn transaction_by_id(&self, _txid: &Hash) -> Option<Vec<u8>> {
+            None
+        }
+
+        fn accept_transaction(&self, _txid: &Hash, _transaction: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn decision_shared(host: Arc<dyn NetHost>, network: Hash, genesis: &Header) -> Arc<Shared> {
+        let cfg = P2pConfig::new(network, genesis.encode());
+        let chain =
+            crate::chain::HeaderChain::from_trusted_genesis(network, &genesis.encode()).unwrap();
+        Arc::new(Shared {
+            book: Mutex::new(PeerBook::new(
+                cfg.max_peers,
+                cfg.max_outbound,
+                cfg.max_inbound,
+            )),
+            policy: Mutex::new(PeerPolicy::new()),
+            addrs: Mutex::new(AddrCache::new(crate::peer::MAX_ADDR_CACHE)),
+            chain: Mutex::new(chain),
+            dandelion: Mutex::new(
+                Dandelion::new(DandelionConfig::default(), [7u8; 32]).unwrap(),
+            ),
+            compact: Mutex::new(CompactBlockManager::new()),
+            inflight_blocks: Mutex::new(HashMap::new()),
+            inflight_txs: Mutex::new(HashMap::new()),
+            unavailable: Mutex::new(UnavailableBlocks::default()),
+            peers: Mutex::new(HashMap::new()),
+            stop: AtomicBool::new(false),
+            next_peer_id: AtomicU64::new(10),
+            half_open: AtomicUsize::new(0),
+            threads: Mutex::new(Vec::new()),
+            local_addr: None,
+            clock: Arc::new(crate::ManualClock::new(1_700_000_200_000)),
+            host,
+            cfg,
+        })
+    }
+
+    fn add_test_peer(
+        shared: &Arc<Shared>,
+    ) -> (std::sync::mpsc::Receiver<Message>, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let (tx, rx) = sync_channel(64);
+        shared.peers.lock().unwrap().insert(
+            1,
+            PeerHandle {
+                info: PeerInfo {
+                    peer_id: 1,
+                    addr,
+                    direction: PeerDirection::Inbound,
+                    services: 0,
+                    connected_ms: 0,
+                    score: 0,
+                },
+                tx,
+                stream: server,
+            },
+        );
+        // Keep the opposite end alive for the duration of the returned sender
+        // queue; no writer thread is attached in this focused unit test.
+        Box::leak(Box::new(client));
+        (rx, addr)
+    }
+
+    #[test]
+    fn unknown_parent_host_error_is_penalized_and_queued_requests_headers() {
+        let network = [0x55u8; 64];
+        let genesis = Header::new(
+            network,
+            0,
+            [0u8; 64],
+            1_700_000_000,
+            MAX_TARGET,
+            [0x25u8; 64],
+            tx_merkle_root(&[]),
+        );
+        let (block, _) = block_with_tx(network, [0x99u8; 64], &tx_record(12));
+
+        let error_host: Arc<dyn NetHost> = Arc::new(DecisionHost {
+            decision: BlockDecision::Error,
+        });
+        let shared = decision_shared(error_host, network, &genesis);
+        let (_rx, addr) = add_test_peer(&shared);
+        handle_message(&shared, 1, Message::Block { block: block.clone() });
+        let policy = shared.policy.lock().unwrap();
+        assert_eq!(policy.score(addr.ip(), shared.now_ms()), 100);
+        assert!(policy.is_banned(addr.ip(), shared.now_ms()));
+        drop(policy);
+        assert!(shared.peers.lock().unwrap().is_empty());
+
+        let queued_host: Arc<dyn NetHost> = Arc::new(DecisionHost {
+            decision: BlockDecision::Queued,
+        });
+        let shared = decision_shared(queued_host, network, &genesis);
+        let (rx, addr) = add_test_peer(&shared);
+        handle_message(&shared, 1, Message::Block { block });
+        assert_eq!(shared.policy.lock().unwrap().score(addr.ip(), shared.now_ms()), 0);
+        assert!(shared.peers.lock().unwrap().contains_key(&1));
+        match rx.try_recv().unwrap() {
+            Message::GetHeaders(_) => {}
+            other => panic!("expected GetHeaders after queued unknown parent, got {other:?}"),
+        }
     }
 }

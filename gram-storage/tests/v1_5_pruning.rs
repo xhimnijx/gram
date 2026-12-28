@@ -508,8 +508,16 @@ fn rollback_to_rejects_side_branch_and_missing_targets_before_mutation_and_queri
     assert_eq!(st.tip().unwrap().height, 5);
     assert_ne!(tip_a, tip_b);
 
-    let disk_before = fs::read(&db.path).unwrap();
     let header4_a = st.block_id_at_height(4).unwrap();
+    // Close redb before copying/reading raw files so the test also works on
+    // Windows (an open database may hold an exclusive byte-range lock).
+    // Reopening runs the additive schema bootstrap (a no-op redb transaction),
+    // so compare against a closed byte-copy that is put through the same
+    // one-open cycle rather than against the pre-reopen bytes.
+    drop(st);
+    let snapshot = TempDb::new("rollback-to-snapshot");
+    fs::copy(&db.path, &snapshot.path).unwrap();
+    let mut st = open_mode(&db, PruneMode::Archive).unwrap();
 
     // A persisted side-branch block exists but is not the canonical ancestor.
     // rollback_to must reject it before any rollback_tip transaction.
@@ -521,7 +529,19 @@ fn rollback_to_rejects_side_branch_and_missing_targets_before_mutation_and_queri
     assert_eq!(st.tip().unwrap().block_id, tip_a);
     assert_eq!(st.state().unwrap(), state_a);
     assert_eq!(st.block_id_at_height(4).unwrap(), header4_a);
-    assert_eq!(fs::read(&db.path).unwrap(), disk_before, "failed rollback_to mutated redb");
+    drop(st);
+    let snap = open_mode(&snapshot, PruneMode::Archive).unwrap();
+    drop(snap);
+    assert_eq!(
+        fs::read(&db.path).unwrap(),
+        fs::read(&snapshot.path).unwrap(),
+        "failed rollback_to mutated redb"
+    );
+    drop(snapshot);
+    // Prepare a fresh closed byte-copy for the missing-target check.
+    let snapshot_missing = TempDb::new("rollback-to-snapshot-missing");
+    fs::copy(&db.path, &snapshot_missing.path).unwrap();
+    let mut st = open_mode(&db, PruneMode::Archive).unwrap();
 
     // A missing target is rejected as PrunedHistory before any mutation too.
     let missing = [0xABu8; 64];
@@ -531,7 +551,16 @@ fn rollback_to_rejects_side_branch_and_missing_targets_before_mutation_and_queri
     );
     assert_eq!(st.tip().unwrap().block_id, tip_a);
     assert_eq!(st.state().unwrap(), state_a);
-    assert_eq!(fs::read(&db.path).unwrap(), disk_before);
+    drop(st);
+    let snap_missing = open_mode(&snapshot_missing, PruneMode::Archive).unwrap();
+    drop(snap_missing);
+    assert_eq!(
+        fs::read(&db.path).unwrap(),
+        fs::read(&snapshot_missing.path).unwrap(),
+        "missing-target rollback_to mutated redb"
+    );
+    drop(snapshot_missing);
+    let mut st = open_mode(&db, PruneMode::Archive).unwrap();
 
     // While a reorg journal is active the O(1) canonical queries must fail
     // closed with RecoveryRequired instead of reading cursor state.

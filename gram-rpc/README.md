@@ -42,10 +42,13 @@ otherwise 403. These checks run before authentication and before any body is rea
 
 | Limit | Default | Notes |
 |---|---|---|
-| ordinary JSON-RPC body | 64 KiB | over-limit bodies are rejected 413 before reading past the first 8 KiB method sniff |
+| ordinary JSON-RPC body | 64 KiB | over-limit bodies are admitted only by the incremental depth-aware JSON lexer |
 | `submitblock` body | 16 MiB | hard ceiling; config cannot raise it |
 | `sendrawtransaction` body | 1 MiB | hard ceiling; a proof-bearing transaction is >500 KiB |
 | request line / headers | 8 KiB / 16 KiB | max 100 headers |
+| leading JSON whitespace | 64 KiB | skipped by the large-body lexer before the root `{` |
+| buffered before top-level method | 1 MiB | cap while the depth-1 method is not yet confirmed |
+| global large-body budget | 32 MiB | RAII across concurrent connections -> HTTP 503 when exhausted |
 | socket read/write timeout | 5 s / 5 s | partial-request deadlines are checked between reads |
 | request / keep-alive deadline | 20 s / 2 s | keep-alive supported with a request cap |
 | concurrent connections | 32 | excess connections get HTTP 503/close |
@@ -58,9 +61,16 @@ sensitive headers, obs-fold, malformed request lines and unsupported versions ar
 rejected. Unsupported methods get 405/501, not a parser attempt. Oversize is 413. Header
 reads are capped at `max_header_bytes + 4`; a terminator found past the limit is
 rejected 431 immediately. Request bodies are read directly into the body vector with no
-second full-body copy; bodies over the 64 KiB ordinary limit are accepted only when the
-first <=8 KiB expose `"method":"submitblock"` (<=16 MiB) or
-`"method":"sendrawtransaction"` (<=1 MiB).
+second full-body copy. Bodies over the 64 KiB ordinary limit are driven by a panic-free
+incremental streaming JSON lexer that tracks string escapes and container nesting:
+leading whitespace is skipped up to 64 KiB before `{`; only depth-1 keys
+`jsonrpc`/`id`/`method`/`params` are allowed (anything else is rejected 400 `-32600`
+immediately); `"method"` strings nested at depth >= 2 are ignored. Once the depth-1
+method is confirmed, `submitblock` gets 16 MiB, `sendrawtransaction` 1 MiB and any other
+method 64 KiB; a content length or bytes-read above the cap is rejected 413 immediately
+without reading the rest. Before a method is confirmed at most 1 MiB is read/buffered and
+`Content-Length` is not reserved past 64 KiB. Early error responses half-close and drain
+up to 64 KiB for 50 ms so clients receive 413/431 instead of an RST.
 
 JSON-RPC requests must be objects with `"jsonrpc":"2.0"`, a non-empty string `method`,
 `params` as array or object when present, and `id` as string/integer/null. Batches are
@@ -169,12 +179,16 @@ expires_at, payout_count, clean_jobs]`.
   by the job. Rejections: unknown/superseded/expired job or changed tip -> `-32021`
   (`"stale share"`, data.reason `"stale"`); frozen `pow_tag > share_target` -> `-32022`
   (`"invalid share"`, data.reason `"low_difficulty"`, share_target/pow_tag); a share that
-  meets the network target but fails strict block validation -> `-32023`. A replay of an
-  already-submitted `(job_id, nonce)` (whether the first attempt was accepted or
-  low-difficulty) -> `-32024` with data.reason `"duplicate"`; it is rejected before
-  Argon2 and never increments `accepted_shares`. Otherwise the result has `accepted`,
+  meets the network target but fails strict block validation -> `-32023`. Each job has
+  an immutable `Arc` template plus `accepted_nonces` and `inflight_nonces`: a duplicate
+  of an accepted or currently in-flight `(job_id, nonce)` -> `-32024` with
+  data.reason `"duplicate"` before Argon2. A low-difficulty share is **never** inserted
+  into `accepted_nonces`, so retrying the same invalid nonce produces `-32022` again (not
+  Duplicate) and never increments `accepted_shares`. The in-flight marker is always
+  removed; accepted is inserted only after `meets_target` passed (bounded 65,536)
+  while in-flight is bounded at 1024. Otherwise the result has `accepted`,
   `network_target_met`, `share_target_met`, `payout_count` and optionally the connected
-  block. The per-job submitted-nonce set is bounded at 65,536 entries.
+  block.
 - `mining.suggest_difficulty` — accepted/ignored, result true.
 - `p2pool.get_payouts` — current payout array.
 - `p2pool.set_payouts` (alias `mining.set_payouts`) — `[[payouts...]]`,

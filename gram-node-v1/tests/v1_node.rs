@@ -490,6 +490,74 @@ fn nodev1_side_chain_orphan_and_heavier_fork_reorg_via_rpc() {
 }
 
 #[test]
+fn nodev1_stored_orphan_descendant_cascades_when_parent_chain_arrives() {
+    let temp = TempNode::new("orphan-cascade");
+    let g = test_chain_id(0x93);
+    let storage = open_skip_pow(&temp.path, g, PruneMode::Archive);
+    let config = config_for(&temp.path, g);
+    let clock: Arc<dyn RpcClock> = Arc::new(ManualClock::new(1_900_000_000));
+    let mut node = NodeV1::from_storage(config, storage, clock).expect("build node");
+    node.start().expect("start RPC");
+    let mut client = RpcClient::new(node.local_rpc_addr().unwrap());
+
+    // Canonical G-A1-A2: two blocks on the A branch.
+    for index in 0..2u32 {
+        let template = call_ok(&mut client, "getblocktemplate", json!([[payout(index)]]));
+        let skeleton =
+            gram_rpc::util::decode_hex(template["block_skeleton_hex"].as_str().unwrap()).unwrap();
+        let mined = patch_block_skeleton(&skeleton, 0, None).unwrap();
+        let submitted = call_ok(&mut client, "submitblock", json!([encode_hex(&mined)]));
+        assert_eq!(submitted["status"], "connected");
+    }
+    assert_eq!(call_ok(&mut client, "getblockchaininfo", json!([]))["blocks"], 2);
+
+    // Private heavier B branch (B1,B2,B3) built on identical genesis state.
+    // Deliver B3 FIRST: its parent B2 is unknown -> stored orphan, no ban.
+    let private = TempNode::new("orphan-cascade-private");
+    let branch = build_private_branch(&private.path, g, 3, 20);
+    let b3 = call_ok(
+        &mut client,
+        "submitblock",
+        json!([encode_hex(&branch[2].0)]),
+    );
+    assert_eq!(b3["accepted"], true);
+    assert_eq!(b3["status"], "orphan");
+    assert_eq!(call_ok(&mut client, "getblockchaininfo", json!([]))["blocks"], 2);
+
+    // B1 arrives: parent G exists but B1 is not heavier than A1-A2.
+    let b1 = call_ok(
+        &mut client,
+        "submitblock",
+        json!([encode_hex(&branch[0].0)]),
+    );
+    assert_eq!(b1["accepted"], true);
+    assert!(matches!(
+        b1["status"].as_str().unwrap(),
+        "side_chain" | "reorged"
+    ));
+    // B2 arrives: its parent B1 is now stored, and the BFS cascade must
+    // automatically attach the already-stored B3, reorging to height 3 B3.
+    let b2 = call_ok(
+        &mut client,
+        "submitblock",
+        json!([encode_hex(&branch[1].0)]),
+    );
+    assert_eq!(b2["accepted"], true);
+    let info = call_ok(&mut client, "getblockchaininfo", json!([]));
+    assert_eq!(info["blocks"], 3, "stored orphan B3 must auto-cascade");
+    assert_eq!(info["tip"]["block_id"], encode_hex(&branch[2].1));
+    let header3 = call_ok(&mut client, "getblockheader", json!([3]));
+    assert_eq!(header3["block_id"], encode_hex(&branch[2].1));
+    // Submitting B3 again is now a canonical duplicate (not an orphan/side).
+    let duplicate = client
+        .call("submitblock", json!([encode_hex(&branch[2].0)]))
+        .unwrap_err();
+    assert!(matches!(duplicate, ClientError::Rpc(error) if error.code == ERR_REJECTED));
+
+    node.shutdown().expect("shutdown");
+}
+
+#[test]
 fn nodev1_two_nodes_exchange_coinbase_block_over_real_p2p_loopback() {
     use gram_net::P2pConfig;
     use std::time::{Duration, Instant};

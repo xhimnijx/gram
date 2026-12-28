@@ -153,6 +153,17 @@ fn dispatch_one(backend: &dyn RpcBackend, value: Value) -> Option<Value> {
             ));
         }
     }
+    // Strict top-level member allowlist. Unknown top-level keys are rejected
+    // for every body (the streaming large-body lexer does this even earlier,
+    // before reading a 2 MiB padding value).
+    for key in object.keys() {
+        if !matches!(key.as_str(), "jsonrpc" | "id" | "method" | "params") {
+            return Some(error_response(
+                Value::Null,
+                RpcError::invalid_request("unknown top-level JSON-RPC member"),
+            ));
+        }
+    }
     let jsonrpc_ok = matches!(object.get("jsonrpc"), Some(Value::String(v)) if v == "2.0");
     if !jsonrpc_ok {
         return Some(error_response(

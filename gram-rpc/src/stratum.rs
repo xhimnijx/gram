@@ -50,19 +50,37 @@ pub const ERR_BLOCK_REJECTED: i64 = -32023;
 pub const ERR_DUPLICATE_SHARE: i64 = -32024;
 
 const READ_CHUNK: usize = 4096;
-/// Per-job nonce-replay table cap; a fresh job starts empty.
-pub const MAX_SUBMITTED_NONCES: usize = 65_536;
+/// Per-job accepted-nonce cap; a fresh job starts empty.
+pub const MAX_ACCEPTED_NONCES: usize = 65_536;
+/// Per-job in-flight verification cap (R2-MEDIUM-2).
+pub const MAX_INFLIGHT_NONCES: usize = 1024;
 
+/// Immutable job data shared by all in-flight shares via `Arc` (O(1) clone).
 #[derive(Clone)]
-struct StratumJob {
+struct StratumJobTemplate {
     id: String,
     template: BlockTemplateData,
     share_target: U256Bytes,
     expires_at: u64,
-    /// Every nonce ever submitted for this job, including low-difficulty
-    /// rejects. This makes `(job_id, nonce)` acceptance-like idempotence: a
-    /// replay is rejected before Argon2 and never increments accepted_shares.
-    submitted_nonces: HashSet<u64>,
+}
+
+/// Mutable per-job share bookkeeping. `accepted_nonces` contains ONLY nonces
+/// that passed the frozen Argon2d share-target check (never invalid shares).
+/// `inflight_nonces` is the pre-Argon2 replay guard and is always cleaned up.
+struct StratumJob {
+    template: Arc<StratumJobTemplate>,
+    accepted_nonces: HashSet<u64>,
+    inflight_nonces: HashSet<u64>,
+}
+
+impl StratumJob {
+    fn new(template: Arc<StratumJobTemplate>) -> Self {
+        Self {
+            template,
+            accepted_nonces: HashSet::new(),
+            inflight_nonces: HashSet::new(),
+        }
+    }
 }
 
 struct JobState {
@@ -385,7 +403,7 @@ fn stratum_error(id: Value, error: &RpcError) -> Value {
     json!({"id": id, "result": Value::Null, "error": error.to_json()})
 }
 
-fn job_params(job: &StratumJob) -> Value {
+fn job_params(job: &StratumJobTemplate) -> Value {
     json!([
         job.id,
         encode_hex(&job.template.header.parent_block_id),
@@ -399,7 +417,7 @@ fn job_params(job: &StratumJob) -> Value {
     ])
 }
 
-fn job_object(job: &StratumJob) -> Value {
+fn job_object(job: &StratumJobTemplate) -> Value {
     json!({
         "job_id": job.id,
         "prevhash": encode_hex(&job.template.header.parent_block_id),
@@ -421,7 +439,7 @@ fn job_object(job: &StratumJob) -> Value {
     })
 }
 
-fn notify_message(job: &StratumJob) -> Value {
+fn notify_message(job: &StratumJobTemplate) -> Value {
     json!({
         "id": Value::Null,
         "method": "mining.notify",
@@ -570,7 +588,7 @@ fn ensure_job(
     clock: &dyn RpcClock,
     config: &StratumConfig,
     refresh: bool,
-) -> Result<StratumJob, RpcError> {
+) -> Result<Arc<StratumJobTemplate>, RpcError> {
     let now = clock.now_secs();
     let tip = backend.get_blockchain_info()?;
     let mut state = shared.lock_jobs();
@@ -578,14 +596,15 @@ fn ensure_job(
         || match &state.current {
             None => true,
             Some(job) => {
-                now > job.expires_at
-                    || job.template.header.height != tip.tip.height.saturating_add(1)
-                    || job.template.header.parent_block_id != tip.tip.block_id
+                let template = &job.template;
+                now > template.expires_at
+                    || template.template.header.height != tip.tip.height.saturating_add(1)
+                    || template.template.header.parent_block_id != tip.tip.block_id
             }
         };
     if !need_new {
         if let Some(job) = &state.current {
-            return Ok(job.clone());
+            return Ok(Arc::clone(&job.template));
         }
     }
     let payouts = state.payouts.clone();
@@ -597,15 +616,37 @@ fn ensure_job(
         .ok_or_else(|| RpcError::internal("could not derive a valid share target"))?;
     let sequence = state.next_job;
     state.next_job = sequence.wrapping_add(1);
-    let job = StratumJob {
+    let template = Arc::new(StratumJobTemplate {
         id: format!("{sequence:016x}"),
         template,
         share_target: derived_share_target,
         expires_at: now.saturating_add(config.job_max_age_secs),
-        submitted_nonces: HashSet::new(),
-    };
-    state.current = Some(job.clone());
-    Ok(job)
+    });
+    state.current = Some(StratumJob::new(Arc::clone(&template)));
+    Ok(template)
+}
+
+fn duplicate_share_error(job_id: &str, nonce: u64) -> RpcError {
+    RpcError::new(
+        ERR_DUPLICATE_SHARE,
+        "duplicate share: nonce already accepted or in flight for this job",
+    )
+    .with_data(json!({
+        "reason": "duplicate",
+        "job_id": job_id,
+        "nonce": nonce,
+    }))
+}
+
+/// Always clean the in-flight marker for this exact job template. If the job
+/// was replaced meanwhile its whole state (including the set) is already gone.
+fn remove_inflight(shared: &Arc<StratumShared>, template_id: &str, nonce: u64) {
+    let mut state = shared.lock_jobs();
+    if let Some(job) = state.current.as_mut() {
+        if job.template.id == template_id {
+            job.inflight_nonces.remove(&nonce);
+        }
+    }
 }
 
 fn handle_line(
@@ -782,126 +823,193 @@ fn handle_line(
                 match parse_submit_params(params) {
                     Err(error) => Err(error),
                     Ok(submit) => {
-                        // Reserve `(job_id, nonce)` atomically under the job
-                        // lock before any Argon2 work. A replay is rejected
-                        // here and can never reach accepted_shares.
-                        let reserved: Result<StratumJob, RpcError> = {
+                        // Section 1 (brief lock, O(1)): validate the job, reject
+                        // accepted/in-flight replay, cap accepted and in-flight
+                        // tables, mark in-flight and clone only the Arc template.
+                        let reserved: Result<Arc<StratumJobTemplate>, RpcError> = {
                             let mut state = shared.lock_jobs();
                             match state.current.as_mut() {
                                 None => Err(stale_error("no current job")),
                                 Some(job) => {
-                                    if job.id != submit.job_id {
+                                    let template = Arc::clone(&job.template);
+                                    if template.id != submit.job_id {
                                         Err(stale_error("job is unknown or superseded"))
-                                    } else if now > job.expires_at {
+                                    } else if now > template.expires_at {
                                         Err(stale_error("job has expired"))
-                                    } else if job.submitted_nonces.contains(&submit.nonce) {
-                                        Err(RpcError::new(
-                                            ERR_DUPLICATE_SHARE,
-                                            "duplicate share: nonce already submitted for this job",
-                                        )
-                                        .with_data(json!({
-                                            "reason": "duplicate",
-                                            "job_id": submit.job_id,
-                                            "nonce": submit.nonce,
-                                        })))
-                                    } else if job.submitted_nonces.len() >= MAX_SUBMITTED_NONCES {
+                                    } else if job.accepted_nonces.contains(&submit.nonce)
+                                        || job.inflight_nonces.contains(&submit.nonce)
+                                    {
+                                        Err(duplicate_share_error(&submit.job_id, submit.nonce))
+                                    } else if job.accepted_nonces.len() >= MAX_ACCEPTED_NONCES
+                                        || job.inflight_nonces.len() >= MAX_INFLIGHT_NONCES
+                                    {
                                         Err(RpcError::rate_limited(
-                                            "job nonce table limit exceeded",
+                                            "job share table limit exceeded",
                                         ))
                                     } else {
-                                        job.submitted_nonces.insert(submit.nonce);
-                                        Ok(job.clone())
+                                        job.inflight_nonces.insert(submit.nonce);
+                                        Ok(template)
                                     }
                                 }
                             }
                         };
                         match reserved {
                             Err(error) => Err(error),
-                            // The tip must still be the parent the job was
-                            // built on, otherwise this share is stale even if
-                            // the id was never replaced.
-                            Ok(job) => match backend.get_blockchain_info() {
-                                Err(error) => Err(error),
-                                Ok(info) => {
-                                    if info.tip.height.saturating_add(1)
-                                        != job.template.header.height
-                                        || info.tip.block_id
-                                            != job.template.header.parent_block_id
-                                    {
-                                        Err(stale_error(
-                                            "chain tip changed since the job was issued",
-                                        ))
+                            Ok(template) => {
+                                // The tip must still be the parent the job was
+                                // built on, otherwise this share is stale even
+                                // if the id was never replaced.
+                                let tip_check = backend.get_blockchain_info();
+                                let stale_tip = match &tip_check {
+                                    Ok(info) => {
+                                        info.tip.height.saturating_add(1)
+                                            != template.template.header.height
+                                            || info.tip.block_id
+                                                != template.template.header.parent_block_id
+                                    }
+                                    Err(_) => false,
+                                };
+                                if let Err(error) = tip_check {
+                                    remove_inflight(shared, &template.id, submit.nonce);
+                                    Err(error)
+                                } else if stale_tip {
+                                    remove_inflight(shared, &template.id, submit.nonce);
+                                    Err(stale_error(
+                                        "chain tip changed since the job was issued",
+                                    ))
+                                } else {
+                                    // Section 2 (no job/storage/mempool locks):
+                                    // frozen Argon2d share-target check.
+                                    let mut header = template.template.header.clone();
+                                    header.nonce = submit.nonce;
+                                    let pow_tag = match header.pow_tag() {
+                                        Ok(tag) => tag,
+                                        Err(error) => {
+                                            remove_inflight(shared, &template.id, submit.nonce);
+                                            return vec![stratum_error(
+                                                if id_present { id } else { Value::Null },
+                                                &RpcError::new(
+                                                    ERR_LOW_DIFFICULTY,
+                                                    format!("invalid share header: {error}"),
+                                                ),
+                                            )];
+                                        }
+                                    };
+                                    if !meets_target(&pow_tag, &template.share_target) {
+                                        // Invalid share: never enters accepted_nonces.
+                                        remove_inflight(shared, &template.id, submit.nonce);
+                                        let error =
+                                            invalid_share_error(&pow_tag, &template.share_target);
+                                        Err(error)
                                     } else {
-                                        let mut header = job.template.header.clone();
-                                        header.nonce = submit.nonce;
-                                        match header.pow_tag() {
-                                            Err(error) => Err(RpcError::new(
-                                                ERR_LOW_DIFFICULTY,
-                                                format!("invalid share header: {error}"),
-                                            )),
-                                            Ok(pow_tag) => {
-                                                if !meets_target(
-                                                    &pow_tag,
-                                                    &job.share_target,
-                                                ) {
-                                                    Err(invalid_share_error(
-                                                        &pow_tag,
-                                                        &job.share_target,
-                                                    ))
-                                                } else {
-                                                    let network_met = meets_target(
-                                                        &pow_tag,
-                                                        &job.template.header.target,
+                                        let network_met = meets_target(
+                                            &pow_tag,
+                                            &template.template.header.target,
+                                        );
+                                        let mut result = json!({
+                                            "accepted": true,
+                                            "job_id": template.id,
+                                            "nonce": submit.nonce,
+                                            "network_target_met": network_met,
+                                            "share_target_met": true,
+                                            "share_target": target_hex(&template.share_target),
+                                            "payout_count": template.template.coinbase.outputs.len(),
+                                        });
+                                        if network_met {
+                                            let raw = match patch_block_skeleton(
+                                                &template.template.block_skeleton,
+                                                submit.nonce,
+                                                None,
+                                            ) {
+                                                Ok(raw) => raw,
+                                                Err(error) => {
+                                                    remove_inflight(
+                                                        shared,
+                                                        &template.id,
+                                                        submit.nonce,
                                                     );
-                                                    let mut result = json!({
-                                                        "accepted": true,
-                                                        "job_id": job.id,
-                                                        "nonce": submit.nonce,
-                                                        "network_target_met": network_met,
-                                                        "share_target_met": true,
-                                                        "share_target": target_hex(&job.share_target),
-                                                        "payout_count": job.template.coinbase.outputs.len(),
-                                                    });
-                                                    if network_met {
-                                                        let raw = match patch_block_skeleton(
-                                                            &job.template.block_skeleton,
-                                                            submit.nonce,
-                                                            None,
-                                                        ) {
-                                                            Ok(raw) => raw,
-                                                            Err(error) => {
-                                                                return vec![stratum_error(
-                                                                    if id_present { id } else { Value::Null },
-                                                                    &error,
-                                                                )];
-                                                            }
-                                                        };
-                                                        match backend.submit_block(&raw) {
-                                                            Ok(submitted) => {
-                                                                shared.blocks_found.fetch_add(1, Ordering::SeqCst);
-                                                                result["block"] =
-                                                                    format::submit_block_json(&submitted);
-                                                            }
-                                                            Err(error) => {
-                                                                let data = error.data.clone().unwrap_or_else(|| json!({"code": error.code}));
-                                                                return vec![stratum_error(
-                                                                    if id_present { id } else { Value::Null },
-                                                                    &RpcError::new(
-                                                                        ERR_BLOCK_REJECTED,
-                                                                        format!("block rejected on share submission: {}", error.message),
-                                                                    ).with_data(data),
-                                                                )];
-                                                            }
-                                                        }
-                                                    }
-                                                    shared.accepted_shares.fetch_add(1, Ordering::SeqCst);
-                                                    ok(result)
+                                                    return vec![stratum_error(
+                                                        if id_present { id } else { Value::Null },
+                                                        &error,
+                                                    )];
+                                                }
+                                            };
+                                            match backend.submit_block(&raw) {
+                                                Ok(submitted) => {
+                                                    shared
+                                                        .blocks_found
+                                                        .fetch_add(1, Ordering::SeqCst);
+                                                    result["block"] =
+                                                        format::submit_block_json(&submitted);
+                                                }
+                                                Err(error) => {
+                                                    remove_inflight(
+                                                        shared,
+                                                        &template.id,
+                                                        submit.nonce,
+                                                    );
+                                                    let data = error.data.clone().unwrap_or_else(
+                                                        || json!({"code": error.code}),
+                                                    );
+                                                    return vec![stratum_error(
+                                                        if id_present { id } else { Value::Null },
+                                                        &RpcError::new(
+                                                            ERR_BLOCK_REJECTED,
+                                                            format!(
+                                                                "block rejected on share submission: {}",
+                                                                error.message
+                                                            ),
+                                                        )
+                                                        .with_data(data),
+                                                    )];
                                                 }
                                             }
                                         }
+                                        // Section 3: reacquire, ALWAYS clear the
+                                        // in-flight marker, and only now (after
+                                        // meets_target passed) recheck the accepted
+                                        // cap/duplicate and insert accepted.
+                                        let committed: Result<(), RpcError> = {
+                                            let mut state = shared.lock_jobs();
+                                            match state.current.as_mut() {
+                                                Some(job)
+                                                    if job.template.id == template.id =>
+                                                {
+                                                    job.inflight_nonces.remove(&submit.nonce);
+                                                    if job.accepted_nonces.contains(&submit.nonce)
+                                                    {
+                                                        Err(duplicate_share_error(
+                                                            &submit.job_id,
+                                                            submit.nonce,
+                                                        ))
+                                                    } else if job.accepted_nonces.len()
+                                                        >= MAX_ACCEPTED_NONCES
+                                                    {
+                                                        Err(RpcError::rate_limited(
+                                                            "job accepted share table limit exceeded",
+                                                        ))
+                                                    } else {
+                                                        job.accepted_nonces.insert(submit.nonce);
+                                                        Ok(())
+                                                    }
+                                                }
+                                                _ => Err(stale_error(
+                                                    "job superseded while share was being verified",
+                                                )),
+                                            }
+                                        };
+                                        match committed {
+                                            Ok(()) => {
+                                                shared
+                                                    .accepted_shares
+                                                    .fetch_add(1, Ordering::SeqCst);
+                                                ok(result)
+                                            }
+                                            Err(error) => Err(error),
+                                        }
                                     }
                                 }
-                            },
+                            }
                         }
                     }
                 }

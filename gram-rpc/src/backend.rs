@@ -203,6 +203,20 @@ pub struct SendRawTxResult {
     pub relay: TxRelayPath,
 }
 
+/// How a `submitblock` candidate was classified by the node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubmitBlockStatus {
+    /// Extended the canonical tip.
+    Connected,
+    /// Triggered a strictly-better-chain reorg and is the new canonical tip.
+    Reorged,
+    /// Valid side-chain block stored for a future heavier-work switch.
+    SideChain,
+    /// Valid block whose parent is not known yet; stored as an orphan.
+    Orphan,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubmitBlockResult {
     pub block_id: Hash,
@@ -210,6 +224,7 @@ pub struct SubmitBlockResult {
     pub state_root: Hash,
     pub cumulative_work: U256Bytes,
     pub compact_relay: bool,
+    pub status: SubmitBlockStatus,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -13,7 +13,7 @@
 //! requests bodies only along the validated best-work path and advertises only
 //! `NetHost::locator` (the host's validated active tip), never the header tip.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -47,10 +47,18 @@ pub const DEFAULT_MAX_INBOUND: usize = 117;
 pub const DEFAULT_MAX_QUEUED_PER_PEER: usize = 16;
 pub const DEFAULT_MAX_INFLIGHT_PER_PEER: usize = 16;
 pub const DEFAULT_MAX_INFLIGHT_BLOCKS: usize = 16;
+pub const MAX_INFLIGHT_TXS_GLOBAL: usize = 256;
+pub const MAX_INFLIGHT_TXS_PER_PEER: usize = 32;
+pub const MAX_GETTX_PER_INV: usize = 32;
+/// Service bit a peer may advertise when it retains/serves old full blocks.
+pub const SERVICE_ARCHIVE: u16 = 0x0008;
 
 const MAX_HALF_OPEN: usize = 128;
 const READ_POLL_MS: u64 = 100;
 const INBOUND_READ_TIMEOUT_MS: u64 = 100;
+const MAX_UNAVAILABLE_PER_PEER: usize = 256;
+const INFLIGHT_REAP_MS: u64 = 30_000;
+const TICK_MS: u64 = 300;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerInfo {
@@ -114,6 +122,17 @@ pub trait NetHost: Send + Sync + 'static {
     /// Validated active-tip locator; never return an unvalidated header chain.
     fn locator(&self) -> Vec<Hash> {
         Vec::new()
+    }
+    /// All validated canonical header bytes in height order (genesis optional).
+    /// Returning them lets P2pNode startup hydrate its HeaderChain without
+    /// re-mining local PoW. Default is empty; P2pNode then falls back to
+    /// walking active_tip via `header_by_id` / `block_by_id`.
+    fn canonical_headers(&self) -> Vec<HeaderBytes> {
+        Vec::new()
+    }
+    /// Header lookup for hydration/walk-back. Default None.
+    fn header_by_id(&self, _id: &Hash) -> Option<HeaderBytes> {
+        None
     }
     /// Validated active tip block ID (None before genesis connection).
     fn active_tip(&self) -> Option<Hash> {
@@ -187,9 +206,15 @@ impl P2pConfig {
     }
 
     fn handshake_config(&self) -> HandshakeConfig {
+        let mut service_bits = self.service_bits;
+        if self.prune == PruneMode::Archive {
+            service_bits |= SERVICE_ARCHIVE;
+        } else {
+            service_bits &= !SERVICE_ARCHIVE;
+        }
         HandshakeConfig {
             network: self.network,
-            service_bits: self.service_bits,
+            service_bits,
             timeout_ms: self.timeout_ms,
             peer_id: self.peer_id,
             expected_peer_id: self.expected_peer_id,
@@ -205,8 +230,42 @@ struct PeerHandle {
 
 struct InflightBlock {
     peer: PeerId,
-    #[allow(dead_code)]
     sent_ms: u64,
+}
+
+#[derive(Default)]
+struct UnavailableBlocks {
+    per_peer: HashMap<PeerId, VecDeque<Hash>>,
+}
+
+impl UnavailableBlocks {
+    fn mark(&mut self, peer: PeerId, id: Hash) {
+        let queue = self.per_peer.entry(peer).or_default();
+        if let Some(position) = queue.iter().position(|item| *item == id) {
+            queue.remove(position);
+        }
+        queue.push_back(id);
+        const CAP: usize = MAX_UNAVAILABLE_PER_PEER;
+        while queue.len() > CAP {
+            queue.pop_front();
+        }
+    }
+
+    fn contains(&self, peer: PeerId, id: &Hash) -> bool {
+        self.per_peer
+            .get(&peer)
+            .is_some_and(|queue| queue.contains(id))
+    }
+
+    fn remove_id(&mut self, peer: PeerId, id: &Hash) {
+        if let Some(queue) = self.per_peer.get_mut(&peer) {
+            queue.retain(|item| item != id);
+        }
+    }
+
+    fn remove_peer(&mut self, peer: PeerId) {
+        self.per_peer.remove(&peer);
+    }
 }
 
 struct Shared {
@@ -225,6 +284,7 @@ struct Shared {
     compact: Mutex<CompactBlockManager>,
     inflight_blocks: Mutex<HashMap<Hash, InflightBlock>>,
     inflight_txs: Mutex<HashMap<Hash, InflightBlock>>,
+    unavailable: Mutex<UnavailableBlocks>,
     threads: Mutex<Vec<JoinHandle<()>>>,
     local_addr: Option<SocketAddr>,
 }
@@ -291,6 +351,52 @@ impl P2pHandle {
         start_outbound(self.shared.clone(), addr)
     }
 
+    /// Ingest a header that this node has already validated locally (for
+    /// example after connecting a block submitted over RPC). Already-known is
+    /// Ok. The header is not re-mined; continuity/ASERT/MTP are still checked.
+    pub fn note_local_header(&self, header: &gram_pow::Header) -> Result<(), NetError> {
+        self.note_local_header_bytes(&header.encode())
+    }
+
+    pub fn note_local_header_bytes(&self, header: &HeaderBytes) -> Result<(), NetError> {
+        ingest_trusted_header_bytes(&self.shared, header)?;
+        maybe_request_blocks(&self.shared, None);
+        Ok(())
+    }
+
+    /// Re-run startup-style canonical header hydration from the host. Returns
+    /// the number of newly inserted headers.
+    pub fn hydrate_from_host(&self) -> Result<usize, NetError> {
+        let inserted = hydrate_chain_from_host(&self.shared)?;
+        maybe_request_blocks(&self.shared, None);
+        Ok(inserted)
+    }
+
+    pub fn header_by_id(&self, id: &Hash) -> Option<HeaderBytes> {
+        self.shared
+            .chain
+            .lock()
+            .ok()
+            .and_then(|chain| chain.header_bytes(id))
+    }
+
+    pub fn best_header_tip(&self) -> Option<(Hash, u64)> {
+        let chain = self.shared.chain.lock().ok()?;
+        Some((chain.best_tip().0, chain.best_height()))
+    }
+
+    /// Send a validated-locator GetHeaders request to one peer or to every
+    /// connected peer. Returns how many messages were queued.
+    pub fn request_headers(&self, peer_id: Option<PeerId>) -> Result<usize, NetError> {
+        request_headers_from(&self.shared, peer_id)
+    }
+
+    /// Manually run one Dandelion++ embargo/overflow poll and inflight reap.
+    /// A background tick also does this every `TICK_MS` while running.
+    pub fn poll_dandelion(&self) -> Vec<DandelionAction> {
+        poll_dandelion_once(&self.shared)
+    }
+
     pub fn request_block(&self, block_id: Hash) -> Result<(), NetError> {
         let peer = {
             let peers = self.shared.peers.lock().unwrap();
@@ -346,18 +452,24 @@ impl P2pHandle {
                 if send_message(
                     &self.shared,
                     peer,
-                    Message::Tx {
+                    Message::StemTx {
                         txid,
                         transaction,
                     },
                 ) {
                     Ok(SubmitAction::Stem { peer })
                 } else {
+                    if let Ok(mut dandelion) = self.shared.dandelion.lock() {
+                        dandelion.mark_fluffed(txid);
+                    }
                     let count = broadcast_inv(&self.shared, txid, None);
                     Ok(SubmitAction::Fluff { peers: count })
                 }
             }
             DandelionAction::Fluff { txid, .. } => {
+                if let Ok(mut dandelion) = self.shared.dandelion.lock() {
+                    dandelion.mark_fluffed(txid);
+                }
                 let count = broadcast_inv(&self.shared, txid, None);
                 Ok(SubmitAction::Fluff { peers: count })
             }
@@ -369,6 +481,9 @@ impl P2pHandle {
     /// current peer. Returns the number of peers to which it was queued.
     pub fn relay_compact_block(&self, block: &[u8], nonce: u64) -> Result<usize, NetError> {
         let compact = compact_block_for(block, nonce)?;
+        if let Ok(parts) = decode_block_v1(block) {
+            let _ = ingest_trusted_header_bytes(&self.shared, &parts.header);
+        }
         let peers: Vec<(PeerId, SyncSender<Message>)> = self
             .shared
             .peers
@@ -480,6 +595,7 @@ impl P2pNode {
             compact: Mutex::new(CompactBlockManager::new()),
             inflight_blocks: Mutex::new(HashMap::new()),
             inflight_txs: Mutex::new(HashMap::new()),
+            unavailable: Mutex::new(UnavailableBlocks::default()),
             peers: Mutex::new(HashMap::new()),
             stop: AtomicBool::new(false),
             next_peer_id: AtomicU64::new(1),
@@ -490,11 +606,20 @@ impl P2pNode {
             host,
             cfg: config.clone(),
         });
+        hydrate_chain_from_host(&shared)?;
         if let Some(listener) = listener {
             let accept_shared = shared.clone();
             let handle = thread::Builder::new()
                 .name("gram-net-accept".into())
                 .spawn(move || accept_loop(accept_shared, listener))
+                .map_err(NetError::from)?;
+            shared.threads.lock().unwrap().push(handle);
+        }
+        {
+            let tick_shared = shared.clone();
+            let handle = thread::Builder::new()
+                .name("gram-net-tick".into())
+                .spawn(move || tick_loop(tick_shared))
                 .map_err(NetError::from)?;
             shared.threads.lock().unwrap().push(handle);
         }
@@ -560,6 +685,10 @@ fn handle_inbound(shared: Arc<Shared>, mut stream: TcpStream, addr: SocketAddr) 
     {
         return Err(NetError::Banned);
     }
+    // An accepted socket may inherit O_NONBLOCK from the nonblocking listener
+    // on Windows/macOS. The handshake and per-peer reader rely on blocking
+    // sockets with explicit read/write timeouts.
+    stream.set_nonblocking(false)?;
     set_handshake_timeouts(&stream, shared.cfg.timeout_ms)?;
     let handshake = responder_handshake(&mut stream, &shared.cfg.handshake_config())?;
     register_connection(shared, stream, addr, PeerDirection::Inbound, handshake, None).map(|_| ())
@@ -668,6 +797,7 @@ fn register_connection(
     if shared.stop.load(Ordering::SeqCst) {
         return Err(NetError::Shutdown);
     }
+    stream.set_nonblocking(false)?;
     let now = shared.now_ms();
     if shared
         .policy
@@ -800,6 +930,9 @@ fn remove_peer(shared: &Arc<Shared>, peer_id: PeerId) {
         if let Ok(mut inflight) = shared.inflight_txs.lock() {
             inflight.retain(|_, entry| entry.peer != peer_id);
         }
+        if let Ok(mut unavailable) = shared.unavailable.lock() {
+            unavailable.remove_peer(peer_id);
+        }
         shared.update_dandelion_outbound();
         let _ = shared.host.on_event(&NetEvent::PeerDisconnected { peer_id });
     }
@@ -849,6 +982,209 @@ fn broadcast_inv(shared: &Arc<Shared>, txid: Hash, exclude: Option<PeerId>) -> u
         },
         exclude,
     )
+}
+
+fn tick_loop(shared: Arc<Shared>) {
+    while !shared.stop.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(TICK_MS));
+        if shared.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let _ = poll_dandelion_once(&shared);
+    }
+}
+
+fn poll_dandelion_once(shared: &Arc<Shared>) -> Vec<DandelionAction> {
+    let now = shared.now_ms();
+    let actions = shared
+        .dandelion
+        .lock()
+        .map(|mut dandelion| dandelion.poll(now))
+        .unwrap_or_default();
+    for action in &actions {
+        if let DandelionAction::Fluff { txid, .. } = action {
+            let _ = broadcast_inv(shared, *txid, None);
+        }
+    }
+    reap_inflight(shared, now);
+    actions
+}
+
+fn reap_inflight(shared: &Arc<Shared>, now_ms: u64) {
+    let mut removed_block = false;
+    if let Ok(mut inflight) = shared.inflight_blocks.lock() {
+        let before = inflight.len();
+        inflight.retain(|_, entry| now_ms.saturating_sub(entry.sent_ms) <= INFLIGHT_REAP_MS);
+        removed_block = inflight.len() != before;
+    }
+    if let Ok(mut inflight) = shared.inflight_txs.lock() {
+        inflight.retain(|_, entry| now_ms.saturating_sub(entry.sent_ms) <= INFLIGHT_REAP_MS);
+    }
+    if removed_block {
+        maybe_request_blocks(shared, None);
+    }
+}
+
+fn header_locator(shared: &Arc<Shared>) -> Vec<Hash> {
+    let host_locator = shared.host.locator();
+    if !host_locator.is_empty() {
+        return host_locator;
+    }
+    shared
+        .chain
+        .lock()
+        .map(|chain| chain.locator())
+        .unwrap_or_default()
+}
+
+fn request_headers_from(
+    shared: &Arc<Shared>,
+    peer_id: Option<PeerId>,
+) -> Result<usize, NetError> {
+    let locator = header_locator(shared);
+    if locator.is_empty() {
+        return Err(NetError::Unsupported("empty header locator".into()));
+    }
+    let targets: Vec<PeerId> = match peer_id {
+        Some(id) => {
+            if shared.has_peer(id) {
+                vec![id]
+            } else {
+                return Err(NetError::Unsupported("peer is not connected".into()));
+            }
+        }
+        None => shared
+            .peers
+            .lock()
+            .map(|peers| peers.keys().copied().collect())
+            .unwrap_or_default(),
+    };
+    if targets.is_empty() {
+        return Err(NetError::Unsupported("no connected peer".into()));
+    }
+    let mut sent = 0usize;
+    for target in targets {
+        if send_message(
+            shared,
+            target,
+            Message::GetHeaders(GetHeaders {
+                locator: locator.clone(),
+                stop_hash: [0u8; 64],
+                max_headers: crate::MAX_HEADERS_PER_MESSAGE as u16,
+            }),
+        ) {
+            sent += 1;
+        }
+    }
+    Ok(sent)
+}
+
+/// Insert a locally validated (or host-accepted) header into the in-memory
+/// header chain without re-mining its PoW. If the parent is missing, first
+/// attempt canonical host hydration and retry.
+fn ingest_trusted_header_bytes(
+    shared: &Arc<Shared>,
+    header: &HeaderBytes,
+) -> Result<(), crate::chain::HeaderChainError> {
+    use crate::chain::HeaderChainError;
+    let parsed = gram_pow::Header::decode(header)
+        .map_err(|error| HeaderChainError::Decode(error.to_string()))?;
+    let id = parsed.block_id();
+    if shared
+        .chain
+        .lock()
+        .map(|chain| chain.contains(&id))
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    {
+        let mut chain = shared.chain.lock().unwrap();
+        match chain.hydrate_trusted_headers(&[*header]) {
+            Ok(_) | Err(HeaderChainError::DuplicateHeader(_)) => return Ok(()),
+            Err(HeaderChainError::UnknownParent(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if hydrate_chain_from_host(shared).is_err() {
+        return Err(HeaderChainError::UnknownParent(parsed.parent_block_id));
+    }
+    let mut chain = shared.chain.lock().unwrap();
+    match chain.hydrate_trusted_headers(&[*header]) {
+        Ok(_) | Err(HeaderChainError::DuplicateHeader(_)) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Hydrate the P2P HeaderChain from the host's validated canonical storage.
+/// Prefer `NetHost::canonical_headers`; otherwise walk active_tip back through
+/// `header_by_id` or recent full blocks. Hydration never re-mines PoW.
+fn hydrate_chain_from_host(shared: &Arc<Shared>) -> Result<usize, NetError> {
+    let host = &shared.host;
+    let mut headers = host.canonical_headers();
+    let genesis_id = shared
+        .chain
+        .lock()
+        .map(|chain| chain.genesis_id())
+        .map_err(|_| NetError::Unsupported("header chain lock poisoned".into()))?;
+    if headers.is_empty() {
+        if let Some(mut id) = host.active_tip() {
+            let mut reversed = Vec::new();
+            let mut steps = 0usize;
+            const MAX_WALK: usize = 500_000;
+            while id != genesis_id && steps < MAX_WALK {
+                let candidate = host.header_by_id(&id).or_else(|| {
+                    host.block_by_id(&id)
+                        .and_then(|block| decode_block_v1(&block).ok())
+                        .map(|parts| parts.header)
+                });
+                let Some(bytes) = candidate else {
+                    reversed.clear();
+                    break;
+                };
+                let Ok(parsed) = gram_pow::Header::decode(&bytes) else {
+                    reversed.clear();
+                    break;
+                };
+                if parsed.block_id() != id {
+                    reversed.clear();
+                    break;
+                }
+                reversed.push(bytes);
+                id = parsed.parent_block_id;
+                steps += 1;
+            }
+            if id == genesis_id {
+                reversed.reverse();
+                headers = reversed;
+            }
+        }
+    }
+    if headers.is_empty() {
+        return Ok(0);
+    }
+    let mut chain = shared
+        .chain
+        .lock()
+        .map_err(|_| NetError::Unsupported("header chain lock poisoned".into()))?;
+    let mut filtered = Vec::with_capacity(headers.len());
+    for header in headers {
+        let parsed = gram_pow::Header::decode(&header)
+            .map_err(|error| NetError::Host(format!("canonical header decode: {error}")))?;
+        if parsed.height == 0 {
+            continue;
+        }
+        let id = parsed.block_id();
+        if chain.contains(&id) {
+            continue;
+        }
+        filtered.push(header);
+    }
+    if filtered.is_empty() {
+        return Ok(0);
+    }
+    let inserted = chain.hydrate_trusted_headers(&filtered)?;
+    Ok(inserted.len())
 }
 
 fn penalize(shared: &Arc<Shared>, peer_id: PeerId, kind: Misbehavior) {
@@ -1003,53 +1339,92 @@ fn writer_loop(
 }
 
 fn maybe_request_blocks(shared: &Arc<Shared>, preferred: Option<PeerId>) {
-    let (path, _best_height) = {
+    let (path, best_height) = {
         let chain = shared.chain.lock().unwrap();
         (chain.active_path().to_vec(), chain.best_height())
     };
     if path.len() <= 1 {
         return;
     }
-    let tip = shared.host.active_tip();
-    let start = match tip {
+    let start = match shared.host.active_tip() {
         Some(tip) => match path.iter().position(|id| *id == tip) {
             Some(index) => index + 1,
-            None => return,
+            None => {
+                // Active tip is on another branch (a heavier competing branch
+                // just won headers-first). Walk back to the highest block on
+                // the best path that is already stored locally, then request
+                // the missing heavier-branch bodies in height order.
+                let mut start = 1usize;
+                for (index, id) in path.iter().enumerate().rev() {
+                    if index == 0 {
+                        start = 1;
+                        break;
+                    }
+                    if shared.host.block_by_id(id).is_some() {
+                        start = index + 1;
+                        break;
+                    }
+                }
+                start
+            }
         },
         None => 1,
     };
     if start >= path.len() {
         return;
     }
-    let peer = preferred
-        .filter(|peer| shared.has_peer(*peer))
-        .or_else(|| {
-            shared
-                .peers
-                .lock()
-                .ok()
-                .and_then(|peers| peers.keys().next().copied())
-        });
-    let Some(peer) = peer else {
+    let peers: Vec<PeerInfo> = shared
+        .peers
+        .lock()
+        .map(|peers| peers.values().map(|peer| peer.info.clone()).collect())
+        .unwrap_or_default();
+    if peers.is_empty() {
         return;
-    };
+    }
     let now = shared.now_ms();
+    let unavailable = shared
+        .unavailable
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut inflight = shared.inflight_blocks.lock().unwrap();
-    let per_peer = inflight.values().filter(|entry| entry.peer == peer).count();
-    let mut budget = shared
-        .cfg
-        .max_inflight_per_peer
-        .saturating_sub(per_peer)
-        .min(shared.cfg.max_inflight_blocks.saturating_sub(inflight.len()))
-        .min(4);
+    let mut per_peer: HashMap<PeerId, usize> = HashMap::new();
+    for entry in inflight.values() {
+        *per_peer.entry(entry.peer).or_insert(0) += 1;
+    }
     let mut to_request = Vec::new();
-    for id in path.iter().skip(start) {
-        if budget == 0 {
+    for (height, id) in path.iter().enumerate().skip(start) {
+        if to_request.len() >= 4
+            || inflight.len() >= shared.cfg.max_inflight_blocks
+        {
             break;
         }
         if inflight.contains_key(id) || shared.host.block_by_id(id).is_some() {
             continue;
         }
+        let older_than_window =
+            (best_height as usize).saturating_sub(height) > 2_000;
+        let mut candidates: Vec<&PeerInfo> = peers
+            .iter()
+            .filter(|peer| !unavailable.contains(peer.peer_id, id))
+            .filter(|peer| {
+                per_peer.get(&peer.peer_id).copied().unwrap_or(0)
+                    < shared.cfg.max_inflight_per_peer
+            })
+            .collect();
+        candidates.sort_by_key(|peer| {
+            let archive_rank = if older_than_window
+                && (peer.services & SERVICE_ARCHIVE) == 0
+            {
+                1
+            } else {
+                0
+            };
+            let preferred_rank = if Some(peer.peer_id) == preferred { 0 } else { 1 };
+            (archive_rank, preferred_rank, peer.peer_id)
+        });
+        let Some(peer) = candidates.first().map(|peer| peer.peer_id) else {
+            continue;
+        };
         inflight.insert(
             *id,
             InflightBlock {
@@ -1057,11 +1432,12 @@ fn maybe_request_blocks(shared: &Arc<Shared>, preferred: Option<PeerId>) {
                 sent_ms: now,
             },
         );
-        to_request.push(*id);
-        budget -= 1;
+        *per_peer.entry(peer).or_insert(0) += 1;
+        to_request.push((peer, *id));
     }
+    drop(unavailable);
     drop(inflight);
-    for block_id in to_request {
+    for (peer, block_id) in to_request {
         let _ = send_message(shared, peer, Message::GetBlock { block_id });
     }
 }
@@ -1119,15 +1495,59 @@ impl StrictBlockValidator for HostStrictValidator {
     }
 }
 
+fn accept_inbound_transaction(
+    shared: &Arc<Shared>,
+    peer_id: PeerId,
+    txid: Hash,
+    transaction: &[u8],
+) -> bool {
+    let actual = match txid_from_record(transaction) {
+        Ok(actual) => actual,
+        Err(_) => {
+            penalize(shared, peer_id, Misbehavior::InvalidTransaction);
+            return false;
+        }
+    };
+    if actual != txid {
+        penalize(shared, peer_id, Misbehavior::InvalidTransaction);
+        return false;
+    }
+    if let Ok(mut inflight) = shared.inflight_txs.lock() {
+        inflight.remove(&txid);
+    }
+    if let Ok(mut unavailable) = shared.unavailable.lock() {
+        unavailable.remove_id(peer_id, &txid);
+    }
+    match shared.host.accept_transaction(&txid, transaction) {
+        Ok(()) => {
+            let _ = shared.host.on_event(&NetEvent::TransactionAccepted {
+                peer: peer_id,
+                txid,
+            });
+            true
+        }
+        Err(_) => {
+            penalize(shared, peer_id, Misbehavior::InvalidTransaction);
+            false
+        }
+    }
+}
+
 fn handle_compact_decision(
     shared: &Arc<Shared>,
     peer_id: PeerId,
     decision: CompactDecision,
 ) {
     match decision {
-        CompactDecision::Reassembled { block_id, .. } => {
+        CompactDecision::Reassembled { block_id, block } => {
             if let Ok(mut inflight) = shared.inflight_blocks.lock() {
                 inflight.remove(&block_id);
+            }
+            if let Ok(parts) = decode_block_v1(&block) {
+                let _ = ingest_trusted_header_bytes(shared, &parts.header);
+                if let Ok(mut unavailable) = shared.unavailable.lock() {
+                    unavailable.remove_id(peer_id, &block_id);
+                }
             }
             let _ = shared.host.on_event(&NetEvent::CompactBlockReassembled {
                 peer: peer_id,
@@ -1141,7 +1561,14 @@ fn handle_compact_decision(
                 Message::GetBlockTxn { block_id, indices },
             );
         }
-        CompactDecision::FallbackGetBlock { block_id, .. } => {
+        CompactDecision::FallbackGetBlock { block_id, reason } => {
+            if matches!(
+                reason,
+                crate::compact::CompactFallback::Malformed(_)
+                    | crate::compact::CompactFallback::StrictValidationFailed(_)
+            ) {
+                penalize(shared, peer_id, Misbehavior::InvalidCompactBlock);
+            }
             let _ = send_message(shared, peer_id, Message::GetBlock { block_id });
         }
         CompactDecision::Ignored { .. } => {}
@@ -1198,26 +1625,53 @@ fn handle_message(shared: &Arc<Shared>, peer_id: PeerId, message: Message) {
         }
         Message::GetBlock { block_id } => handle_get_block(shared, peer_id, block_id),
         Message::Block { block } => {
-            let block_id = match decode_block_v1(&block) {
-                Ok(parts) => parts.block_id,
+            let parts = match decode_block_v1(&block) {
+                Ok(parts) => parts,
                 Err(_) => {
                     penalize(shared, peer_id, Misbehavior::InvalidBlock);
                     return;
                 }
+            };
+            let block_id = parts.block_id;
+            let parent_known = match gram_pow::Header::decode(&parts.header) {
+                Ok(header) => {
+                    header.parent_block_id == [0u8; 64]
+                        || shared
+                            .chain
+                            .lock()
+                            .map(|chain| chain.contains(&header.parent_block_id))
+                            .unwrap_or(false)
+                }
+                Err(_) => false,
             };
             if let Ok(mut inflight) = shared.inflight_blocks.lock() {
                 inflight.remove(&block_id);
             }
             match shared.host.accept_block(&block) {
                 Ok(acceptance) => {
+                    let _ = ingest_trusted_header_bytes(shared, &parts.header);
+                    if let Ok(mut unavailable) = shared.unavailable.lock() {
+                        unavailable.remove_id(peer_id, &block_id);
+                    }
                     let _ = shared.host.on_event(&NetEvent::BlockAccepted {
                         peer: peer_id,
                         block_id,
                         acceptance,
                     });
+                    if !parent_known {
+                        let _ = request_headers_from(shared, Some(peer_id));
+                    }
                     maybe_request_blocks(shared, Some(peer_id));
                 }
-                Err(_) => penalize(shared, peer_id, Misbehavior::InvalidBlock),
+                Err(_) => {
+                    if parent_known {
+                        penalize(shared, peer_id, Misbehavior::InvalidBlock);
+                    } else {
+                        // Unknown-parent blocks are orphan candidates, not
+                        // misbehavior: ask for the missing header chain.
+                        let _ = request_headers_from(shared, Some(peer_id));
+                    }
+                }
             }
         }
         Message::CompactBlock(compact) => {
@@ -1298,8 +1752,15 @@ fn handle_message(shared: &Arc<Shared>, peer_id: PeerId, message: Message) {
                 .lock()
                 .unwrap()
                 .on_block_txn(block_id, transactions, &lookup, &strict, &SipHash24ShortId);
-            if let Ok(decision) = decision {
-                handle_compact_decision(shared, peer_id, decision);
+            match decision {
+                Ok(decision) => {
+                    let unsolicited = matches!(&decision, CompactDecision::Ignored { .. });
+                    handle_compact_decision(shared, peer_id, decision);
+                    if unsolicited {
+                        penalize(shared, peer_id, Misbehavior::InvalidCompactBlock);
+                    }
+                }
+                Err(_) => penalize(shared, peer_id, Misbehavior::InvalidCompactBlock),
             }
         }
         Message::GetAddr => {
@@ -1336,10 +1797,19 @@ fn handle_message(shared: &Arc<Shared>, peer_id: PeerId, message: Message) {
             }
         }
         Message::Inv { items } => {
+            let mut tx_requests_this_inv = 0usize;
             for item in items {
                 match item.kind {
                     crate::message::InventoryKind::Block => {
                         if shared.host.block_by_id(&item.hash).is_none() {
+                            if shared
+                                .unavailable
+                                .lock()
+                                .map(|unavailable| unavailable.contains(peer_id, &item.hash))
+                                .unwrap_or(true)
+                            {
+                                continue;
+                            }
                             let mut inflight = shared.inflight_blocks.lock().unwrap();
                             if inflight.len() < shared.cfg.max_inflight_blocks
                                 && !inflight.contains_key(&item.hash)
@@ -1361,9 +1831,19 @@ fn handle_message(shared: &Arc<Shared>, peer_id: PeerId, message: Message) {
                         }
                     }
                     crate::message::InventoryKind::Transaction => {
+                        if tx_requests_this_inv >= MAX_GETTX_PER_INV {
+                            continue;
+                        }
                         if shared.host.transaction_by_id(&item.hash).is_none() {
                             let mut inflight = shared.inflight_txs.lock().unwrap();
-                            if !inflight.contains_key(&item.hash) {
+                            let per_peer = inflight
+                                .values()
+                                .filter(|entry| entry.peer == peer_id)
+                                .count();
+                            if inflight.len() < MAX_INFLIGHT_TXS_GLOBAL
+                                && per_peer < MAX_INFLIGHT_TXS_PER_PEER
+                                && !inflight.contains_key(&item.hash)
+                            {
                                 inflight.insert(
                                     item.hash,
                                     InflightBlock {
@@ -1372,6 +1852,7 @@ fn handle_message(shared: &Arc<Shared>, peer_id: PeerId, message: Message) {
                                     },
                                 );
                                 drop(inflight);
+                                tx_requests_this_inv += 1;
                                 let _ = send_message(
                                     shared,
                                     peer_id,
@@ -1439,59 +1920,61 @@ fn handle_message(shared: &Arc<Shared>, peer_id: PeerId, message: Message) {
             }
         },
         Message::Tx { txid, transaction } => {
-            let actual = match txid_from_record(&transaction) {
-                Ok(actual) => actual,
-                Err(_) => {
-                    penalize(shared, peer_id, Misbehavior::InvalidTransaction);
-                    return;
-                }
-            };
-            if actual != txid {
-                penalize(shared, peer_id, Misbehavior::InvalidTransaction);
-                return;
-            }
-            if let Ok(mut inflight) = shared.inflight_txs.lock() {
-                inflight.remove(&txid);
-            }
-            match shared.host.accept_transaction(&txid, &transaction) {
-                Ok(()) => {
-                    let _ = shared.host.on_event(&NetEvent::TransactionAccepted {
-                        peer: peer_id,
-                        txid,
-                    });
-                    let now = shared.now_ms();
-                    let action = shared
-                        .dandelion
-                        .lock()
-                        .unwrap()
-                        .on_incoming_stem(txid, peer_id, now);
-                    match action {
-                        DandelionAction::Stem { peer, .. } => {
-                            let _ = send_message(
-                                shared,
-                                peer,
-                                Message::Tx {
-                                    txid,
-                                    transaction,
-                                },
-                            );
-                        }
-                        DandelionAction::Fluff { .. } => {
-                            let _ = broadcast_inv(shared, txid, Some(peer_id));
-                        }
-                        DandelionAction::Ignore { .. } => {}
+            // `Tx` is only a fluff announcement response / solicited GetTx
+            // payload. It must never enter Dandelion's incoming-stem state
+            // machine. If this is the first time we see it, fluff it once.
+            if accept_inbound_transaction(shared, peer_id, txid, &transaction) {
+                let first_sighting = shared
+                    .dandelion
+                    .lock()
+                    .map(|dandelion| !dandelion.is_seen(&txid))
+                    .unwrap_or(false);
+                if first_sighting {
+                    if let Ok(mut dandelion) = shared.dandelion.lock() {
+                        dandelion.mark_fluffed(txid);
                     }
+                    let _ = broadcast_inv(shared, txid, Some(peer_id));
                 }
-                Err(_) => penalize(shared, peer_id, Misbehavior::InvalidTransaction),
+            }
+        }
+        Message::StemTx { txid, transaction } => {
+            if accept_inbound_transaction(shared, peer_id, txid, &transaction) {
+                let now = shared.now_ms();
+                let action = shared
+                    .dandelion
+                    .lock()
+                    .unwrap()
+                    .on_incoming_stem(txid, peer_id, now);
+                match action {
+                    DandelionAction::Stem { peer, .. } => {
+                        let _ = send_message(
+                            shared,
+                            peer,
+                            Message::StemTx {
+                                txid,
+                                transaction,
+                            },
+                        );
+                    }
+                    DandelionAction::Fluff { .. } => {
+                        let _ = broadcast_inv(shared, txid, Some(peer_id));
+                    }
+                    DandelionAction::Ignore { .. } => {}
+                }
             }
         }
         Message::NotFound { kind, hash } => {
             match kind {
                 NotFoundKind::Block | NotFoundKind::CompactBlock => {
+                    if let Ok(mut unavailable) = shared.unavailable.lock() {
+                        unavailable.mark(peer_id, hash);
+                    }
                     if let Ok(mut inflight) = shared.inflight_blocks.lock() {
                         inflight.remove(&hash);
                     }
-                    maybe_request_blocks(shared, Some(peer_id));
+                    // Never prefer the peer that just reported NotFound; the
+                    // unavailable set filters it for this block ID.
+                    maybe_request_blocks(shared, None);
                 }
                 NotFoundKind::Transaction => {
                     if let Ok(mut inflight) = shared.inflight_txs.lock() {
@@ -1527,6 +2010,7 @@ mod loopback_tests {
         accepted_blocks: Mutex<Vec<Hash>>,
         accepted_txs: Mutex<StdHashMap<Hash, Vec<u8>>>,
         events: Mutex<Vec<NetEvent>>,
+        canonical_headers: Mutex<Vec<HeaderBytes>>,
     }
 
     impl NetHost for TestHost {
@@ -1565,6 +2049,10 @@ mod loopback_tests {
 
         fn on_event(&self, event: &NetEvent) {
             self.events.lock().unwrap().push(event.clone());
+        }
+
+        fn canonical_headers(&self) -> Vec<HeaderBytes> {
+            self.canonical_headers.lock().unwrap().clone()
         }
     }
 
@@ -1667,6 +2155,10 @@ mod loopback_tests {
         assert_eq!(host_a.accepted_txs.lock().unwrap()[&txid], record);
 
         let (block, block_id) = block_with_tx(network, genesis_id, &record);
+        let parts = decode_block_v1(&block).unwrap();
+        let local_header = gram_pow::Header::decode(&parts.header).unwrap();
+        b.note_local_header(&local_header).unwrap();
+        assert_eq!(b.best_header_tip(), Some((block_id, 1)));
         assert_eq!(b.relay_compact_block(&block, 42).unwrap(), 1);
         wait_for(|| host_a.accepted_blocks.lock().unwrap().contains(&block_id));
         assert!(host_a
@@ -1678,5 +2170,56 @@ mod loopback_tests {
 
         b.stop();
         a.stop();
+    }
+
+    #[test]
+    fn startup_hydrates_host_canonical_headers_without_remining() {
+        let network = [0x66u8; 64];
+        let genesis = Header::new(
+            network,
+            0,
+            [0u8; 64],
+            1_700_000_000,
+            MAX_TARGET,
+            [0x23u8; 64],
+            tx_merkle_root(&[]),
+        );
+        let genesis_id = genesis.block_id();
+        let block1 = Header::new(
+            network,
+            1,
+            genesis_id,
+            1_700_000_120,
+            MAX_TARGET,
+            [0x24u8; 64],
+            tx_merkle_root(&[]),
+        );
+        let host = Arc::new(TestHost::default());
+        host.canonical_headers.lock().unwrap().push(block1.encode());
+        let config = P2pConfig::new(network, genesis.encode());
+        let clock: Arc<dyn Clock> = Arc::new(crate::ManualClock::new(1_700_000_120_000));
+        let node = P2pNode::start_for_test(config, clock, host).unwrap();
+        assert_eq!(node.best_header_tip(), Some((block1.block_id(), 1)));
+        assert_eq!(node.header_by_id(&block1.block_id()), Some(block1.encode()));
+        node.stop();
+    }
+
+    #[test]
+    fn unavailable_block_lru_is_per_peer_and_capped_at_256() {
+        let mut unavailable = UnavailableBlocks::default();
+        let id = |index: u32| {
+            let mut hash = [0u8; 64];
+            hash[..4].copy_from_slice(&index.to_le_bytes());
+            hash
+        };
+        for index in 0..300u32 {
+            unavailable.mark(1, id(index));
+        }
+        assert!(!unavailable.contains(1, &id(0)));
+        assert!(unavailable.contains(1, &id(299)));
+        assert_eq!(unavailable.per_peer.get(&1).map(VecDeque::len), Some(256));
+        assert!(!unavailable.contains(2, &id(299)));
+        unavailable.remove_peer(1);
+        assert!(!unavailable.contains(1, &id(299)));
     }
 }

@@ -441,6 +441,8 @@ pub fn template_json(template: &BlockTemplateData) -> Result<Value, RpcError> {
 pub fn submit_block_json(result: &SubmitBlockResult) -> Value {
     json!({
         "accepted": true,
+        "status": result.status,
+        "reorged": matches!(result.status, crate::backend::SubmitBlockStatus::Reorged),
         "block_id": hash_hex(&result.block_id),
         "height": result.height,
         "state_root": hash_hex(&result.state_root),

@@ -26,9 +26,22 @@ fn raw_exchange(addr: SocketAddr, request: &[u8]) -> (u16, String, Vec<u8>) {
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    stream.write_all(request).unwrap();
+    if let Err(error) = stream.write_all(request) {
+        // An early 413/431 rejection closes the socket before a large request
+        // body is consumed; the peer may see RST during the write. The response
+        // is still readable below.
+        if error.kind() != std::io::ErrorKind::ConnectionReset
+            && error.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            panic!("write request: {error}");
+        }
+    }
     let mut response = Vec::new();
-    stream.read_to_end(&mut response).unwrap();
+    if let Err(error) = stream.read_to_end(&mut response) {
+        if error.kind() != std::io::ErrorKind::ConnectionReset {
+            panic!("read response: {error}");
+        }
+    }
     let split = response
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -634,13 +647,16 @@ fn sendrawtransaction_uses_large_limit_and_reports_dandelion_stem() {
     assert_eq!(big_result["status"], "queued");
     assert_eq!(backend.send_raw_calls().last().unwrap(), &big);
 
-    // A body above the sendrawtransaction limit is rejected at the HTTP layer.
-    let too_big = vec![0u8; 2 * 1024 * 1024 + 1];
-    let body = format!(
-        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"sendrawtransaction\",\"params\":[\"{}\"]}}",
-        encode_hex(&too_big)
-    );
-    let (status, _, _) = post_raw(addr, body.as_bytes(), "");
+    // A body above the sendrawtransaction hard 1 MiB limit is rejected from the
+    // first 8 KiB without the rest of the declared body being sent or read.
+    let mut prefix = br#"{"jsonrpc":"2.0","id":1,"method":"sendrawtransaction","params":["#.to_vec();
+    prefix.resize(8 * 1024, b'0');
+    let mut request = format!(
+        "POST /rpc HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2500000\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    request.extend_from_slice(&prefix);
+    let (status, _, _) = raw_exchange(addr, &request);
     assert_eq!(status, 413);
 
     handle.shutdown().expect("clean shutdown");
@@ -665,7 +681,197 @@ fn submitblock_limit_is_hard_capped_by_config_validation() {
     assert!(config.validate().is_err());
     config.max_submit_block_bytes = 0;
     assert!(config.validate().is_err());
+    let mut config = RpcConfig::loopback(0);
+    config.max_send_raw_transaction_bytes = 1024 * 1024 + 1;
+    assert!(config.validate().is_err());
+    config.max_send_raw_transaction_bytes = 0;
+    assert!(config.validate().is_err());
+    config.max_send_raw_transaction_bytes = 1024 * 1024 + 1;
     let backend = Arc::new(MockBackend::new());
     let error = RpcServer::bind(config, backend).err().unwrap();
     assert!(matches!(error, gram_rpc::error::ServerError::Config(_)));
+}
+
+fn post_raw_with_host(
+    addr: SocketAddr,
+    body: &[u8],
+    host: &str,
+    extra_headers: &str,
+) -> (u16, String, Vec<u8>) {
+    let request = format!(
+        "POST /rpc HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n",
+        body.len()
+    );
+    let mut bytes = request.into_bytes();
+    bytes.extend_from_slice(body);
+    raw_exchange(addr, &bytes)
+}
+
+#[test]
+fn host_origin_and_referer_are_strictly_allowlisted() {
+    use gram_rpc::config::host_header_allowed;
+
+    let backend = Arc::new(MockBackend::new());
+    let (handle, addr) = start(RpcConfig::loopback(0), &backend);
+    let body = br#"{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":[]}"#;
+    let port = addr.port();
+
+    // Only loopback hostnames (with an absent or matching local port) pass.
+    for bad_host in [
+        "evil.example".to_string(),
+        format!("evil.example:{port}"),
+        format!("127.0.0.1:{}", port.wrapping_add(1).max(1)),
+        format!("localhost.evil.example:{port}"),
+        "localhost:99999".to_string(),
+        "127.0.0.1:".to_string(),
+    ] {
+        let (status, _, _) = post_raw_with_host(addr, body, &bad_host, "");
+        assert_eq!(status, 403, "Host should be rejected: {bad_host}");
+    }
+    for good_host in [
+        "localhost".to_string(),
+        format!("localhost:{port}"),
+        format!("127.0.0.1:{port}"),
+        "127.0.0.1".to_string(),
+        "[::1]".to_string(),
+        format!("[::1]:{port}"),
+    ] {
+        let (status, _, payload) = post_raw_with_host(addr, body, &good_host, "");
+        assert_eq!(status, 200, "Host should be allowed: {good_host}");
+        let response: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(response["result"]["pool"], "pool_v1");
+    }
+
+    // Any Origin is rejected, even a loopback-looking one.
+    let origins = vec![
+        "http://evil.example".to_string(),
+        "null".to_string(),
+        format!("http://localhost:{port}"),
+    ];
+    for origin in origins {
+        let (status, _, _) = post_raw_with_host(
+            addr,
+            body,
+            "localhost",
+            &format!("Origin: {origin}\r\n"),
+        );
+        assert_eq!(status, 403, "Origin should be rejected: {origin}");
+    }
+
+    // Referer host must be in the same exact allowlist.
+    for referer in [
+        "http://evil.example/".to_string(),
+        "http://localhost.evil.example/".to_string(),
+        "http://user@localhost/".to_string(),
+        "not-a-url".to_string(),
+        format!("http://localhost:{}/", port.wrapping_add(1).max(1)),
+    ] {
+        let (status, _, _) = post_raw_with_host(
+            addr,
+            body,
+            "localhost",
+            &format!("Referer: {referer}\r\n"),
+        );
+        assert_eq!(status, 403, "Referer should be rejected: {referer}");
+    }
+    for referer in [
+        "http://localhost/".to_string(),
+        format!("http://localhost:{port}/rpc"),
+        format!("https://127.0.0.1:{port}/"),
+        format!("http://[::1]:{port}/"),
+    ] {
+        let (status, _, _) = post_raw_with_host(
+            addr,
+            body,
+            "localhost",
+            &format!("Referer: {referer}\r\n"),
+        );
+        assert_eq!(status, 200, "Referer should be allowed: {referer}");
+    }
+
+    // Explicit non-loopback bind: only the bind IP or allowed_hosts pass.
+    let mut config = RpcConfig::loopback(0);
+    config.bind_addr = "0.0.0.0:8545".parse().unwrap();
+    config.allow_non_loopback = true;
+    config.bearer_token = Some(Arc::new(BearerToken::generate().unwrap()));
+    assert!(config.validate().is_ok());
+    assert!(!host_header_allowed(&config, "localhost"));
+    assert!(!host_header_allowed(&config, "127.0.0.1"));
+    assert!(!host_header_allowed(&config, "[::1]"));
+    assert!(host_header_allowed(&config, "0.0.0.0:8545"));
+    config.allowed_hosts = vec!["node.example:8545".into()];
+    assert!(config.validate().is_ok());
+    assert!(host_header_allowed(&config, "node.example:8545"));
+    assert!(!host_header_allowed(&config, "node.example"));
+    assert!(!host_header_allowed(&config, "node.example:8546"));
+    config.allowed_hosts = vec!["bad host".into()];
+    assert!(config.validate().is_err());
+
+    handle.shutdown().expect("clean shutdown");
+}
+
+#[test]
+fn header_terminator_beyond_limit_is_rejected_431() {
+    let backend = Arc::new(MockBackend::new());
+    let (handle, addr) = start(RpcConfig::loopback(0), &backend);
+    let request = format!(
+        "POST /rpc HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Pad: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+        "a".repeat(17_000)
+    );
+    let (status, _, _) = raw_exchange(addr, request.as_bytes());
+    assert_eq!(status, 431);
+    // The server is still healthy after rejecting the over-limit header.
+    let mut client = RpcClient::new(addr);
+    assert_eq!(call_ok(&mut client, "getblockchaininfo", json!([]))["blocks"], 0);
+    handle.shutdown().expect("clean shutdown");
+}
+
+#[test]
+fn large_body_method_sniff_rejects_before_reading_rest_and_allows_submitblock() {
+    let backend = Arc::new(MockBackend::new());
+    let (handle, addr) = start(RpcConfig::loopback(0), &backend);
+
+    // An unrecognized method above 64 KiB is rejected immediately after at
+    // most 8 KiB are inspected; the rest of the declared body is never sent.
+    let mut prefix = br#"{"jsonrpc":"2.0","id":1,"method":"getmempoolinfo","params":["#.to_vec();
+    prefix.resize(8 * 1024, b' ');
+    let mut request = format!(
+        "POST /rpc HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    request.extend_from_slice(&prefix);
+    let (status, _, _) = raw_exchange(addr, &request);
+    assert_eq!(status, 413);
+
+    // A recognized sendrawtransaction body above its hard 1 MiB limit is also
+    // rejected from the first 8 KiB, without consuming the remaining body.
+    let mut prefix = br#"{"jsonrpc":"2.0","id":1,"method":"sendrawtransaction","params":["#.to_vec();
+    prefix.resize(8 * 1024, b' ');
+    let mut request = format!(
+        "POST /rpc HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2000000\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    request.extend_from_slice(&prefix);
+    let (status, _, _) = raw_exchange(addr, &request);
+    assert_eq!(status, 413);
+
+    // A >64 KiB submitblock body is allowed through HTTP (up to 16 MiB) and
+    // reaches the backend; this invalid block is rejected by consensus decode,
+    // not by the HTTP body limit.
+    let body = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"submitblock\",\"params\":[\"{}\"]}}",
+        "00".repeat(40_000)
+    );
+    assert!(body.len() > 64 * 1024);
+    let (status, _, payload) = post_raw(addr, body.as_bytes(), "");
+    assert_eq!(status, 200);
+    let response: Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(response["error"]["code"], ERR_REJECTED);
+
+    // A valid >64 KiB sendrawtransaction body still reaches the mock backend.
+    let raw = vec![0x42u8; 40_000];
+    let mut client = RpcClient::new(addr);
+    let result = call_ok(&mut client, "sendrawtransaction", json!([encode_hex(&raw)]));
+    assert_eq!(result["status"], "accepted");
+    handle.shutdown().expect("clean shutdown");
 }

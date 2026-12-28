@@ -135,6 +135,7 @@ impl fmt::Debug for HandshakeResult {
 struct Hello {
     services: u16,
     timeout_ms: u32,
+    network: Hash,
     nonce: [u8; NONCE_LEN],
     ek: [u8; EK_LEN],
     peer_id: Option<[u8; 32]>,
@@ -144,6 +145,7 @@ struct Hello {
 struct ReplyBody {
     services: u16,
     timeout_ms: u32,
+    network: Hash,
     nonce: [u8; NONCE_LEN],
     ek: [u8; EK_LEN],
     ct_i: [u8; CT_LEN],
@@ -208,7 +210,7 @@ fn decode_hello(bytes: &[u8]) -> Result<Hello, NetError> {
     r.version()?;
     let services = r.u16();
     let timeout_ms = r.u32();
-    let _network = r.array::<64>()?;
+    let network = r.array::<64>()?;
     let nonce = r.array::<NONCE_LEN>()?;
     let ek = r.array::<EK_LEN>()?;
     let peer_id = r.peer_id()?;
@@ -216,6 +218,7 @@ fn decode_hello(bytes: &[u8]) -> Result<Hello, NetError> {
     Ok(Hello {
         services,
         timeout_ms,
+        network,
         nonce,
         ek,
         peer_id,
@@ -246,7 +249,7 @@ fn decode_reply_body(bytes: &[u8]) -> Result<ReplyBody, NetError> {
     r.version()?;
     let services = r.u16();
     let timeout_ms = r.u32();
-    let _network = r.array::<64>()?;
+    let network = r.array::<64>()?;
     let nonce = r.array::<NONCE_LEN>()?;
     let ek = r.array::<EK_LEN>()?;
     let ct_i = r.array::<CT_LEN>()?;
@@ -255,6 +258,7 @@ fn decode_reply_body(bytes: &[u8]) -> Result<ReplyBody, NetError> {
     Ok(ReplyBody {
         services,
         timeout_ms,
+        network,
         nonce,
         ek,
         ct_i,
@@ -486,6 +490,7 @@ pub fn initiator_handshake<S: Read + Write + ?Sized>(
     let hello = Hello {
         services: cfg.service_bits,
         timeout_ms: cfg.timeout_ms,
+        network: cfg.network,
         nonce: nonce_i,
         ek: pair_i.encapsulation_key,
         peer_id: cfg.peer_id,
@@ -497,6 +502,9 @@ pub fn initiator_handshake<S: Read + Write + ?Sized>(
     let reply_bytes = read_frame(io, MAX_HANDSHAKE_FRAME_BYTES)?;
     check_deadline(at)?;
     let reply = decode_reply(&reply_bytes)?;
+    if reply.body.network != cfg.network {
+        return Err(NetError::NetworkMismatch);
+    }
     if reply.body.timeout_ms < MIN_HANDSHAKE_TIMEOUT_MS
         || reply.body.timeout_ms > MAX_HANDSHAKE_TIMEOUT_MS
     {
@@ -568,6 +576,9 @@ pub fn responder_handshake<S: Read + Write + ?Sized>(
     let hello_bytes = read_frame(io, MAX_HANDSHAKE_FRAME_BYTES)?;
     check_deadline(at)?;
     let hello = decode_hello(&hello_bytes)?;
+    if hello.network != cfg.network {
+        return Err(NetError::NetworkMismatch);
+    }
     if hello.timeout_ms < MIN_HANDSHAKE_TIMEOUT_MS
         || hello.timeout_ms > MAX_HANDSHAKE_TIMEOUT_MS
     {
@@ -591,6 +602,7 @@ pub fn responder_handshake<S: Read + Write + ?Sized>(
     let reply_body = ReplyBody {
         services: cfg.service_bits,
         timeout_ms: cfg.timeout_ms,
+        network: cfg.network,
         nonce: nonce_r,
         ek: pair_r.encapsulation_key,
         ct_i,
@@ -829,5 +841,29 @@ mod tests {
         let a = configs();
         assert_eq!(a.0.network, a.1.network);
         assert_ne!(a.0.service_bits, a.1.service_bits);
+    }
+
+    #[test]
+    fn mainnet_and_testnet_network_mismatch_is_rejected_before_kdf() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (mut client_cfg, mut server_cfg) = configs();
+        client_cfg.network = [0xaa; 64];
+        server_cfg.network = [0xbb; 64];
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            responder_handshake(&mut stream, &server_cfg)
+        });
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let client_result = initiator_handshake(&mut stream, &client_cfg);
+        let server_result = server.join().unwrap();
+        assert_eq!(server_result.err(), Some(NetError::NetworkMismatch));
+        assert!(client_result.is_err());
     }
 }

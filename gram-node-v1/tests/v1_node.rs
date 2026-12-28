@@ -1,24 +1,22 @@
-// Phase V1-5 NodeV1 integration tests. They include the node module by path so
-// the archived gram-node/src/lib.rs remains untouched.
-
-#[path = "../src/v1_node.rs"]
-mod v1_node;
+// Phase V1-5 NodeV1 integration tests for the standalone gram-node-v1 crate.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gram_pow::{tx_merkle_root, Header, MAX_TARGET};
+use gram_pow::{
+    subsidy_atoms, tx_merkle_root, CoinbaseOutputV1, CoinbaseV1, Header, MAX_TARGET,
+};
 use gram_rpc::client::{ClientError, RpcClient};
 use gram_rpc::util::encode_hex;
 use gram_rpc::wire::patch_block_skeleton;
 use gram_rpc::{
     ManualClock, RpcClock, RpcConfig, StratumConfig, ERR_PRUNED, ERR_REJECTED,
 };
-use gram_storage::{PruneMode, Storage, ValidationMode};
+use gram_storage::{BlockTemplate, PruneMode, Storage, ValidationMode};
 use serde_json::{json, Value};
-use v1_node::{NodeV1, NodeV1Config};
+use gram_node_v1::{NodeV1, NodeV1Config};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -86,6 +84,51 @@ fn payout(index: u32) -> Value {
     })
 }
 
+fn payout_output(index: u32) -> CoinbaseOutputV1 {
+    CoinbaseOutputV1 {
+        value: 1,
+        pk: [index + 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        rho: [index + 1, index + 101, 3, 4],
+        rcm: [index + 201, index + 301, 7, 8],
+    }
+}
+
+/// Build a private alternate branch on its own SkipPow storage. The caller
+/// receives canonical full block encodings for heights `1..=count`.
+fn build_private_branch(
+    path: &PathBuf,
+    g: [u8; 64],
+    count: u64,
+    seed_base: u32,
+) -> Vec<(Vec<u8>, [u8; 64])> {
+    let mut storage = open_skip_pow(path, g, PruneMode::Archive);
+    let mut timestamp = 1_900_000_000u64;
+    let mut blocks = Vec::new();
+    for height in 1..=count {
+        let coinbase = CoinbaseV1 {
+            version: 1,
+            height,
+            subsidy: subsidy_atoms(height),
+            fees_total: 0,
+            outputs: vec![payout_output(seed_base + height as u32)],
+        };
+        let body = storage
+            .seal_next_block(BlockTemplate {
+                timestamp,
+                nonce: 0,
+                coinbase,
+                transactions: Vec::new(),
+            })
+            .expect("seal private branch block");
+        let id = body.header.block_id();
+        let raw = body.encode().expect("encode private branch block");
+        storage.connect_block(&body).expect("connect private branch block");
+        blocks.push((raw, id));
+        timestamp += 10;
+    }
+    blocks
+}
+
 fn config_for(path: &PathBuf, g: [u8; 64]) -> NodeV1Config {
     let mut config = NodeV1Config::new("gram-v1-test", g, path);
     config.rpc = RpcConfig::loopback(0);
@@ -127,7 +170,7 @@ fn nodev1_config_validation_and_non_strict_guard() {
     let error = NodeV1::from_storage(config.clone(), storage, Arc::new(ManualClock::new(1)))
         .err()
         .expect("SkipPow must be refused");
-    assert!(matches!(error, v1_node::NodeV1Error::NonStrictStorage));
+    assert!(matches!(error, gram_node_v1::NodeV1Error::NonStrictStorage));
 
     // A storage opened with a different chain id is rejected.
     let other = TempNode::new("config-other");
@@ -139,7 +182,7 @@ fn nodev1_config_validation_and_non_strict_guard() {
     mismatched.chain_id = test_chain_id(0x33);
     assert!(matches!(
         NodeV1::from_storage(mismatched, storage, Arc::new(ManualClock::new(1))),
-        Err(v1_node::NodeV1Error::ChainMismatch)
+        Err(gram_node_v1::NodeV1Error::ChainMismatch)
     ));
 }
 
@@ -366,6 +409,84 @@ fn nodev1_prune_modes_serve_headers_but_prune_bodies_explicitly() {
     call_ok(&mut client, "submitblock", json!([encode_hex(&mined)]));
 
     node.shutdown().expect("graceful shutdown");
+}
+
+#[test]
+fn nodev1_side_chain_orphan_and_heavier_fork_reorg_via_rpc() {
+    let temp = TempNode::new("reorg");
+    let g = test_chain_id(0x91);
+    let storage = open_skip_pow(&temp.path, g, PruneMode::Archive);
+    let config = config_for(&temp.path, g);
+    let clock: Arc<dyn RpcClock> = Arc::new(ManualClock::new(1_900_000_000));
+    let mut node = NodeV1::from_storage(config, storage, clock).expect("build node");
+    node.start().expect("start RPC");
+    let mut client = RpcClient::new(node.local_rpc_addr().unwrap());
+
+    // Canonical chain A: three coinbase-only blocks through the RPC template
+    // and strict connect path (SkipPow test storage).
+    for index in 0..3u32 {
+        let template = call_ok(&mut client, "getblocktemplate", json!([[payout(index)]]));
+        let skeleton =
+            gram_rpc::util::decode_hex(template["block_skeleton_hex"].as_str().unwrap()).unwrap();
+        let mined = patch_block_skeleton(&skeleton, 0, None).unwrap();
+        let submitted = call_ok(&mut client, "submitblock", json!([encode_hex(&mined)]));
+        assert_eq!(submitted["status"], "connected");
+    }
+    assert_eq!(call_ok(&mut client, "getblockchaininfo", json!([]))["blocks"], 3);
+
+    // A private four-block branch built on identical genesis state (its own
+    // storage) is valid and strictly heavier once the fourth block arrives.
+    let private = TempNode::new("reorg-private");
+    let branch = build_private_branch(&private.path, g, 4, 10);
+    let mut saw_reorg = false;
+    for (raw, _id) in &branch {
+        let result = call_ok(&mut client, "submitblock", json!([encode_hex(raw)]));
+        assert_eq!(result["accepted"], true);
+        match result["status"].as_str().unwrap() {
+            "reorged" => saw_reorg = true,
+            "side_chain" => {}
+            "connected" => {}
+            other => panic!("unexpected fork status {other}: {result}"),
+        }
+    }
+    assert!(saw_reorg, "the heavier branch must have produced a reorg");
+    let info = call_ok(&mut client, "getblockchaininfo", json!([]));
+    assert_eq!(info["blocks"], 4);
+    let expected_tip = encode_hex(&branch[3].1);
+    assert_eq!(info["tip"]["block_id"], expected_tip);
+    let header = call_ok(&mut client, "getblockheader", json!([4]));
+    assert_eq!(header["block_id"], expected_tip);
+    // Old canonical block 1 is no longer canonical; the private branch block 1
+    // is served at height 1.
+    let canonical_one = call_ok(&mut client, "getblockheader", json!([1]));
+    assert_eq!(canonical_one["block_id"], encode_hex(&branch[0].1));
+
+    // Unknown-parent block: validate/store as orphan, accepted-not-banned.
+    // (Its parent height-1 block is not yet known to this node.)
+    let orphan_root = TempNode::new("reorg-orphan");
+    let orphan_branch = build_private_branch(&orphan_root.path, g, 2, 30);
+    let orphan = call_ok(
+        &mut client,
+        "submitblock",
+        json!([encode_hex(&orphan_branch[1].0)]),
+    );
+    assert_eq!(orphan["accepted"], true);
+    assert_eq!(orphan["status"], "orphan");
+    // Its parent arrives later: it is a valid (non-better) side-chain block.
+    let parent = call_ok(
+        &mut client,
+        "submitblock",
+        json!([encode_hex(&orphan_branch[0].0)]),
+    );
+    assert_eq!(parent["accepted"], true);
+    assert!(matches!(
+        parent["status"].as_str().unwrap(),
+        "side_chain" | "reorged" | "connected"
+    ));
+    // Tip remains on the four-block private branch: two blocks cannot win.
+    assert_eq!(call_ok(&mut client, "getblockchaininfo", json!([]))["blocks"], 4);
+
+    node.shutdown().expect("shutdown");
 }
 
 #[test]

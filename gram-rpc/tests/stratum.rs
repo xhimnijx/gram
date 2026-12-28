@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gram_rpc::mock::MockBackend;
-use gram_rpc::stratum::{ERR_LOW_DIFFICULTY, ERR_STALE_JOB};
+use gram_rpc::stratum::{ERR_DUPLICATE_SHARE, ERR_LOW_DIFFICULTY, ERR_STALE_JOB};
 use gram_rpc::target::{share_target, target_hex};
 use gram_rpc::util::encode_hex;
 use gram_rpc::wire::patch_block_skeleton;
@@ -278,6 +278,52 @@ fn stratum_invalid_low_difficulty_share_is_rejected_via_frozen_pow() {
 }
 
 #[test]
+fn stratum_duplicate_nonce_replay_is_rejected_without_accepted_increment() {
+    let backend = Arc::new(MockBackend::new());
+    backend.set_next_target(small_target());
+    let clock = Arc::new(ManualClock::new(1000));
+    let mut config = StratumConfig::loopback(0, vec![one_payout()]);
+    config.share_target_multiplier = 1;
+    let (handle, addr) = start(config, &backend, &clock);
+    let mut client = Client::connect(addr);
+    client.send(json!({"id": 1, "method": "mining.subscribe", "params": []}));
+    let response = client.recv();
+    assert_eq!(response["id"], 1);
+    let notification = client.recv();
+    let job_id = notification["params"][0].as_str().unwrap().to_string();
+
+    let submit = |nonce: &str| {
+        json!({
+            "id": 2,
+            "method": "mining.submit",
+            "params": {"job_id": job_id, "nonce": nonce},
+        })
+    };
+    // First submission of nonce 0 is recorded in the job's submitted set.
+    client.send(submit("0"));
+    let first = client.recv();
+    assert_eq!(first["error"]["code"], ERR_LOW_DIFFICULTY);
+    assert_eq!(handle.accepted_shares(), 0);
+    // Replaying exactly (job_id, nonce) is rejected as duplicate before any
+    // Argon2 work and must not increment accepted_shares.
+    client.send(submit("0"));
+    let replay = client.recv();
+    assert_eq!(replay["error"]["code"], ERR_DUPLICATE_SHARE);
+    assert!(replay["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("duplicate share"));
+    assert_eq!(replay["error"]["data"]["reason"], "duplicate");
+    assert_eq!(handle.accepted_shares(), 0);
+    // A distinct nonce is not a replay; it reaches the frozen PoW check.
+    client.send(submit("2"));
+    let distinct = client.recv();
+    assert_eq!(distinct["error"]["code"], ERR_LOW_DIFFICULTY);
+    assert_eq!(handle.accepted_shares(), 0);
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
 fn stratum_rate_limits_bounded_lines_and_requests() {
     let backend = Arc::new(MockBackend::new());
     let clock = Arc::new(ManualClock::new(1000));
@@ -340,55 +386,70 @@ fn stratum_bearer_auth_and_payouts_1_to_128() {
     config.bearer_token = Some(Arc::new(token));
     let (handle, addr) = start(config, &backend, &clock);
     let mut client = Client::connect(addr);
-    let _job_id = client.subscribe(1);
 
-    // Before authorization, submit/getjob/set_payouts are rejected.
-    client.send(json!({
-        "id": 2,
-        "method": "mining.submit",
-        "params": {"job_id": "0", "nonce": "0"},
-    }));
-    let unauthorized = client.recv();
-    assert_eq!(unauthorized["error"]["code"], ERR_UNAUTHORIZED);
+    // HIGH-6: before authorization every method except mining.authorize is
+    // rejected, including subscribe, getjob, submit and payout queries/sets.
+    let rejected_before_auth = [
+        json!({"id": 1, "method": "mining.subscribe", "params": []}),
+        json!({"id": 2, "method": "mining.getjob", "params": []}),
+        json!({"id": 3, "method": "mining.submit", "params": {"job_id": "0", "nonce": "0"}}),
+        json!({"id": 4, "method": "p2pool.get_payouts", "params": []}),
+        json!({"id": 5, "method": "p2pool.set_payouts", "params": [[]]}),
+        json!({"id": 6, "method": "no.such.method", "params": []}),
+    ];
+    for request in rejected_before_auth {
+        let id = request["id"].clone();
+        client.send(request);
+        let response = client.recv();
+        assert_eq!(response["id"], id);
+        assert_eq!(response["error"]["code"], ERR_UNAUTHORIZED, "id={id}: {response}");
+        // No subscribe notification / result was sent before authorization.
+    }
 
     // Wrong password -> result false, still unauthorized.
-    client.send(json!({"id": 3, "method": "mining.authorize", "params": ["miner", "wrong"]}));
+    client.send(json!({"id": 7, "method": "mining.authorize", "params": ["miner", "wrong"]}));
     let denied = client.recv();
     assert_eq!(denied["result"], false);
-    client.send(json!({"id": 4, "method": "mining.getjob", "params": []}));
+    client.send(json!({"id": 8, "method": "mining.getjob", "params": []}));
     assert_eq!(client.recv()["error"]["code"], ERR_UNAUTHORIZED);
 
-    // Correct password -> a token, then getjob succeeds.
+    // Correct password -> a token, then subscribe/getjob succeed.
     let password = String::from_utf8(secret.to_vec()).unwrap();
-    client.send(json!({"id": 5, "method": "mining.authorize", "params": ["miner", password]}));
+    client.send(json!({"id": 9, "method": "mining.authorize", "params": ["miner", password]}));
     let granted = client.recv();
     assert_eq!(granted["result"], true);
-    client.send(json!({"id": 6, "method": "mining.getjob", "params": []}));
+    client.send(json!({"id": 10, "method": "mining.subscribe", "params": []}));
+    let response = client.recv();
+    assert_eq!(response["id"], 10);
+    assert!(response["result"].is_array());
+    let notification = client.recv();
+    assert_eq!(notification["method"], "mining.notify");
+    client.send(json!({"id": 11, "method": "mining.getjob", "params": []}));
     let job = client.recv();
     assert!(job["result"]["job_id"].is_string());
 
     // p2pool payout builder: 1..=128 accepted; 0/129 rejected.
     let many: Vec<Value> = (0..128).map(payout).collect();
-    client.send(json!({"id": 7, "method": "p2pool.set_payouts", "params": [many]}));
+    client.send(json!({"id": 12, "method": "p2pool.set_payouts", "params": [many]}));
     let set = client.recv();
-    assert_eq!(set["id"], 7);
+    assert_eq!(set["id"], 12);
     assert_eq!(set["result"], true);
-    client.send(json!({"id": 8, "method": "p2pool.get_payouts", "params": []}));
+    client.send(json!({"id": 13, "method": "p2pool.get_payouts", "params": []}));
     let listed = client.recv();
     assert_eq!(listed["result"].as_array().unwrap().len(), 128);
-    client.send(json!({"id": 9, "method": "mining.getjob", "params": []}));
+    client.send(json!({"id": 14, "method": "mining.getjob", "params": []}));
     let big_job = client.recv();
     assert_eq!(big_job["result"]["payout_count"], 128);
 
-    client.send(json!({"id": 10, "method": "p2pool.set_payouts", "params": [[]]}));
+    client.send(json!({"id": 15, "method": "p2pool.set_payouts", "params": [[]]}));
     let empty = client.recv();
     assert_eq!(empty["error"]["code"], ERR_INVALID_PARAMS);
     let too_many: Vec<Value> = (0..129).map(payout).collect();
-    client.send(json!({"id": 11, "method": "p2pool.set_payouts", "params": {"payouts": too_many}}));
+    client.send(json!({"id": 16, "method": "p2pool.set_payouts", "params": {"payouts": too_many}}));
     let too_many = client.recv();
     assert_eq!(too_many["error"]["code"], ERR_INVALID_PARAMS);
     // The previously installed 128-payout set is unchanged.
-    client.send(json!({"id": 12, "method": "p2pool.get_payouts", "params": []}));
+    client.send(json!({"id": 17, "method": "p2pool.get_payouts", "params": []}));
     assert_eq!(client.recv()["result"].as_array().unwrap().len(), 128);
 
     handle.shutdown().expect("shutdown");

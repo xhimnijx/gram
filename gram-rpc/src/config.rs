@@ -27,8 +27,10 @@ pub const DEFAULT_MAX_SUBMIT_BLOCK_BYTES: usize = 16 * 1024 * 1024;
 pub const HARD_MAX_SUBMIT_BLOCK_BYTES: usize = 16 * 1024 * 1024;
 /// `sendrawtransaction` carries a canonical transaction with a proof. The
 /// default 64 KiB limit intentionally does not apply; this separate, bounded
-/// limit does.
-pub const DEFAULT_MAX_SEND_RAW_TRANSACTION_BYTES: usize = 2 * 1024 * 1024;
+/// limit (and hard ceiling) does.
+pub const DEFAULT_MAX_SEND_RAW_TRANSACTION_BYTES: usize = 1024 * 1024;
+/// Hard ceiling for `sendrawtransaction`; configuration cannot raise this.
+pub const HARD_MAX_SEND_RAW_TRANSACTION_BYTES: usize = 1024 * 1024;
 /// Default header block (request line + headers) limit.
 pub const DEFAULT_MAX_HEADER_BYTES: usize = 16 * 1024;
 /// Default request-line limit.
@@ -127,6 +129,7 @@ pub enum ConfigError {
     InvalidLimit(&'static str),
     InvalidTimeout(&'static str),
     InvalidPayouts(String),
+    InvalidAllowedHost(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -152,6 +155,10 @@ impl fmt::Display for ConfigError {
             Self::InvalidLimit(name) => write!(f, "invalid limit: {name}"),
             Self::InvalidTimeout(name) => write!(f, "invalid timeout: {name}"),
             Self::InvalidPayouts(reason) => write!(f, "invalid payout configuration: {reason}"),
+            Self::InvalidAllowedHost(entry) => write!(
+                f,
+                "invalid allowed_hosts entry (expected host or host:port): {entry}"
+            ),
         }
     }
 }
@@ -189,6 +196,10 @@ pub struct RpcConfig {
     pub bind_addr: SocketAddr,
     pub allow_non_loopback: bool,
     pub bearer_token: Option<Arc<BearerToken>>,
+    /// Extra hostnames (optionally `host:port`) accepted in the HTTP `Host`
+    /// header. Loopback binds always also allow `localhost`, `127.0.0.1` and
+    /// `[::1]`; non-loopback binds allow only the bind IP and this list.
+    pub allowed_hosts: Vec<String>,
     /// Hard limit for ordinary methods (getblock, getblocktemplate, ...).
     pub max_body_bytes: usize,
     /// Limit/cap for `submitblock`; cannot exceed `HARD_MAX_SUBMIT_BLOCK_BYTES`.
@@ -214,6 +225,7 @@ impl Default for RpcConfig {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 8545)),
             allow_non_loopback: false,
             bearer_token: None,
+            allowed_hosts: Vec::new(),
             max_body_bytes: DEFAULT_HTTP_BODY_BYTES,
             max_submit_block_bytes: DEFAULT_MAX_SUBMIT_BLOCK_BYTES,
             max_send_raw_transaction_bytes: DEFAULT_MAX_SEND_RAW_TRANSACTION_BYTES,
@@ -244,6 +256,11 @@ impl RpcConfig {
     /// Validate limits and bind policy. Called by [`crate::http::RpcServer::bind`].
     pub fn validate(&self) -> Result<(), ConfigError> {
         validate_bind_policy(self.bind_addr, self.allow_non_loopback, self.bearer_token.as_ref())?;
+        for entry in &self.allowed_hosts {
+            if entry.trim() != entry || parse_host_port(entry).is_none() {
+                return Err(ConfigError::InvalidAllowedHost(entry.chars().take(80).collect()));
+            }
+        }
         if self.max_body_bytes == 0 || self.max_body_bytes > HARD_MAX_SUBMIT_BLOCK_BYTES {
             return Err(ConfigError::InvalidLimit("max_body_bytes"));
         }
@@ -253,7 +270,7 @@ impl RpcConfig {
             return Err(ConfigError::InvalidLimit("max_submit_block_bytes"));
         }
         if self.max_send_raw_transaction_bytes == 0
-            || self.max_send_raw_transaction_bytes > HARD_MAX_SUBMIT_BLOCK_BYTES
+            || self.max_send_raw_transaction_bytes > HARD_MAX_SEND_RAW_TRANSACTION_BYTES
         {
             return Err(ConfigError::InvalidLimit("max_send_raw_transaction_bytes"));
         }
@@ -416,4 +433,125 @@ pub fn validate_payouts(payouts: &[CoinbaseOutputV1]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Parse an HTTP host authority (`host`, `host:port`, `[v6]` or `[v6]:port`)
+/// into (lower-case host, optional port). Rejects userinfo, paths, whitespace
+/// and malformed brackets/ports so a hostile `Host`/`Referer` cannot smuggle a
+/// different hostname.
+pub(crate) fn parse_host_port(value: &str) -> Option<(String, Option<u16>)> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 255 {
+        return None;
+    }
+    if value.bytes().any(|byte| {
+        byte.is_ascii_whitespace()
+            || matches!(byte, b'/' | b'\\' | b'@' | b',' | b'?' | b'#' | b';')
+    }) {
+        return None;
+    }
+    if let Some(rest) = value.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let host = &rest[..close];
+        if host.is_empty() || host.contains('[') || host.contains(']') {
+            return None;
+        }
+        let after = &rest[close + 1..];
+        let port = if after.is_empty() {
+            None
+        } else {
+            let text = after.strip_prefix(':')?;
+            if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            Some(text.parse::<u16>().ok()?)
+        };
+        return Some((format!("[{}]", host.to_ascii_lowercase()), port));
+    }
+    if value.contains('[') || value.contains(']') {
+        return None;
+    }
+    if let Some((host, port)) = value.rsplit_once(':') {
+        // Unbracketed IPv6 is not a valid authority and ambiguous with a port.
+        if host.contains(':') || host.is_empty() {
+            return None;
+        }
+        if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        return Some((host.to_ascii_lowercase(), Some(port.parse::<u16>().ok()?)));
+    }
+    if value.contains(':') {
+        return None;
+    }
+    Some((value.to_ascii_lowercase(), None))
+}
+
+fn host_entry_allows(
+    entry: &(String, Option<u16>),
+    host: &(String, Option<u16>),
+    bound_port: u16,
+) -> bool {
+    if entry.0 != host.0 {
+        return false;
+    }
+    match (entry.1, host.1) {
+        (Some(expected), Some(actual)) => expected == actual,
+        (Some(_), None) => false,
+        (None, Some(actual)) => actual == bound_port,
+        (None, None) => true,
+    }
+}
+
+fn host_entries(config: &RpcConfig) -> Vec<(String, Option<u16>)> {
+    let mut entries = Vec::new();
+    for entry in &config.allowed_hosts {
+        if let Some(parsed) = parse_host_port(entry) {
+            entries.push(parsed);
+        }
+    }
+    let bind_ip = config.bind_addr.ip();
+    if bind_ip.is_loopback() {
+        entries.push(("localhost".into(), None));
+        entries.push(("127.0.0.1".into(), None));
+        entries.push(("[::1]".into(), None));
+    }
+    let bind_host = match bind_ip {
+        std::net::IpAddr::V4(ip) => ip.to_string(),
+        std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+    };
+    entries.push((bind_host.to_ascii_lowercase(), None));
+    entries
+}
+
+/// Strict `Host` header allowlist check. The socket's actual bound port is
+/// stored in `config.bind_addr` by `RpcServer::bind` (including for port 0).
+pub fn host_header_allowed(config: &RpcConfig, value: &str) -> bool {
+    let Some(host) = parse_host_port(value) else {
+        return false;
+    };
+    let bound_port = config.bind_addr.port();
+    host_entries(config)
+        .iter()
+        .any(|entry| host_entry_allows(entry, &host, bound_port))
+}
+
+/// A `Referer` is accepted only when it is an absolute http(s) URL whose
+/// authority host is in the exact same allowlist as `Host` (no userinfo).
+pub fn referer_allowed(config: &RpcConfig, value: &str) -> bool {
+    let value = value.trim();
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return false;
+    }
+    host_header_allowed(config, authority)
 }

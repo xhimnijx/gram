@@ -21,6 +21,7 @@ members = [
     "gram-mempool",
     "gram-net",
     "gram-node",
+    "gram-node-v1",
     "gram-cli",
     "gram-pow",
     "gram-storage",

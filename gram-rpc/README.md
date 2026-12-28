@@ -23,15 +23,28 @@ HTTP authentication is checked before any request body is read and compares the
 presented token with `subtle::ConstantTimeEq`. Missing/wrong tokens get HTTP 401 with
 `WWW-Authenticate: Bearer realm="gram-rpc"` and JSON-RPC code `-32001`. Stratum checks the
 configured token via `mining.authorize`'s password (constant-time); until authorized,
-`mining.getjob`, `mining.submit` and `p2p.set_payouts` return `-32001`.
+**every method except `mining.authorize`** (including `mining.subscribe`,
+`mining.getjob`, `mining.submit`, `p2pool.get_payouts` and `p2pool.set_payouts`) returns
+`-32001`.
+
+## HTTP Host / Origin / Referer (DNS-rebinding defence)
+
+`Host` is a strict allowlist checked after binding (with the actual port, including for
+port 0): a loopback bind allows `localhost`, `127.0.0.1` and `[::1]` plus the bind IP;
+a non-loopback bind allows only the bind IP plus `RpcConfig::allowed_hosts`. A port is
+optional in `Host`; when present it must match the bound port (or the explicit
+`host:port` allowed-host entry). Invalid or unlisted Host -> HTTP 403 (missing Host on
+HTTP/1.1 -> 400). Any `Origin` header is rejected with 403. A `Referer`, when present,
+must be an absolute http(s) URL whose host authority passes the same exact allowlist;
+otherwise 403. These checks run before authentication and before any body is read.
 
 ## HTTP limits
 
 | Limit | Default | Notes |
 |---|---|---|
-| ordinary JSON-RPC body | 64 KiB | hard per-request check after parsing method |
+| ordinary JSON-RPC body | 64 KiB | over-limit bodies are rejected 413 before reading past the first 8 KiB method sniff |
 | `submitblock` body | 16 MiB | hard ceiling; config cannot raise it |
-| `sendrawtransaction` body | 2 MiB | a proof-bearing transaction is >500 KiB |
+| `sendrawtransaction` body | 1 MiB | hard ceiling; a proof-bearing transaction is >500 KiB |
 | request line / headers | 8 KiB / 16 KiB | max 100 headers |
 | socket read/write timeout | 5 s / 5 s | partial-request deadlines are checked between reads |
 | request / keep-alive deadline | 20 s / 2 s | keep-alive supported with a request cap |
@@ -42,7 +55,12 @@ configured token via `mining.authorize`'s password (constant-time); until author
 HTTP requires `POST /` or `POST /rpc`, `Content-Type: application/json`, an exact
 `Content-Length`, and a `Host` header on HTTP/1.1. Chunked/Transfer-Encoding, duplicate
 sensitive headers, obs-fold, malformed request lines and unsupported versions are
-rejected. Unsupported methods get 405/501, not a parser attempt. Oversize is 413.
+rejected. Unsupported methods get 405/501, not a parser attempt. Oversize is 413. Header
+reads are capped at `max_header_bytes + 4`; a terminator found past the limit is
+rejected 431 immediately. Request bodies are read directly into the body vector with no
+second full-body copy; bodies over the 64 KiB ordinary limit are accepted only when the
+first <=8 KiB expose `"method":"submitblock"` (<=16 MiB) or
+`"method":"sendrawtransaction"` (<=1 MiB).
 
 JSON-RPC requests must be objects with `"jsonrpc":"2.0"`, a non-empty string `method`,
 `params` as array or object when present, and `id` as string/integer/null. Batches are
@@ -112,8 +130,11 @@ is the raw 32-byte wire encoding.
   non-canonical words) are `-32602`.
 - `submitblock` — `[block_hex]` or `{"block"}`. `BlockBody` decode then the backend's
   **strict** storage connect (PoW + STARK + state/coinbase/supply checks), mempool
-  reconciliation and compact relay. Result: `{accepted:true, block_id, height, state_root,
-  cumulative_work, compact_relay}`. Invalid/duplicate blocks are `-32012`.
+  reconciliation and compact relay. Result: `{accepted:true, status:
+  connected|reorged|side_chain|orphan, reorged:bool, block_id, height, state_root,
+  cumulative_work, compact_relay}`. A non-tip valid side/orphan block is stored and
+  reported, never an InvalidBlock ban; a strictly heavier fork is a journaled reorg.
+  Consensus/PoW/STARK failures are `-32012`.
 
 Both object and positional parameters are accepted where shown; unknown object keys and
 extra positional arguments are rejected. Block selectors are a 128-hex block id
@@ -148,9 +169,12 @@ expires_at, payout_count, clean_jobs]`.
   by the job. Rejections: unknown/superseded/expired job or changed tip -> `-32021`
   (`"stale share"`, data.reason `"stale"`); frozen `pow_tag > share_target` -> `-32022`
   (`"invalid share"`, data.reason `"low_difficulty"`, share_target/pow_tag); a share that
-  meets the network target but fails strict block validation -> `-32023`. Otherwise the
-  result has `accepted`, `network_target_met`, `share_target_met`, `payout_count` and
-  optionally the connected block.
+  meets the network target but fails strict block validation -> `-32023`. A replay of an
+  already-submitted `(job_id, nonce)` (whether the first attempt was accepted or
+  low-difficulty) -> `-32024` with data.reason `"duplicate"`; it is rejected before
+  Argon2 and never increments `accepted_shares`. Otherwise the result has `accepted`,
+  `network_target_met`, `share_target_met`, `payout_count` and optionally the connected
+  block. The per-job submitted-nonce set is bounded at 65,536 entries.
 - `mining.suggest_difficulty` — accepted/ignored, result true.
 - `p2pool.get_payouts` — current payout array.
 - `p2pool.set_payouts` (alias `mining.set_payouts`) — `[[payouts...]]`,
@@ -182,15 +206,18 @@ new job; old ids are rejected.
   proxy support. The three-zone WebSocket light-wallet feed from the older Stage 0 spec
   is not part of this crate; privacy sync is the bounded request/response
   `getstrippedblock`/`getstrippedblockrange` surface.
-- `sendrawtransaction` proof verification in `NodeV1` is synchronous under the node's
-  storage/mempool locks (no bounded proof-worker pool yet); this blocks other
-  storage-touching RPC calls during a proof but never skips verification.
+- `sendrawtransaction` proof verification in `NodeV1` is split into three sections: a
+  brief storage+mempool admission/prefilter, lock-free `RealMempoolVerifierV1`
+  verification under a bounded 4-permit gate, then mempool finalisation. Other
+  storage-touching RPCs (e.g. `getblockchaininfo`) proceed during a proof.
 - The node's `getmempoolinfo` aggregate fee fields are zero because the V1 mempool does
   not expose an accepted-tx iterator; `known_txids` in NodeV1 is a bounded seen cache.
 - Header-only IBD headers are validated by gram-net and checked by `accept_header`, but
   storage has no header-only persistence API yet; validated full blocks are durable.
-- No multi-node **real Plonky3 proof** E2E test: loopback tests use `MockBackend` for RPC
-  framing and a two-node real gram-net loopback test with coinbase-only blocks over
-  `SkipPow` test storage. Real STARK verification is exercised through
-  `gram-storage::connect_block`/`RealProofV1Verifier` in production open; a full
-  prover-to-two-node transfer test is still missing.
+  P2pNode startup hydrates its HeaderChain from all canonical storage headers.
+- Real-proof E2E: see `gram-node-v1/tests/e2e_real_proof.rs` (three live loopback nodes
+  Archive/Proofs/Consensus, real ML-KEM+AES P2P, real `ProofV1` via
+  `RealSpendProverV1`, Dandelion, compact relay, two-block heavier-fork reorg with
+  mempool resurrection, and fresh 25-word wallet restore from Proofs' stripped RPC
+  range). The 106 setup blocks use SkipPow test storage; STARK proving/verification is
+  real.

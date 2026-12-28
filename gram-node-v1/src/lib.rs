@@ -1,39 +1,50 @@
+#![forbid(unsafe_code)]
 #![allow(dead_code)]
 
 //! Phase V1-5 `NodeV1`: durable `pool_v1` storage + mempool + P2P + RPC + Stratum.
 //!
-//! This module is compiled by the auto-discovered `gram-node-v1` binary and by
-//! integration tests through `#[path = "../src/v1_node.rs"]`; `gram-node/src/lib.rs`
-//! is intentionally untouched. Nothing here is a consensus authority of its own:
+//! This crate is the standalone V1 node composition package. Legacy
+//! `gram-node/src/lib.rs` (Phase 4 BFT) is intentionally untouched and is not a
+//! dependency here: this crate's normal dependency closure is pure V1
+//! (`gram-storage`, `gram-mempool`, `gram-net`, `gram-rpc`, `gram-pow`,
+//! `gram-circuit-v1`, `gram-types`). Nothing here is a consensus authority of its own:
 //! blocks are connected by `gram-storage` in its strict mode (PoW + STARK +
 //! state/coinbase/supply rules), transactions are verified by
 //! `gram_mempool::pool_v1::RealMempoolVerifierV1` (which calls the frozen
 //! `gram_circuit_v1::verify_spend_v1`), and RPC is only a bounded typed view.
 //!
 //! Integration honesty:
-//! * Proof verification on `sendrawtransaction` is synchronous under the node's
-//!   storage/mempool locks. This is a vertical slice, not the final proof-worker
-//!   pool; a slow proof blocks other storage-touching RPC calls but never
-//!   bypasses verification.
+//! * `sendrawtransaction` proof verification is split into three sections: a
+//!   brief storage+mempool admission/prefilter, lock-free
+//!   `RealMempoolVerifierV1` verification under a bounded 4-permit gate, then
+//!   mempool finalisation. A slow proof never holds the storage/mempool locks
+//!   and never bypasses verification.
 //! * `getpeerinfo` never reads or emits Dandelion stem ownership: the net crate
 //!   does not expose it and `PeerView::stem_owner` is always `false`.
-//! * Header-only IBD headers are validated by gram-net's `HeaderChain`, but the
-//!   current storage API has no header-only persistence call. `accept_header`
-//!   therefore checks the header/id/chain binding and leaves durable header-only
-//!   indexing to a future storage API; full blocks (the only validated tips)
-//!   are persisted atomically through `connect_block`.
+//! * Header-only IBD headers are validated by gram-net's `HeaderChain`. P2pNode
+//!   startup hydrates that chain from all canonical storage headers
+//!   (`NetHost::canonical_headers` / `header_by_id`). Storage still has no
+//!   header-only persistence API, so `accept_header` only checks the
+//!   header/id/chain binding; validated full blocks (and compact reassemblies)
+//!   are persisted atomically through connect/store paths.
 //! * The mempool trait exposes no iterator over accepted txids/fees; NodeV1
 //!   keeps a bounded local `seen_txids` advertisement cache (rebuilt by
 //!   admissions) and reports zero aggregate fee statistics.
+//! * Non-tip blocks with a known parent are stored and, if strictly better work,
+//!   attached through a journaled storage reorg with mempool disconnect /
+//!   orphan / resurrect / reconcile. Unknown-parent blocks are stored as
+//!   orphans; neither is treated as an InvalidBlock ban. Only actual
+//!   consensus/PoW/STARK failures return Err to gram-net.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use gram_mempool::pool_v1::{
     Admission as V1Admission, Clock as MempoolClock, Mempool as PoolMempool,
     MempoolConfig as PoolMempoolConfig, MempoolError as PoolMempoolError,
+    RealMempoolVerifierV1, VerifyJob,
 };
 use gram_mempool::RateKey;
 use gram_net::{
@@ -47,15 +58,16 @@ use gram_pow::{
 use gram_rpc::backend::{
     AnchorRootEntry, AnchorRootsData, BlockData, BlockSelector, BlockchainInfo, BlockTemplateData,
     CommitmentPathData, MempoolStats, PeerDirection, PeerView, PruneInfo, PruneKind, RpcBackend,
-    SendRawTxResult, StrippedRangeData, SubmitBlockResult, SupplyData, TipData, TxRelayPath,
-    TxStatus,
+    SendRawTxResult, StrippedRangeData, SubmitBlockResult, SubmitBlockStatus, SupplyData, TipData,
+    TxRelayPath, TxStatus,
 };
 use gram_rpc::{
     RpcClock, RpcConfig, RpcError, RpcServer, RpcServerHandle, StratumConfig, StratumServer,
     StratumServerHandle,
 };
 use gram_storage::{
-    BlockBody, BlockTemplate, PruneMode, Storage, StorageError, TxKind, ValidationMode,
+    BlockBody, BlockTemplate, BlockTransaction, PruneMode, Storage, StorageError, TxKind,
+    ValidationMode,
 };
 
 /// The node server's RPC address defaults to loopback; Stratum is optional.
@@ -278,6 +290,48 @@ impl gram_net::Clock for NetClockBridge {
 }
 
 const SEEN_TXID_CAP: usize = 4096;
+/// Bounded proof-verification concurrency (2..=4). Verification runs without
+/// holding the storage, mempool or admission-queue locks.
+const MAX_CONCURRENT_PROOF_VERIFICATIONS: usize = 4;
+
+/// Small condvar semaphore (std only) for proof verification permits.
+struct ProofGate {
+    permits: Mutex<usize>,
+    ready: Condvar,
+}
+
+impl ProofGate {
+    fn new() -> Self {
+        Self {
+            permits: Mutex::new(MAX_CONCURRENT_PROOF_VERIFICATIONS),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> ProofPermit<'_> {
+        let mut permits = lock(&self.permits);
+        while *permits == 0 {
+            permits = self
+                .ready
+                .wait(permits)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        *permits -= 1;
+        ProofPermit { gate: self }
+    }
+}
+
+struct ProofPermit<'a> {
+    gate: &'a ProofGate,
+}
+
+impl Drop for ProofPermit<'_> {
+    fn drop(&mut self) {
+        let mut permits = lock(&self.gate.permits);
+        *permits = (*permits + 1).min(MAX_CONCURRENT_PROOF_VERIFICATIONS);
+        self.gate.ready.notify_one();
+    }
+}
 
 struct NodeInner {
     clock: Arc<dyn RpcClock>,
@@ -286,6 +340,11 @@ struct NodeInner {
     p2p: Mutex<Option<P2pHandle>>,
     seen_txids: Mutex<VecDeque<[u8; 64]>>,
     chain_name: String,
+    /// Serializes the brief `submit` + `next_job` critical section only; it is
+    /// released before expensive Plonky3 verification so other admissions and
+    /// all read RPCs progress concurrently.
+    admission_queue: Mutex<()>,
+    proof_gate: ProofGate,
 }
 
 impl NodeInner {
@@ -382,6 +441,43 @@ fn mempool_error(error: PoolMempoolError) -> RpcError {
     }
 }
 
+/// Walk two persisted header chains (canonical tip and a stored candidate tip)
+/// back to their common ancestor. Unknown/pruned ancestors yield `None`.
+fn find_common_ancestor(storage: &Storage, left: [u8; 64], right: [u8; 64]) -> Option<[u8; 64]> {
+    let mut left_header = storage.header_by_id(&left).ok().flatten()?;
+    let mut right_header = storage.header_by_id(&right).ok().flatten()?;
+    loop {
+        let left_id = left_header.block_id();
+        let right_id = right_header.block_id();
+        if left_id == right_id {
+            return Some(left_id);
+        }
+        if left_header.height > right_header.height {
+            left_header = storage
+                .header_by_id(&left_header.parent_block_id)
+                .ok()
+                .flatten()?;
+        } else if right_header.height > left_header.height {
+            right_header = storage
+                .header_by_id(&right_header.parent_block_id)
+                .ok()
+                .flatten()?;
+        } else {
+            if left_header.height == 0 {
+                return None;
+            }
+            left_header = storage
+                .header_by_id(&left_header.parent_block_id)
+                .ok()
+                .flatten()?;
+            right_header = storage
+                .header_by_id(&right_header.parent_block_id)
+                .ok()
+                .flatten()?;
+        }
+    }
+}
+
 fn push_height(heights: &mut Vec<u64>, height: u64) {
     if !heights.contains(&height) {
         heights.push(height);
@@ -460,32 +556,68 @@ impl NodeV1Backend {
                 "transaction id does not match the supplied canonical record",
             ));
         }
-        let storage = lock(&self.inner.storage);
-        let mut mempool = lock(&self.inner.mempool);
-        if mempool.get_accepted(&txid).is_some() {
+        // Section 1 (brief): lock storage + mempool, run admission/prefilter and
+        // pull this txid's proof job. All three locks are dropped before the
+        // expensive verifier runs.
+        let (admission, job): (V1Admission, Option<VerifyJob>) = {
+            let _queue_guard = lock(&self.inner.admission_queue);
+            let storage = lock(&self.inner.storage);
+            let mut mempool = lock(&self.inner.mempool);
+            if mempool.get_accepted(&txid).is_some() {
+                drop(mempool);
+                drop(storage);
+                drop(_queue_guard);
+                self.inner.remember_txid(txid);
+                return Ok(V1Admission::Duplicate { txid });
+            }
+            let clock = MempoolClockAdapter {
+                inner: self.inner.clock.clone(),
+            };
+            let admission = mempool
+                .submit(tx, &*storage, RateKey::anonymous(), &clock)
+                .map_err(mempool_error)?;
+            let job = match &admission {
+                V1Admission::Queued { .. } => {
+                    // NodeV1 serializes submit+next_job with admission_queue, so
+                    // this job is ours; every other admission is either already
+                    // InFlight (not queued) or blocked on admission_queue.
+                    mempool.next_job().filter(|candidate| candidate.txid == txid)
+                }
+                _ => None,
+            };
+            (admission, job)
+        };
+
+        // Section 2 (no storage/mempool guards): run the real frozen-circuit
+        // verifier under a bounded permit.
+        if let V1Admission::Queued { .. } = &admission {
+            let Some(job) = job else {
+                return Err(RpcError::internal(
+                    "proof job disappeared between admission and verification",
+                ));
+            };
+            let verified = {
+                let _permit = self.inner.proof_gate.acquire();
+                RealMempoolVerifierV1.verify(&job.statement, &job.proof)
+            };
+            // Section 3: reacquire storage + mempool only to commit the result.
+            let storage = lock(&self.inner.storage);
+            let mut mempool = lock(&self.inner.mempool);
+            let outcome = mempool.finish_job(&txid, verified, &*storage);
             drop(mempool);
             drop(storage);
-            self.inner.remember_txid(txid);
-            return Ok(V1Admission::Duplicate { txid });
+            return match outcome {
+                Ok(admission) => {
+                    self.inner.remember_txid(txid);
+                    Ok(admission)
+                }
+                Err(error) => Err(mempool_error(error)),
+            };
         }
-        let clock = MempoolClockAdapter {
-            inner: self.inner.clock.clone(),
-        };
-        let outcome = mempool.submit_and_verify_real(
-            tx,
-            &*storage,
-            RateKey::anonymous(),
-            &clock,
-        );
-        drop(mempool);
-        drop(storage);
-        match outcome {
-            Ok(admission) => {
-                self.inner.remember_txid(txid);
-                Ok(admission)
-            }
-            Err(error) => Err(mempool_error(error)),
-        }
+
+        // Cached exact receipt (Accepted) or duplicate: already fully admitted.
+        self.inner.remember_txid(txid);
+        Ok(admission)
     }
 
     fn relay_transaction(&self, txid: [u8; 64], record: Vec<u8>) -> TxRelayPath {
@@ -516,31 +648,172 @@ impl NodeV1Backend {
     /// from inside `NetHost::accept_block` can deadlock on net's internal
     /// locks. Net-originated blocks are relayed from `on_event` on a fresh
     /// thread instead.
+    fn note_p2p_header(&self, header: &Header) {
+        if let Some(handle) = lock(&self.inner.p2p).as_ref() {
+            let _ = handle.note_local_header(header);
+        }
+    }
+
     fn connect_block_local(&self, raw: &[u8], relay: bool) -> Result<SubmitBlockResult, RpcError> {
         let body = BlockBody::decode(raw)
             .map_err(|error| RpcError::rejected(format!("invalid block encoding: {error}")))?;
         if body.header.height == 0 {
             return Err(RpcError::rejected("genesis block cannot be submitted"));
         }
+        let block_id = body.header.block_id();
         let mut storage = lock(&self.inner.storage);
-        let outcome = storage.connect_block(&body).map_err(connect_error)?;
-        {
-            let mut mempool = lock(&self.inner.mempool);
-            let _ = mempool.reconcile(&*storage);
+        let tip = storage.tip().map_err(storage_internal)?;
+        // Canonical duplicates are benign on the P2P host (handled there) but
+        // RPC submitblock reports them as rejected, never as a side chain.
+        if body.header.height <= tip.height {
+            if let Some(canonical) = storage
+                .block_id_at_height(body.header.height)
+                .map_err(storage_internal)?
+            {
+                if canonical == block_id {
+                    return Err(RpcError::rejected("block is already canonical"));
+                }
+            }
         }
-        drop(storage);
-        let compact_relay = if relay {
-            self.relay_compact(raw, body.header.nonce)
-        } else {
-            false
+        let parent_known = storage
+            .header_by_id(&body.header.parent_block_id)
+            .map_err(storage_internal)?
+            .is_some();
+
+        // Case 1: extends the current canonical tip.
+        if parent_known
+            && body.header.parent_block_id == tip.block_id
+            && body.header.height == tip.height.saturating_add(1)
+        {
+            let outcome = storage.connect_block(&body).map_err(connect_error)?;
+            {
+                let mut mempool = lock(&self.inner.mempool);
+                let _ = mempool.reconcile(&*storage);
+            }
+            drop(storage);
+            self.note_p2p_header(&body.header);
+            let compact_relay = if relay {
+                self.relay_compact(raw, body.header.nonce)
+            } else {
+                false
+            };
+            return Ok(SubmitBlockResult {
+                block_id: outcome.block_id,
+                height: outcome.height,
+                state_root: outcome.state_root,
+                cumulative_work: outcome.cumulative_work,
+                compact_relay,
+                status: SubmitBlockStatus::Connected,
+            });
+        }
+
+        // Case 2: unknown parent. Static/PoW/proof validation and persistence
+        // only; the parent is unknown so this is an orphan, not an invalid block.
+        if !parent_known {
+            let stored = storage.store_block(&body).map_err(connect_error)?;
+            drop(storage);
+            self.note_p2p_header(&body.header);
+            return Ok(SubmitBlockResult {
+                block_id: stored,
+                height: body.header.height,
+                state_root: body.header.state_root,
+                cumulative_work: [0u8; 32],
+                compact_relay: false,
+                status: SubmitBlockStatus::Orphan,
+            });
+        }
+
+        // Case 3: a non-tip block with a known parent. Persist/validate the
+        // candidate, then attempt a strictly-better-work journaled reorg.
+        let stored = storage.store_block(&body).map_err(connect_error)?;
+        let Some(common) = find_common_ancestor(&storage, tip.block_id, stored) else {
+            drop(storage);
+            self.note_p2p_header(&body.header);
+            return Ok(SubmitBlockResult {
+                block_id: stored,
+                height: body.header.height,
+                state_root: body.header.state_root,
+                cumulative_work: [0u8; 32],
+                compact_relay: false,
+                status: SubmitBlockStatus::Orphan,
+            });
         };
-        Ok(SubmitBlockResult {
-            block_id: outcome.block_id,
-            height: outcome.height,
-            state_root: outcome.state_root,
-            cumulative_work: outcome.cumulative_work,
-            compact_relay,
-        })
+        // Capture the old canonical branch transactions for orphan/resurrection
+        // before the journal is created (bodies remain available by ID).
+        let mut disconnected: Vec<([u8; 64], Vec<BlockTransaction>)> = Vec::new();
+        let mut cursor = tip.block_id;
+        while cursor != common {
+            let Some(header) = storage.header_by_id(&cursor).map_err(storage_internal)? else {
+                break;
+            };
+            if let Ok(Some(old_body)) = storage.block_by_id(&cursor) {
+                disconnected.push((cursor, old_body.transactions));
+            }
+            if header.height == 0 {
+                break;
+            }
+            cursor = header.parent_block_id;
+        }
+        match storage.begin_reorg(common, stored) {
+            Ok(_journal) => match storage.resume_reorg() {
+                Ok(_outcome) => {
+                    {
+                        let mut mempool = lock(&self.inner.mempool);
+                        for (old_id, transactions) in &disconnected {
+                            let _ = mempool.on_block_disconnect(*old_id, transactions);
+                        }
+                        for (old_id, _) in &disconnected {
+                            let _ = mempool.resurrect_block(old_id, &*storage);
+                        }
+                        let _ = mempool.reconcile(&*storage);
+                    }
+                    let new_tip = storage.tip().map_err(storage_internal)?;
+                    drop(storage);
+                    self.note_p2p_header(&body.header);
+                    let compact_relay = if relay {
+                        self.relay_compact(raw, body.header.nonce)
+                    } else {
+                        false
+                    };
+                    return Ok(SubmitBlockResult {
+                        block_id: new_tip.block_id,
+                        height: new_tip.height,
+                        state_root: new_tip.state_root,
+                        cumulative_work: new_tip.cumulative_work,
+                        compact_relay,
+                        status: SubmitBlockStatus::Reorged,
+                    });
+                }
+                // resume_reorg re-validates every attached block's contextual
+                // rules and restores the honest original branch on failure.
+                Err(error) => return Err(connect_error(error)),
+            },
+            // A valid side-chain block that is not strictly better, or one whose
+            // branch cannot cross the prune floor, is stored and left queued for
+            // a future heavier fork. This is NOT a consensus/PoW/STARK failure.
+            Err(StorageError::InvalidInput(_))
+            | Err(StorageError::PrunedHistory)
+            | Err(StorageError::MissingBlock(_)) => {
+                drop(storage);
+                self.note_p2p_header(&body.header);
+                // Relay valid side-chain blocks too, so a later heavier fork can
+                // be assembled/attached by peers that did not receive it first.
+                let compact_relay = if relay {
+                    self.relay_compact(raw, body.header.nonce)
+                } else {
+                    false
+                };
+                Ok(SubmitBlockResult {
+                    block_id: stored,
+                    height: body.header.height,
+                    state_root: body.header.state_root,
+                    cumulative_work: [0u8; 32],
+                    compact_relay,
+                    status: SubmitBlockStatus::SideChain,
+                })
+            }
+            Err(error) => Err(connect_error(error)),
+        }
     }
 
     /// Spawn a short-lived thread that relays an already-connected block. Used
@@ -722,7 +995,8 @@ impl RpcBackend for NodeV1Backend {
         let body = storage
             .load_stripped_block(&block_id)
             .map_err(|error| read_error(&storage, error, "block not found"))?;
-        let proofs_present = body.transactions.iter().all(|tx| !tx.proof.is_empty());
+        // Pruning status is authoritative even for zero-transaction blocks.
+        let proofs_present = !storage.is_pruned(&block_id).map_err(storage_internal)?;
         let raw = if proofs_present { body.encode().ok() } else { None };
         Ok(Self::block_data_from_body(&storage, body, proofs_present, raw))
     }
@@ -1053,7 +1327,17 @@ impl NetHost for NodeV1Backend {
             }
         }
         match self.connect_block_local(block, false) {
-            Ok(_) => Ok(BlockAcceptance::Accepted),
+            Ok(result) => Ok(match result.status {
+                SubmitBlockStatus::Connected | SubmitBlockStatus::Reorged => {
+                    BlockAcceptance::Accepted
+                }
+                // Valid side-chain and unknown-parent orphan blocks are never
+                // InvalidBlock/ban candidates; keep them for a future heavier
+                // fork and let the header chain fetch the missing ancestry.
+                SubmitBlockStatus::SideChain | SubmitBlockStatus::Orphan => {
+                    BlockAcceptance::Queued
+                }
+            }),
             Err(error) => Err(format!("{}: {}", error.code, error.message)),
         }
     }
@@ -1084,6 +1368,33 @@ impl NetHost for NodeV1Backend {
         }
     }
 
+    fn canonical_headers(&self) -> Vec<HeaderBytes> {
+        let storage = lock(&self.inner.storage);
+        let Ok(tip) = storage.tip() else {
+            return Vec::new();
+        };
+        let mut headers = Vec::new();
+        for height in 0..=tip.height {
+            let Ok(Some(id)) = storage.block_id_at_height(height) else {
+                break;
+            };
+            let Ok(Some(header)) = storage.header_by_id(&id) else {
+                break;
+            };
+            headers.push(header.encode());
+        }
+        headers
+    }
+
+    fn header_by_id(&self, id: &[u8; 64]) -> Option<HeaderBytes> {
+        let storage = lock(&self.inner.storage);
+        storage
+            .header_by_id(id)
+            .ok()
+            .flatten()
+            .map(|header| header.encode())
+    }
+
     fn locator(&self) -> Vec<[u8; 64]> {
         self.locator()
     }
@@ -1098,16 +1409,17 @@ impl NetHost for NodeV1Backend {
         // persisted, logged or exposed through RPC beyond the redacted peer list.
         // Relaying on a separate thread (never synchronously from this host
         // callback) keeps gram-net's locks out of the call stack.
-        match event {
-            NetEvent::BlockAccepted {
-                block_id,
-                acceptance: BlockAcceptance::Accepted,
-                ..
-            }
-            | NetEvent::CompactBlockReassembled { block_id, .. } => {
-                self.spawn_block_relay(*block_id);
-            }
-            _ => {}
+        // Only a full block received from a peer is relayed once as a compact
+        // announcement. CompactBlockReassembled must NOT relay back: the sender
+        // of a compact already knows the block, and echoing every reassembly
+        // creates an unbounded compact ping-pong storm between peers.
+        if let NetEvent::BlockAccepted {
+            block_id,
+            acceptance: BlockAcceptance::Accepted,
+            ..
+        } = event
+        {
+            self.spawn_block_relay(*block_id);
         }
     }
 }
@@ -1211,6 +1523,8 @@ impl NodeV1 {
             p2p: Mutex::new(None),
             seen_txids: Mutex::new(VecDeque::new()),
             chain_name: config.chain_name.clone(),
+            admission_queue: Mutex::new(()),
+            proof_gate: ProofGate::new(),
         });
         Ok(Self {
             backend: Arc::new(NodeV1Backend { inner }),
@@ -1238,6 +1552,12 @@ impl NodeV1 {
                 Ok(handle) => handle,
                 Err(error) => return Err(NodeV1Error::Net(error)),
             };
+            // P2pNode::start already hydrates from canonical_headers(); call the
+            // public API explicitly so startup remains correct even if the
+            // automatic hook changes. It is idempotent for known headers.
+            if let Err(error) = handle.hydrate_from_host() {
+                return Err(NodeV1Error::Net(error));
+            }
             *lock(&self.backend.inner.p2p) = Some(handle);
         }
         let rpc_backend: Arc<dyn RpcBackend> = self.backend.clone();

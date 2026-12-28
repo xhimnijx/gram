@@ -20,8 +20,8 @@ use sha2::{Digest, Sha512};
 use crate::backend::{
     AnchorRootEntry, AnchorRootsData, BlockData, BlockSelector, BlockchainInfo, BlockTemplateData,
     CommitmentPathData, MempoolStats, PeerDirection, PeerView, PruneInfo, PruneKind, RpcBackend,
-    SendRawTxResult, StrippedRangeData, SubmitBlockResult, SupplyData, TipData, TxRelayPath,
-    TxStatus,
+    SendRawTxResult, StrippedRangeData, SubmitBlockResult, SubmitBlockStatus, SupplyData, TipData,
+    TxRelayPath, TxStatus,
 };
 use crate::error::RpcError;
 
@@ -561,6 +561,7 @@ impl RpcBackend for MockBackend {
                 .unwrap_or([0u8; 64]),
             cumulative_work: state.cumulative_work,
             compact_relay: true,
+            status: SubmitBlockStatus::Connected,
         };
         Ok(result)
     }

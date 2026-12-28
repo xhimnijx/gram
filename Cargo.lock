@@ -1282,14 +1282,27 @@ dependencies = [
  "gram-mempool",
  "gram-net",
  "gram-note",
- "gram-pow",
- "gram-rpc",
  "gram-state",
- "gram-storage",
  "gram-tx",
  "gram-types",
  "gram-wallet",
  "gram-zk-verifier",
+ "hex",
+]
+
+[[package]]
+name = "gram-node-v1"
+version = "0.1.0"
+dependencies = [
+ "gram-circuit-v1",
+ "gram-mempool",
+ "gram-net",
+ "gram-note",
+ "gram-pow",
+ "gram-rpc",
+ "gram-storage",
+ "gram-types",
+ "gram-wallet",
  "hex",
  "serde_json",
 ]

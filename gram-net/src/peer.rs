@@ -3,8 +3,9 @@
 //! A subnet group is IPv4 `/16` or IPv6 `/48`; IPv4-mapped IPv6 addresses use
 //! their IPv4 group so they cannot bypass diversity. Outbound selection allows
 //! at most two outbound peers per group and therefore aims for multiple groups;
-//! inbound admission caps a group at eight and can evict the lowest-scored
-//! inbound peer in that group. All score decay, ban expiry and cache staleness
+//! inbound admission caps a group at eight and can evict the highest-scored
+//! (worst) inbound peer in that group, newest on a tie, protecting honest
+//! peers. All score decay, ban expiry and cache staleness
 //! use the injected [`Clock`].
 
 use std::collections::{HashMap, VecDeque};
@@ -627,8 +628,9 @@ impl PeerBook {
         }
     }
 
-    /// Decide admission. Inbound group eviction chooses the lowest-scored
-    /// inbound peer in the same group (oldest connection on a tie).
+    /// Decide admission. Inbound group eviction chooses the highest-scored
+    /// (worst) inbound peer in the same group; among equal scores it evicts the
+    /// newest connection, never a low-score honest peer because of age alone.
     pub fn try_admit(
         &mut self,
         peer_id: PeerId,
@@ -673,7 +675,7 @@ impl PeerBook {
                 if in_group.len() >= self.max_inbound_per_group {
                     let victim = in_group
                         .into_iter()
-                        .min_by_key(|peer| (peer.score, peer.connected_ms))
+                        .max_by_key(|peer| (peer.score, peer.connected_ms))
                         .map(|peer| peer.peer_id);
                     if let Some(victim) = victim {
                         if victim != peer_id {
@@ -804,30 +806,33 @@ mod tests {
         );
         assert_eq!(book.outbound_groups(), 2);
 
-        // Inbound cap per /16 is 8; the lowest score in that group is evicted.
+        // Inbound cap per /16 is 8; the worst/newest score in that group is
+        // evicted. One honest score-0 peer must survive seven score-95 peers.
         let mut inbound = PeerBook::new(128, 11, 117);
         let mut ids = Vec::new();
         for i in 0..8u8 {
             let peer_id = 100 + u64::from(i);
+            let score = if i == 0 { 0 } else { 95 };
             assert_eq!(
                 inbound.try_admit(
                     peer_id,
                     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(7, 7, i, 1)), 1),
                     PeerDirection::Inbound,
-                    50 - i as i64,
+                    score,
                     10 + u64::from(i)
                 ),
                 Admission::Accepted
             );
             ids.push(peer_id);
         }
-        let victim = ids[7]; // score 43, lowest in group
+        let victim = ids[7]; // newest of the score-95 peers, not honest ids[0]
+        assert_eq!(inbound.peer(ids[0]).unwrap().score, 0);
         assert_eq!(
             inbound.try_admit(
                 999,
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::new(7, 7, 99, 1)), 1),
                 PeerDirection::Inbound,
-                1,
+                0,
                 100
             ),
             Admission::Evict(victim)
@@ -838,7 +843,7 @@ mod tests {
                 999,
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::new(7, 7, 99, 1)), 1),
                 PeerDirection::Inbound,
-                1,
+                0,
                 100
             ),
             Admission::Accepted

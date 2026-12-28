@@ -17,6 +17,7 @@
 //! network target is submitted as a block. This module never reimplements
 //! proof-of-work.
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -45,8 +46,12 @@ pub const ERR_LOW_DIFFICULTY: i64 = -32022;
 /// Error code for a share that met the network target but failed block
 /// validation/connection.
 pub const ERR_BLOCK_REJECTED: i64 = -32023;
+/// Error code for a replayed `(job_id, nonce)` share.
+pub const ERR_DUPLICATE_SHARE: i64 = -32024;
 
 const READ_CHUNK: usize = 4096;
+/// Per-job nonce-replay table cap; a fresh job starts empty.
+pub const MAX_SUBMITTED_NONCES: usize = 65_536;
 
 #[derive(Clone)]
 struct StratumJob {
@@ -54,6 +59,10 @@ struct StratumJob {
     template: BlockTemplateData,
     share_target: U256Bytes,
     expires_at: u64,
+    /// Every nonce ever submitted for this job, including low-difficulty
+    /// rejects. This makes `(job_id, nonce)` acceptance-like idempotence: a
+    /// replay is rejected before Argon2 and never increments accepted_shares.
+    submitted_nonces: HashSet<u64>,
 }
 
 struct JobState {
@@ -593,6 +602,7 @@ fn ensure_job(
         template,
         share_target: derived_share_target,
         expires_at: now.saturating_add(config.job_max_age_secs),
+        submitted_nonces: HashSet::new(),
     };
     state.current = Some(job.clone());
     Ok(job)
@@ -670,6 +680,16 @@ fn handle_line(
     }
 
     let token_required = config.bearer_token.is_some();
+    // HIGH-6: when a token is configured, ONLY mining.authorize is reachable
+    // before authorization. subscribe, getjob, submit and both payout methods
+    // (and every unknown method) are rejected with -32001.
+    if token_required && !session.token_ok && method != "mining.authorize" {
+        return if id_present {
+            vec![stratum_error(id, &RpcError::unauthorized())]
+        } else {
+            Vec::new()
+        };
+    }
     let outcome: Result<MethodOutcome, RpcError> = match method.as_str() {
         "mining.subscribe" => {
             session.subscribed = true;
@@ -756,110 +776,132 @@ fn handle_line(
         "mining.submit" => {
             if !session.subscribed {
                 Err(RpcError::invalid_request("not subscribed"))
-            } else if token_required && !session.token_ok {
-                Err(RpcError::unauthorized())
             } else if !session.share_bucket.allow(now) {
                 Err(RpcError::rate_limited("share rate limit exceeded"))
             } else {
                 match parse_submit_params(params) {
                     Err(error) => Err(error),
                     Ok(submit) => {
-                        let current = shared.lock_jobs().current.clone();
-                        match current {
-                            None => Err(stale_error("no current job")),
-                            Some(job) => {
-                                if job.id != submit.job_id {
-                                    Err(stale_error("job is unknown or superseded"))
-                                } else if now > job.expires_at {
-                                    Err(stale_error("job has expired"))
-                                } else {
-                                    // The tip must still be the parent the job
-                                    // was built on, otherwise this share is
-                                    // stale even if the id was never replaced.
-                                    match backend.get_blockchain_info() {
-                                        Err(error) => Err(error),
-                                        Ok(info) => {
-                                            if info.tip.height.saturating_add(1)
-                                                != job.template.header.height
-                                                || info.tip.block_id
-                                                    != job.template.header.parent_block_id
-                                            {
-                                                Err(stale_error(
-                                                    "chain tip changed since the job was issued",
-                                                ))
-                                            } else {
-                                                let mut header = job.template.header.clone();
-                                                header.nonce = submit.nonce;
-                                                match header.pow_tag() {
-                                                    Err(error) => Err(RpcError::new(
-                                                        ERR_LOW_DIFFICULTY,
-                                                        format!("invalid share header: {error}"),
-                                                    )),
-                                                    Ok(pow_tag) => {
-                                                        if !meets_target(
-                                                            &pow_tag,
-                                                            &job.share_target,
+                        // Reserve `(job_id, nonce)` atomically under the job
+                        // lock before any Argon2 work. A replay is rejected
+                        // here and can never reach accepted_shares.
+                        let reserved: Result<StratumJob, RpcError> = {
+                            let mut state = shared.lock_jobs();
+                            match state.current.as_mut() {
+                                None => Err(stale_error("no current job")),
+                                Some(job) => {
+                                    if job.id != submit.job_id {
+                                        Err(stale_error("job is unknown or superseded"))
+                                    } else if now > job.expires_at {
+                                        Err(stale_error("job has expired"))
+                                    } else if job.submitted_nonces.contains(&submit.nonce) {
+                                        Err(RpcError::new(
+                                            ERR_DUPLICATE_SHARE,
+                                            "duplicate share: nonce already submitted for this job",
+                                        )
+                                        .with_data(json!({
+                                            "reason": "duplicate",
+                                            "job_id": submit.job_id,
+                                            "nonce": submit.nonce,
+                                        })))
+                                    } else if job.submitted_nonces.len() >= MAX_SUBMITTED_NONCES {
+                                        Err(RpcError::rate_limited(
+                                            "job nonce table limit exceeded",
+                                        ))
+                                    } else {
+                                        job.submitted_nonces.insert(submit.nonce);
+                                        Ok(job.clone())
+                                    }
+                                }
+                            }
+                        };
+                        match reserved {
+                            Err(error) => Err(error),
+                            // The tip must still be the parent the job was
+                            // built on, otherwise this share is stale even if
+                            // the id was never replaced.
+                            Ok(job) => match backend.get_blockchain_info() {
+                                Err(error) => Err(error),
+                                Ok(info) => {
+                                    if info.tip.height.saturating_add(1)
+                                        != job.template.header.height
+                                        || info.tip.block_id
+                                            != job.template.header.parent_block_id
+                                    {
+                                        Err(stale_error(
+                                            "chain tip changed since the job was issued",
+                                        ))
+                                    } else {
+                                        let mut header = job.template.header.clone();
+                                        header.nonce = submit.nonce;
+                                        match header.pow_tag() {
+                                            Err(error) => Err(RpcError::new(
+                                                ERR_LOW_DIFFICULTY,
+                                                format!("invalid share header: {error}"),
+                                            )),
+                                            Ok(pow_tag) => {
+                                                if !meets_target(
+                                                    &pow_tag,
+                                                    &job.share_target,
+                                                ) {
+                                                    Err(invalid_share_error(
+                                                        &pow_tag,
+                                                        &job.share_target,
+                                                    ))
+                                                } else {
+                                                    let network_met = meets_target(
+                                                        &pow_tag,
+                                                        &job.template.header.target,
+                                                    );
+                                                    let mut result = json!({
+                                                        "accepted": true,
+                                                        "job_id": job.id,
+                                                        "nonce": submit.nonce,
+                                                        "network_target_met": network_met,
+                                                        "share_target_met": true,
+                                                        "share_target": target_hex(&job.share_target),
+                                                        "payout_count": job.template.coinbase.outputs.len(),
+                                                    });
+                                                    if network_met {
+                                                        let raw = match patch_block_skeleton(
+                                                            &job.template.block_skeleton,
+                                                            submit.nonce,
+                                                            None,
                                                         ) {
-                                                            Err(invalid_share_error(
-                                                                &pow_tag,
-                                                                &job.share_target,
-                                                            ))
-                                                        } else {
-                                                            let network_met = meets_target(
-                                                                &pow_tag,
-                                                                &job.template.header.target,
-                                                            );
-                                                            let mut result = json!({
-                                                                "accepted": true,
-                                                                "job_id": job.id,
-                                                                "nonce": submit.nonce,
-                                                                "network_target_met": network_met,
-                                                                "share_target_met": true,
-                                                                "share_target": target_hex(&job.share_target),
-                                                                "payout_count": job.template.coinbase.outputs.len(),
-                                                            });
-                                                            if network_met {
-                                                                let raw = match patch_block_skeleton(
-                                                                    &job.template.block_skeleton,
-                                                                    submit.nonce,
-                                                                    None,
-                                                                ) {
-                                                                    Ok(raw) => raw,
-                                                                    Err(error) => {
-                                                                        return vec![stratum_error(
-                                                                            if id_present { id } else { Value::Null },
-                                                                            &error,
-                                                                        )];
-                                                                    }
-                                                                };
-                                                                match backend.submit_block(&raw) {
-                                                                    Ok(submitted) => {
-                                                                        shared.blocks_found.fetch_add(1, Ordering::SeqCst);
-                                                                        result["block"] =
-                                                                            format::submit_block_json(&submitted);
-                                                                    }
-                                                                    Err(error) => {
-                                                                        let data = error.data.clone().unwrap_or_else(|| json!({"code": error.code}));
-                                                                        return vec![stratum_error(
-                                                                            if id_present { id } else { Value::Null },
-                                                                            &RpcError::new(
-                                                                                ERR_BLOCK_REJECTED,
-                                                                                format!("block rejected on share submission: {}", error.message),
-                                                                            ).with_data(data),
-                                                                        )];
-                                                                    }
-                                                                }
+                                                            Ok(raw) => raw,
+                                                            Err(error) => {
+                                                                return vec![stratum_error(
+                                                                    if id_present { id } else { Value::Null },
+                                                                    &error,
+                                                                )];
                                                             }
-                                                            shared.accepted_shares.fetch_add(1, Ordering::SeqCst);
-                                                            ok(result)
+                                                        };
+                                                        match backend.submit_block(&raw) {
+                                                            Ok(submitted) => {
+                                                                shared.blocks_found.fetch_add(1, Ordering::SeqCst);
+                                                                result["block"] =
+                                                                    format::submit_block_json(&submitted);
+                                                            }
+                                                            Err(error) => {
+                                                                let data = error.data.clone().unwrap_or_else(|| json!({"code": error.code}));
+                                                                return vec![stratum_error(
+                                                                    if id_present { id } else { Value::Null },
+                                                                    &RpcError::new(
+                                                                        ERR_BLOCK_REJECTED,
+                                                                        format!("block rejected on share submission: {}", error.message),
+                                                                    ).with_data(data),
+                                                                )];
+                                                            }
                                                         }
                                                     }
+                                                    shared.accepted_shares.fetch_add(1, Ordering::SeqCst);
+                                                    ok(result)
                                                 }
                                             }
                                         }
                                     }
                                 }
-                            }
+                            },
                         }
                     }
                 }

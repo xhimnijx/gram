@@ -66,6 +66,7 @@ pub use node::{
     BlockAcceptance, NetEvent, NetHost, P2pConfig, P2pHandle, P2pNode, PeerInfo, SubmitAction,
     DEFAULT_MAX_INFLIGHT_BLOCKS, DEFAULT_MAX_INFLIGHT_PER_PEER, DEFAULT_MAX_INBOUND,
     DEFAULT_MAX_OUTBOUND, DEFAULT_MAX_PEERS, DEFAULT_MAX_QUEUED_PER_PEER,
+    MAX_GETTX_PER_INV, MAX_INFLIGHT_TXS_GLOBAL, MAX_INFLIGHT_TXS_PER_PEER, SERVICE_ARCHIVE,
 };
 pub use peer::{
     AddrCache, AddrCache as AddrBook, AddrEntry, Admission, BanOutcome, Misbehavior, NetGroup,

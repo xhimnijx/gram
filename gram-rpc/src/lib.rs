@@ -34,8 +34,8 @@ pub mod wire;
 pub use backend::{
     AnchorRootEntry, AnchorRootsData, BlockData, BlockSelector, BlockchainInfo, BlockTemplateData,
     CommitmentPathData, MempoolStats, PeerDirection, PeerView, PruneInfo, PruneKind,
-    RpcBackend, SendRawTxResult, StrippedRangeData, SubmitBlockResult, SupplyData, TipData,
-    TxRelayPath, TxStatus,
+    RpcBackend, SendRawTxResult, StrippedRangeData, SubmitBlockResult, SubmitBlockStatus,
+    SupplyData, TipData, TxRelayPath, TxStatus,
 };
 pub use clock::{ManualClock, RpcClock, SystemClock};
 pub use config::{

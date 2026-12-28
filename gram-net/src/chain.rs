@@ -7,7 +7,8 @@
 //! Argon2d PoW, then cumulative work. Branches compete strictly by cumulative
 //! work (saturating u256, tie by smaller block ID), never by peer claim.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use gram_pow::{
@@ -19,7 +20,7 @@ use crate::{
     HeaderBytes, Hash, MAX_BLOCK_BYTES, MAX_HEADERS_PER_MESSAGE, MAX_LOCATOR_HASHES,
 };
 
-const DEFAULT_MAX_HEADERS: usize = 2_500_000;
+const DEFAULT_MAX_HEADERS: usize = 250_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeaderChainError {
@@ -74,6 +75,7 @@ struct HeaderNode {
     parent: Hash,
     block1_timestamp: Option<u64>,
     chain_work: [u8; 32],
+    children: u32,
 }
 
 pub struct HeaderChain {
@@ -171,6 +173,7 @@ impl HeaderChain {
             parent: [0u8; 64],
             block1_timestamp: None,
             chain_work: work,
+            children: 0,
         };
         let mut nodes = HashMap::new();
         nodes.insert(id, node);
@@ -258,6 +261,18 @@ impl HeaderChain {
         self.insert_headers_with_pow(headers, now_ms, true)
     }
 
+    /// Insert headers obtained from this node's own canonical storage during
+    /// startup hydration. Continuity/ASERT/MTP are checked, but Argon2d PoW is
+    /// not recomputed for already-validated local canonical headers and the
+    /// relay future-time check is disabled by using the maximum clock. This is
+    /// never used for peer-supplied headers.
+    pub fn hydrate_trusted_headers(
+        &mut self,
+        headers: &[HeaderBytes],
+    ) -> Result<Vec<ValidatedHeader>, HeaderChainError> {
+        self.insert_headers_with_pow(headers, u64::MAX, false)
+    }
+
     #[cfg(test)]
     fn insert_headers_for_test(
         &mut self,
@@ -279,109 +294,211 @@ impl HeaderChain {
                 max: MAX_HEADERS_PER_MESSAGE,
             });
         }
-        if self.nodes.len().saturating_add(headers.len()) > self.max_headers {
-            return Err(HeaderChainError::StoreFull {
-                max: self.max_headers,
-            });
-        }
         let mut pending: HashMap<Hash, HeaderNode> = HashMap::with_capacity(headers.len());
         let mut validated = Vec::with_capacity(headers.len());
-        for raw in headers {
-            let header = Header::decode(raw).map_err(|error| HeaderChainError::Decode(error.to_string()))?;
-            if header.encode() != *raw {
-                return Err(HeaderChainError::Decode("non-canonical header".into()));
-            }
-            if header.height == 0 {
-                return Err(HeaderChainError::UnexpectedGenesis);
-            }
-            if header.g != self.network {
-                return Err(HeaderChainError::WrongNetwork);
-            }
-            let parent_id = header.parent_block_id;
-            let parent = pending
-                .get(&parent_id)
-                .or_else(|| self.nodes.get(&parent_id))
-                .cloned()
-                .ok_or(HeaderChainError::UnknownParent(parent_id))?;
-            let expected_height = parent
-                .height
-                .checked_add(1)
-                .ok_or_else(|| HeaderChainError::Arithmetic("height overflow".into()))?;
-            if header.height != expected_height {
-                return Err(HeaderChainError::WrongHeight {
-                    expected: expected_height,
-                    actual: header.height,
-                });
-            }
-            let (block1_timestamp, target) = if header.height == 1 {
-                (Some(header.timestamp), MAX_TARGET)
-            } else {
-                let timestamp1 = parent.block1_timestamp.ok_or_else(|| {
-                    HeaderChainError::Arithmetic("missing Block-1 timestamp".into())
-                })?;
-                let target = asert_target(header.height, parent.timestamp, timestamp1)
+        let mut evicted_nodes: Vec<HeaderNode> = Vec::new();
+        let validation = (|| -> Result<(), HeaderChainError> {
+            for raw in headers {
+                let header = Header::decode(raw)
+                    .map_err(|error| HeaderChainError::Decode(error.to_string()))?;
+                if header.encode() != *raw {
+                    return Err(HeaderChainError::Decode("non-canonical header".into()));
+                }
+                if header.height == 0 {
+                    return Err(HeaderChainError::UnexpectedGenesis);
+                }
+                if header.g != self.network {
+                    return Err(HeaderChainError::WrongNetwork);
+                }
+                let parent_id = header.parent_block_id;
+                let parent = pending
+                    .get(&parent_id)
+                    .or_else(|| self.nodes.get(&parent_id))
+                    .cloned()
+                    .ok_or(HeaderChainError::UnknownParent(parent_id))?;
+                let expected_height = parent
+                    .height
+                    .checked_add(1)
+                    .ok_or_else(|| HeaderChainError::Arithmetic("height overflow".into()))?;
+                if header.height != expected_height {
+                    return Err(HeaderChainError::WrongHeight {
+                        expected: expected_height,
+                        actual: header.height,
+                    });
+                }
+                let (block1_timestamp, target) = if header.height == 1 {
+                    (Some(header.timestamp), MAX_TARGET)
+                } else {
+                    let timestamp1 = parent.block1_timestamp.ok_or_else(|| {
+                        HeaderChainError::Arithmetic("missing Block-1 timestamp".into())
+                    })?;
+                    let target = asert_target(header.height, parent.timestamp, timestamp1)
+                        .map_err(|error| HeaderChainError::Arithmetic(error.to_string()))?;
+                    (Some(timestamp1), target)
+                };
+                if header.target != target || !target_is_valid(&header.target) {
+                    return Err(HeaderChainError::TargetMismatch);
+                }
+                if !validate_mtp(header.timestamp, &self.previous_timestamps(&parent, &pending)?) {
+                    return Err(HeaderChainError::TimestampNotAboveMtp);
+                }
+                if !validate_local_future(header.timestamp, now_ms / 1000, true) {
+                    return Err(HeaderChainError::TimestampTooNew);
+                }
+                if require_pow {
+                    let pow = header
+                        .meets_pow()
+                        .map_err(|error| HeaderChainError::InvalidPow(error.to_string()))?;
+                    if !pow {
+                        return Err(HeaderChainError::InvalidPow("tag above target".into()));
+                    }
+                }
+                let id = header.block_id();
+                if self.nodes.contains_key(&id) || pending.contains_key(&id) {
+                    return Err(HeaderChainError::DuplicateHeader(id));
+                }
+                let work = block_work(&header.target)
                     .map_err(|error| HeaderChainError::Arithmetic(error.to_string()))?;
-                (Some(timestamp1), target)
-            };
-            if header.target != target || !target_is_valid(&header.target) {
-                return Err(HeaderChainError::TargetMismatch);
+                let chain_work = add_work(&parent.chain_work, &work);
+
+                if self.nodes.len().saturating_add(pending.len()) >= self.max_headers {
+                    // Deterministic bounded-store policy: protect genesis and
+                    // every ancestor of the best tip, plus every pending chain.
+                    // Evict the lowest-work dead-fork leaf, never its ancestors.
+                    let mut protected: HashSet<Hash> =
+                        self.active_path.iter().copied().collect();
+                    for node in pending.values() {
+                        self.protect_ancestors(node.id, &pending, &mut protected);
+                    }
+                    self.protect_ancestors(parent_id, &pending, &mut protected);
+                    let mut blocked_parents: HashSet<Hash> =
+                        pending.values().map(|node| node.parent).collect();
+                    blocked_parents.insert(parent_id);
+                    let Some((leaf_id, leaf_work)) =
+                        self.lowest_dead_leaf(&protected, &blocked_parents)
+                    else {
+                        return Err(HeaderChainError::StoreFull {
+                            max: self.max_headers,
+                        });
+                    };
+                    let extends_best_tip = parent_id == self.best;
+                    if !extends_best_tip && !work_is_strictly_greater(&chain_work, &leaf_work) {
+                        return Err(HeaderChainError::StoreFull {
+                            max: self.max_headers,
+                        });
+                    }
+                    let Some(leaf) = self.nodes.remove(&leaf_id) else {
+                        return Err(HeaderChainError::StoreFull {
+                            max: self.max_headers,
+                        });
+                    };
+                    if let Some(leaf_parent) = self.nodes.get_mut(&leaf.parent) {
+                        leaf_parent.children = leaf_parent.children.saturating_sub(1);
+                    }
+                    evicted_nodes.push(leaf);
+                }
+
+                let timestamp = header.timestamp;
+                let node = HeaderNode {
+                    header,
+                    bytes: *raw,
+                    id,
+                    height: expected_height,
+                    timestamp,
+                    parent: parent_id,
+                    block1_timestamp,
+                    chain_work,
+                    children: 0,
+                };
+                validated.push(ValidatedHeader {
+                    id,
+                    header: *raw,
+                    height: expected_height,
+                    parent: parent_id,
+                    timestamp: node.timestamp,
+                    work,
+                    chain_work,
+                });
+                pending.insert(id, node);
             }
-            if !validate_mtp(header.timestamp, &self.previous_timestamps(&parent, &pending)?) {
-                return Err(HeaderChainError::TimestampNotAboveMtp);
-            }
-            if !validate_local_future(header.timestamp, now_ms / 1000, true) {
-                return Err(HeaderChainError::TimestampTooNew);
-            }
-            if require_pow {
-                let pow = header
-                    .meets_pow()
-                    .map_err(|error| HeaderChainError::InvalidPow(error.to_string()))?;
-                if !pow {
-                    return Err(HeaderChainError::InvalidPow("tag above target".into()));
+            Ok(())
+        })();
+        if let Err(error) = validation {
+            // Restore evicted dead-fork leaves if any later header in the
+            // batch fails; failed batches remain all-or-nothing.
+            for node in evicted_nodes.into_iter().rev() {
+                let parent = node.parent;
+                self.nodes.insert(node.id, node);
+                if let Some(parent_node) = self.nodes.get_mut(&parent) {
+                    parent_node.children = parent_node.children.saturating_add(1);
                 }
             }
-            let id = header.block_id();
-            if self.nodes.contains_key(&id) || pending.contains_key(&id) {
-                return Err(HeaderChainError::DuplicateHeader(id));
-            }
-            let work = block_work(&header.target)
-                .map_err(|error| HeaderChainError::Arithmetic(error.to_string()))?;
-            let chain_work = add_work(&parent.chain_work, &work);
-            let timestamp = header.timestamp;
-            let node = HeaderNode {
-                header,
-                bytes: *raw,
-                id,
-                height: expected_height,
-                timestamp,
-                parent: parent_id,
-                block1_timestamp,
-                chain_work,
-            };
-            validated.push(ValidatedHeader {
-                id,
-                header: *raw,
-                height: expected_height,
-                parent: parent_id,
-                timestamp: node.timestamp,
-                work,
-                chain_work,
-            });
-            pending.insert(id, node);
+            return Err(error);
         }
 
         let old_best = self.best;
+        let mut parents = Vec::with_capacity(pending.len());
         for (_, node) in pending {
+            parents.push(node.parent);
             if better_work(&node.chain_work, &node.id, &self.best_work, &self.best) {
                 self.best = node.id;
                 self.best_work = node.chain_work;
             }
             self.nodes.insert(node.id, node);
         }
+        for parent in parents {
+            if let Some(parent_node) = self.nodes.get_mut(&parent) {
+                parent_node.children = parent_node.children.saturating_add(1);
+            }
+        }
         if self.best != old_best {
             self.rebuild_active_path()?;
         }
         Ok(validated)
+    }
+
+    /// Mark every ancestor of `start` (including `start`) as protected. Active
+    /// best-path hashes are already protected and terminate the walk.
+    fn protect_ancestors(
+        &self,
+        start: Hash,
+        pending: &HashMap<Hash, HeaderNode>,
+        protected: &mut HashSet<Hash>,
+    ) {
+        let mut cursor = start;
+        loop {
+            if !protected.insert(cursor) {
+                break;
+            }
+            let parent = pending
+                .get(&cursor)
+                .map(|node| node.parent)
+                .or_else(|| self.nodes.get(&cursor).map(|node| node.parent));
+            match parent {
+                Some(parent) if parent != [0u8; 64] => cursor = parent,
+                _ => break,
+            }
+        }
+    }
+
+    /// Lowest-cumulative-work non-best-path leaf with no children. Genesis and
+    /// all protected best-path/pending ancestors are excluded. Ties break by
+    /// lexicographically smaller block ID for deterministic eviction.
+    fn lowest_dead_leaf(
+        &self,
+        protected: &HashSet<Hash>,
+        blocked_parents: &HashSet<Hash>,
+    ) -> Option<(Hash, [u8; 32])> {
+        self.nodes
+            .values()
+            .filter(|node| node.height > 0)
+            .filter(|node| node.children == 0)
+            .filter(|node| !protected.contains(&node.id))
+            .filter(|node| !blocked_parents.contains(&node.id))
+            .min_by(|a, b| {
+                compare_work(&a.chain_work, &b.chain_work).then_with(|| a.id.cmp(&b.id))
+            })
+            .map(|node| (node.id, node.chain_work))
     }
 
     fn previous_timestamps(
@@ -492,6 +609,21 @@ impl HeaderChain {
         let parsed = Header::decode(header).map_err(|e| HeaderChainError::Decode(e.to_string()))?;
         Ok(parsed.block_id())
     }
+}
+
+/// Compare two little-endian `u256` work accumulators numerically.
+fn compare_work(a: &[u8; 32], b: &[u8; 32]) -> Ordering {
+    for index in (0..32).rev() {
+        match a[index].cmp(&b[index]) {
+            Ordering::Equal => {}
+            other => return other,
+        }
+    }
+    Ordering::Equal
+}
+
+fn work_is_strictly_greater(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    compare_work(a, b) == Ordering::Greater
 }
 
 // Compile-time link to the block-size constant used by callers that infer the
@@ -653,5 +785,56 @@ mod tests {
         assert_eq!(limited.len(), 1);
         assert!(chain.locator().len() <= MAX_LOCATOR_HASHES);
         assert_eq!(chain.locator()[0], expected[4]);
+    }
+
+    #[test]
+    fn max_headers_evicts_lowest_work_dead_leaf_and_admits_higher_work() {
+        let (g, genesis, chain) = chain_fixture();
+        let mut chain = chain.with_max_headers(64);
+        let base_time = genesis.timestamp + 120;
+        let now_ms = (base_time + 2_000) * 1_000;
+        let mut forks = Vec::new();
+        for index in 0..63u64 {
+            let header = next_header(&genesis, g, 1, MAX_TARGET, base_time + index);
+            forks.push(header.block_id());
+            chain
+                .insert_headers_for_test(&[header.encode()], now_ms)
+                .unwrap();
+        }
+        assert_eq!(chain.len(), 64);
+        assert_eq!(chain.best_height(), 1);
+
+        // A further equal-work height-1 fork neither extends best_tip nor has
+        // strictly greater work than the lowest dead leaf: clean rejection.
+        let extra = next_header(&genesis, g, 1, MAX_TARGET, base_time + 1_000);
+        let extra_id = extra.block_id();
+        assert!(matches!(
+            chain.insert_headers_for_test(&[extra.encode()], now_ms),
+            Err(HeaderChainError::StoreFull { max: 64 })
+        ));
+        assert_eq!(chain.len(), 64);
+        assert!(!chain.contains(&extra_id));
+
+        // The honest higher-work child of best_tip extends best_tip. It is
+        // admitted, deterministically evicting the lowest-id equal-work leaf
+        // and never genesis/best-tip ancestors.
+        let best_id = chain.best_tip().0;
+        let expected_victim = *forks.iter().filter(|id| **id != best_id).min().unwrap();
+        let best = chain.header(&best_id).unwrap();
+        let child_time = best.timestamp + 120;
+        let target = asert_target(2, best.timestamp, best.timestamp).unwrap();
+        let child = next_header(&best, g, 2, target, child_time);
+        let child_id = child.block_id();
+        chain
+            .insert_headers_for_test(&[child.encode()], child_time * 1_000)
+            .unwrap();
+        assert_eq!(chain.len(), 64);
+        assert_eq!(chain.best_tip().0, child_id);
+        assert_eq!(chain.best_height(), 2);
+        assert!(chain.contains(&genesis.block_id()));
+        assert!(chain.contains(&best_id));
+        assert!(!chain.contains(&expected_victim));
+        assert!(chain.active_path().contains(&best_id));
+        assert!(chain.active_path().contains(&child_id));
     }
 }

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::backend::RpcBackend;
-use crate::config::{BearerToken, RpcConfig};
+use crate::config::{host_header_allowed, referer_allowed, BearerToken, RpcConfig};
 use crate::error::{
     RpcError, ServerError, ERR_INVALID_REQUEST, ERR_UNAUTHORIZED, ERR_UNAVAILABLE,
 };
@@ -95,9 +95,16 @@ pub struct RpcServer {
 impl RpcServer {
     /// Validate `config`, then bind the listener synchronously. Port 0 is
     /// allowed and [`RpcServer::local_addr`] exposes the assigned port.
-    pub fn bind(config: RpcConfig, backend: Arc<dyn RpcBackend>) -> Result<Self, ServerError> {
+    pub fn bind(
+        mut config: RpcConfig,
+        backend: Arc<dyn RpcBackend>,
+    ) -> Result<Self, ServerError> {
         config.validate()?;
         let listener = TcpListener::bind(config.bind_addr)?;
+        // Host-port allowlist checks need the actual port even when port 0 was
+        // requested. Keep the resolved bind port in the cloned connection config.
+        let local = listener.local_addr()?;
+        config.bind_addr.set_port(local.port());
         Ok(Self {
             listener,
             config,
@@ -290,6 +297,15 @@ impl HttpReject {
             message: message.into(),
         }
     }
+
+    fn forbidden(message: impl Into<String>) -> Self {
+        Self {
+            status: 403,
+            reason: "Forbidden",
+            code: ERR_INVALID_REQUEST,
+            message: message.into(),
+        }
+    }
 }
 
 struct RequestHead {
@@ -358,7 +374,10 @@ fn parse_head(head: &[u8], config: &RpcConfig) -> Result<RequestHead, HttpReject
     let mut content_length: Option<usize> = None;
     let mut content_type: Option<String> = None;
     let mut authorization: Option<String> = None;
-    let mut has_host = false;
+    let mut host_value: Option<String> = None;
+    let mut origin_present = false;
+    let mut referer_value: Option<String> = None;
+    let mut referer_bad = false;
     let mut connection_close = false;
     let mut connection_keep_alive = false;
     let mut transfer_encoding = false;
@@ -424,13 +443,25 @@ fn parse_head(head: &[u8], config: &RpcConfig) -> Result<RequestHead, HttpReject
                 authorization = Some(value.to_string());
             }
             "host" => {
-                if has_host {
+                if host_value.is_some() {
                     return Err(HttpReject::bad_request("duplicate Host"));
                 }
-                if value.is_empty() || value.len() > 255 || value.contains(' ') {
-                    return Err(HttpReject::bad_request("invalid Host"));
+                if value.is_empty() || value.len() > 255 {
+                    return Err(HttpReject::forbidden("invalid Host"));
                 }
-                has_host = true;
+                host_value = Some(value.to_string());
+            }
+            "origin" => {
+                // Any Origin header is rejected: this is a loopback/operator
+                // JSON-RPC endpoint, never a browser cross-origin API.
+                origin_present = true;
+            }
+            "referer" => {
+                if referer_value.is_some() {
+                    referer_bad = true;
+                } else {
+                    referer_value = Some(value.to_string());
+                }
             }
             "connection" => {
                 for token in value.split(',').map(|token| token.trim().to_ascii_lowercase()) {
@@ -459,8 +490,24 @@ fn parse_head(head: &[u8], config: &RpcConfig) -> Result<RequestHead, HttpReject
             _ => {}
         }
     }
-    if version_minor == 1 && !has_host {
+    if version_minor == 1 && host_value.is_none() {
         return Err(HttpReject::bad_request("HTTP/1.1 requires a Host header"));
+    }
+    if origin_present {
+        return Err(HttpReject::forbidden("Origin header is not allowed"));
+    }
+    if referer_bad
+        || referer_value
+            .as_deref()
+            .map(|value| !referer_allowed(config, value))
+            .unwrap_or(false)
+    {
+        return Err(HttpReject::forbidden("Referer host is not allowed"));
+    }
+    if let Some(host) = &host_value {
+        if !host_header_allowed(config, host) {
+            return Err(HttpReject::forbidden("Host is not in the allowlist"));
+        }
     }
     Ok(RequestHead {
         method: method.to_string(),
@@ -562,6 +609,66 @@ fn send_http_error(
     send_json_response(stream, status, reason, &body, close, extra_headers)
 }
 
+enum LargeMethod {
+    SubmitBlock,
+    SendRawTransaction,
+}
+
+/// Inspect at most the first 8 KiB of a JSON body for the top-level-ish
+/// `"method"` member. This is only an early admission check; the full JSON-RPC
+/// parser still validates the body and enforces the method limit afterwards.
+fn sniff_http_method(prefix: &[u8]) -> Option<LargeMethod> {
+    let needle = b"\"method\"";
+    let mut at = 0usize;
+    while at < prefix.len() {
+        let relative = find_bytes(&prefix[at..], needle)?;
+        let found = at + relative;
+        let mut index = found + needle.len();
+        let skip_ws = |bytes: &[u8], index: &mut usize| {
+            while *index < bytes.len()
+                && matches!(bytes[*index], b' ' | b'\t' | b'\r' | b'\n')
+            {
+                *index += 1;
+            }
+        };
+        skip_ws(prefix, &mut index);
+        if index >= prefix.len() || prefix[index] != b':' {
+            at = found + 1;
+            continue;
+        }
+        index += 1;
+        skip_ws(prefix, &mut index);
+        if index >= prefix.len() || prefix[index] != b'"' {
+            at = found + 1;
+            continue;
+        }
+        index += 1;
+        let start = index;
+        while index < prefix.len()
+            && prefix[index] != b'"'
+            && prefix[index] != b'\\'
+            && index - start <= 64
+        {
+            index += 1;
+        }
+        if index >= prefix.len() || prefix[index] != b'"' {
+            at = found + 1;
+            continue;
+        }
+        let name = &prefix[start..index];
+        if name == b"submitblock" {
+            return Some(LargeMethod::SubmitBlock);
+        }
+        if name == b"sendrawtransaction" {
+            return Some(LargeMethod::SendRawTransaction);
+        }
+        // The first well-formed `"method":"<other>"` cannot be re-labelled by
+        // a later string in the same JSON body.
+        return None;
+    }
+    None
+}
+
 fn serve_connection(
     mut stream: TcpStream,
     backend: &dyn RpcBackend,
@@ -586,11 +693,28 @@ fn serve_connection(
             Some(idle_since)
         };
 
+        // Bound the header read allocation BEFORE reading: at most
+        // max_header_bytes of header fields plus the 4-byte terminator.
+        let header_limit = config.max_header_bytes.saturating_add(4);
         let header_end = loop {
             if let Some(position) = find_bytes(&buffer, b"\r\n\r\n") {
+                // LOW-1: a terminator found beyond the limit must be rejected
+                // immediately, never parsed from an over-limit allocation.
+                if position > config.max_header_bytes {
+                    send_http_error(
+                        &mut stream,
+                        431,
+                        "Request Header Fields Too Large",
+                        ERR_INVALID_REQUEST,
+                        "request headers exceed limit",
+                        true,
+                        &[],
+                    )?;
+                    return Ok(());
+                }
                 break position;
             }
-            if buffer.len() > config.max_header_bytes {
+            if buffer.len() >= header_limit {
                 send_http_error(
                     &mut stream,
                     431,
@@ -627,8 +751,11 @@ fn serve_connection(
                     }
                 }
             }
+            let want = header_limit
+                .saturating_sub(buffer.len())
+                .min(READ_CHUNK);
             let mut chunk = [0u8; READ_CHUNK];
-            match stream.read(&mut chunk) {
+            match stream.read(&mut chunk[..want]) {
                 Ok(0) => return Ok(()),
                 Ok(read) => {
                     buffer.extend_from_slice(&chunk[..read]);
@@ -768,22 +895,100 @@ fn serve_connection(
             return Ok(());
         }
         let body_start = header_end + 4;
-        let Some(needed) = body_start.checked_add(declared_len) else {
-            send_http_error(
-                &mut stream,
-                413,
-                "Payload Too Large",
-                ERR_UNAVAILABLE,
-                "Content-Length overflow",
-                true,
-                &[],
-            )?;
-            return Ok(());
-        };
         if head.expect_continue {
             stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
         }
-        while buffer.len() < needed {
+        // Move only the already-buffered prefix (bounded by the header read
+        // chunk) into the body vector. The body is never copied a second time.
+        let available = buffer
+            .len()
+            .saturating_sub(body_start)
+            .min(declared_len);
+        let mut body: Vec<u8> = Vec::with_capacity(available.min(64 * 1024));
+        body.extend_from_slice(&buffer[body_start..body_start + available]);
+        buffer.drain(..body_start + available);
+        let mut remaining = declared_len - available;
+
+        // MEDIUM-7: bodies above the ordinary 64 KiB limit are authorized only
+        // after inspecting at most the first 8 KiB for the JSON method key.
+        // Anything other than submitblock (16 MiB) / sendrawtransaction
+        // (1 MiB) is rejected 413 immediately, without reading the rest.
+        if declared_len > config.max_body_bytes {
+            let inspect_len = declared_len.min(8 * 1024);
+            while body.len() < inspect_len && remaining > 0 {
+                if shared.stop.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                if let Some(start) = request_start {
+                    if Instant::now().duration_since(start) > config.request_timeout {
+                        send_http_error(
+                            &mut stream,
+                            408,
+                            "Request Timeout",
+                            ERR_INVALID_REQUEST,
+                            "request deadline exceeded while reading body",
+                            true,
+                            &[],
+                        )?;
+                        return Ok(());
+                    }
+                }
+                let want = (inspect_len - body.len()).min(READ_CHUNK).min(remaining);
+                if want == 0 {
+                    break;
+                }
+                let mut chunk = [0u8; READ_CHUNK];
+                match stream.read(&mut chunk[..want]) {
+                    Ok(0) => return Ok(()),
+                    Ok(read) => {
+                        body.extend_from_slice(&chunk[..read]);
+                        remaining -= read;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            || error.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        continue
+                    }
+                    Err(_) => return Ok(()),
+                }
+            }
+            let Some(large) = sniff_http_method(&body[..body.len().min(8 * 1024)]) else {
+                send_http_error(
+                    &mut stream,
+                    413,
+                    "Payload Too Large",
+                    ERR_UNAVAILABLE,
+                    "request body exceeds the default method limit",
+                    true,
+                    &[],
+                )?;
+                return Ok(());
+            };
+            let method_limit = match large {
+                LargeMethod::SubmitBlock => config.max_submit_block_bytes,
+                LargeMethod::SendRawTransaction => config.max_send_raw_transaction_bytes,
+            };
+            if declared_len > method_limit {
+                send_http_error(
+                    &mut stream,
+                    413,
+                    "Payload Too Large",
+                    ERR_UNAVAILABLE,
+                    "request body exceeds the limit for this method",
+                    true,
+                    &[],
+                )?;
+                return Ok(());
+            }
+        }
+        if remaining > 0 {
+            // Safe to reserve now: declared_len is bounded by the hard method
+            // limit validated above / at the top of this function.
+            body.reserve(remaining);
+        }
+        while remaining > 0 {
             if shared.stop.load(Ordering::SeqCst) {
                 return Ok(());
             }
@@ -801,10 +1006,14 @@ fn serve_connection(
                     return Ok(());
                 }
             }
+            let want = remaining.min(READ_CHUNK);
             let mut chunk = [0u8; READ_CHUNK];
-            match stream.read(&mut chunk) {
+            match stream.read(&mut chunk[..want]) {
                 Ok(0) => return Ok(()),
-                Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                Ok(read) => {
+                    body.extend_from_slice(&chunk[..read]);
+                    remaining -= read;
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error)
                     if error.kind() == std::io::ErrorKind::WouldBlock
@@ -815,8 +1024,6 @@ fn serve_connection(
                 Err(_) => return Ok(()),
             }
         }
-        let body = buffer[body_start..needed].to_vec();
-        buffer.drain(..needed);
 
         let mut close = head.connection_close
             || (head.version_minor == 0 && !head.connection_keep_alive)

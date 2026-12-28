@@ -162,6 +162,10 @@ pub enum Message {
     GetData { items: Vec<InvItem> },
     GetTx { txid: Hash },
     Tx { txid: Hash, transaction: Vec<u8> },
+    /// Dandelion++ stem relay. Unlike `Tx` (fluff/solicited GetTx response),
+    /// this message is the only wire path that may feed the incoming-stem
+    /// Dandelion state machine.
+    StemTx { txid: Hash, transaction: Vec<u8> },
     NotFound { kind: NotFoundKind, hash: Hash },
 }
 
@@ -183,6 +187,7 @@ impl Message {
             Self::GetData { .. } => "getdata",
             Self::GetTx { .. } => "gettx",
             Self::Tx { .. } => "tx",
+            Self::StemTx { .. } => "stemtx",
             Self::NotFound { .. } => "notfound",
         }
     }
@@ -548,6 +553,19 @@ fn encode_message_inner(message: &Message) -> Result<Vec<u8>, NetError> {
             out.len_u32(transaction.len(), "transaction", MAX_TX_BYTES)?;
             out.raw(transaction);
         }
+        Message::StemTx { txid, transaction } => {
+            out.u8(17);
+            out.raw(txid);
+            if transaction.is_empty() || transaction.len() > MAX_TX_BYTES {
+                return Err(NetError::MessageLimitExceeded {
+                    field: "transaction",
+                    actual: transaction.len(),
+                    max: MAX_TX_BYTES,
+                });
+            }
+            out.len_u32(transaction.len(), "transaction", MAX_TX_BYTES)?;
+            out.raw(transaction);
+        }
         Message::NotFound { kind, hash } => {
             out.u8(16);
             out.u8(*kind as u8);
@@ -793,6 +811,14 @@ pub fn decode_message(bytes: &[u8]) -> Result<Message, NetError> {
             let hash = r.hash()?;
             Message::NotFound { kind, hash }
         }
+        17 => {
+            let txid = r.hash()?;
+            let transaction = r.bytes_u32("transaction", MAX_TX_BYTES)?;
+            if transaction.is_empty() {
+                return Err(NetError::MalformedMessage("empty transaction".into()));
+            }
+            Message::StemTx { txid, transaction }
+        }
         other => return Err(NetError::UnknownMessage(other)),
     };
     r.finish()?;
@@ -854,6 +880,29 @@ mod tests {
         assert!(matches!(
             encode_message(&bad),
             Err(NetError::MalformedMessage(_))
+        ));
+    }
+
+    #[test]
+    fn stemtx_is_distinct_from_fluff_tx_and_bounded() {
+        let stem = Message::StemTx {
+            txid: [7u8; 64],
+            transaction: vec![0x42; 17],
+        };
+        let encoded = encode_message(&stem).unwrap();
+        assert_eq!(decode_message(&encoded).unwrap(), stem);
+        assert_eq!(encoded[0], 17);
+        let tx = Message::Tx {
+            txid: [7u8; 64],
+            transaction: vec![0x42; 17],
+        };
+        assert_ne!(encode_message(&tx).unwrap()[0], 17);
+        assert!(matches!(
+            encode_message(&Message::StemTx {
+                txid: [7u8; 64],
+                transaction: Vec::new()
+            }),
+            Err(NetError::MessageLimitExceeded { .. })
         ));
     }
 }

@@ -35,8 +35,11 @@ pub fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, NetError> {
     Ok(out)
 }
 
-/// Parse a `u32` little-endian frame prefix and enforce the cap before the
-/// caller allocates a body. `bytes` may be exactly the four prefix bytes.
+/// Parse a `u32` little-endian encrypted-wire frame prefix and enforce the
+/// cap before the caller allocates a body. The prefix counts ciphertext plus
+/// the 16-byte GCM tag, so its hard cap is `MAX_P2P_FRAME_BYTES + 16`; the
+/// decrypted plaintext itself is capped at `MAX_P2P_FRAME_BYTES`. `bytes` may
+/// be exactly the four prefix bytes.
 pub fn decode_frame_prefix(bytes: &[u8]) -> Result<usize, NetError> {
     if bytes.len() < 4 {
         return Err(NetError::TruncatedFrame);
@@ -45,10 +48,10 @@ pub fn decode_frame_prefix(bytes: &[u8]) -> Result<usize, NetError> {
     if declared == 0 {
         return Err(NetError::EmptyFrame);
     }
-    if declared > MAX_P2P_FRAME_BYTES {
+    if declared > MAX_P2P_FRAME_BYTES + FRAME_TAG_BYTES {
         return Err(NetError::DeclaredFrameTooLarge {
             declared,
-            max: MAX_P2P_FRAME_BYTES,
+            max: MAX_P2P_FRAME_BYTES + FRAME_TAG_BYTES,
         });
     }
     Ok(declared)
@@ -422,7 +425,7 @@ mod tests {
             decode_frame_prefix(&prefix),
             Err(NetError::DeclaredFrameTooLarge {
                 declared: u32::MAX as usize,
-                max: MAX_P2P_FRAME_BYTES
+                max: MAX_P2P_FRAME_BYTES + FRAME_TAG_BYTES
             })
         );
         let (_, mut recv, _, _) = pair();
@@ -430,7 +433,39 @@ mod tests {
             recv.open(&prefix),
             Err(NetError::DeclaredFrameTooLarge {
                 declared: u32::MAX as usize,
+                max: MAX_P2P_FRAME_BYTES + FRAME_TAG_BYTES
+            })
+        );
+        assert!(recv.is_closed());
+    }
+
+    #[test]
+    fn exact_max_plaintext_plus_tag_wire_roundtrip() {
+        let (mut send, mut recv, _, _) = pair();
+        let plaintext = vec![0x5a; MAX_P2P_FRAME_BYTES];
+        let wire = send.seal(&plaintext).unwrap();
+        assert_eq!(wire.len(), 4 + MAX_P2P_FRAME_BYTES + FRAME_TAG_BYTES);
+        assert_eq!(recv.open(&wire).unwrap(), plaintext);
+
+        // One byte over the plaintext cap is refused before encryption and
+        // cannot be represented by a valid frame.
+        let (mut send, mut recv, _, _) = pair();
+        let too_big = vec![0u8; MAX_P2P_FRAME_BYTES + 1];
+        assert_eq!(
+            send.seal(&too_big),
+            Err(NetError::FrameTooLarge {
+                actual: MAX_P2P_FRAME_BYTES + 1,
                 max: MAX_P2P_FRAME_BYTES
+            })
+        );
+        assert!(send.is_closed());
+        let mut prefix = [0u8; 4];
+        prefix.copy_from_slice(&((MAX_P2P_FRAME_BYTES + FRAME_TAG_BYTES + 1) as u32).to_le_bytes());
+        assert_eq!(
+            recv.open(&prefix),
+            Err(NetError::DeclaredFrameTooLarge {
+                declared: MAX_P2P_FRAME_BYTES + FRAME_TAG_BYTES + 1,
+                max: MAX_P2P_FRAME_BYTES + FRAME_TAG_BYTES
             })
         );
         assert!(recv.is_closed());

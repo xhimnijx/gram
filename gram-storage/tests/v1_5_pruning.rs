@@ -467,3 +467,95 @@ fn pruning_proofs_mode_2052_blocks_strips_old_and_rolls_back_at_floor() {
 fn pruning_consensus_mode_2052_blocks_drops_old_bodies_and_rolls_back_at_floor() {
     check_pruned_mode(PruneMode::Consensus { keep_blocks: 2000 });
 }
+
+#[test]
+fn rollback_to_rejects_side_branch_and_missing_targets_before_mutation_and_queries_fail_closed() {
+    let db = TempDb::new("rollback-to-canonical");
+    let mut st = init_mode(&db, PruneMode::Archive);
+    let mut ts = GENESIS_TIME;
+    let mut salt = 300_000u64;
+    for _ in 1..=3u64 {
+        ts += 120;
+        let body = seal_plain(&st, ts, salt, 1, None);
+        salt += 1;
+        connect(&mut st, &body);
+    }
+    let common_id = st.block_id_at_height(3).unwrap().unwrap();
+    let common_ts = ts;
+
+    // Side branch B (4 blocks, heights 4..=7).
+    for _ in 0..4u64 {
+        ts += 120;
+        let body = seal_plain(&st, ts, salt, 1, None);
+        salt += 1;
+        connect(&mut st, &body);
+    }
+    let tip_b = st.tip().unwrap().block_id;
+    assert_eq!(st.tip().unwrap().height, 7);
+    st.rollback_to(common_id).unwrap();
+    assert_eq!(st.tip().unwrap().height, 3);
+
+    // Canonical branch A (2 blocks, heights 4..=5).
+    ts = common_ts;
+    for _ in 0..2u64 {
+        ts += 120;
+        let body = seal_plain(&st, ts, salt, 1, None);
+        salt += 1;
+        connect(&mut st, &body);
+    }
+    let tip_a = st.tip().unwrap().block_id;
+    let state_a = st.state().unwrap();
+    assert_eq!(st.tip().unwrap().height, 5);
+    assert_ne!(tip_a, tip_b);
+
+    let disk_before = fs::read(&db.path).unwrap();
+    let header4_a = st.block_id_at_height(4).unwrap();
+
+    // A persisted side-branch block exists but is not the canonical ancestor.
+    // rollback_to must reject it before any rollback_tip transaction.
+    let err = st.rollback_to(tip_b).unwrap_err();
+    assert!(
+        matches!(&err, StorageError::InvalidInput(message) if message.contains("ancestor")),
+        "side branch target must be InvalidInput: {err:?}"
+    );
+    assert_eq!(st.tip().unwrap().block_id, tip_a);
+    assert_eq!(st.state().unwrap(), state_a);
+    assert_eq!(st.block_id_at_height(4).unwrap(), header4_a);
+    assert_eq!(fs::read(&db.path).unwrap(), disk_before, "failed rollback_to mutated redb");
+
+    // A missing target is rejected as PrunedHistory before any mutation too.
+    let missing = [0xABu8; 64];
+    assert_eq!(
+        st.rollback_to(missing).unwrap_err(),
+        StorageError::PrunedHistory
+    );
+    assert_eq!(st.tip().unwrap().block_id, tip_a);
+    assert_eq!(st.state().unwrap(), state_a);
+    assert_eq!(fs::read(&db.path).unwrap(), disk_before);
+
+    // While a reorg journal is active the O(1) canonical queries must fail
+    // closed with RecoveryRequired instead of reading cursor state.
+    st.begin_reorg(common_id, tip_b).unwrap();
+    let zero_cm = [0u32; 12];
+    let zero_txid = [0u8; 64];
+    assert_eq!(
+        st.is_active_commitment(&zero_cm).unwrap_err(),
+        StorageError::RecoveryRequired
+    );
+    assert_eq!(
+        st.immature_commitment_count(&zero_cm).unwrap_err(),
+        StorageError::RecoveryRequired
+    );
+    assert_eq!(
+        st.is_known_commitment(&zero_cm).unwrap_err(),
+        StorageError::RecoveryRequired
+    );
+    assert_eq!(
+        st.is_confirmed_txid(&zero_txid).unwrap_err(),
+        StorageError::RecoveryRequired
+    );
+    // Finish the journal so the test does not leave recovery state behind.
+    st.resume_reorg().unwrap();
+    assert_eq!(st.tip().unwrap().block_id, tip_b);
+    assert!(st.journal().unwrap().is_none());
+}

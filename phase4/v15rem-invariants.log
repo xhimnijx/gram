@@ -1,0 +1,116 @@
+== Frozen SHA-256 lock ==
+gram-circuit-v1/Cargo.toml: OK
+gram-circuit-v1/src/api.rs: OK
+gram-circuit-v1/src/circuit.rs: OK
+gram-circuit-v1/src/hash.rs: OK
+gram-circuit-v1/src/lib.rs: OK
+gram-circuit-v1/src/native.rs: OK
+gram-circuit-v1/src/pcs.rs: OK
+gram-circuit-v1/src/proof.rs: OK
+gram-circuit-v1/src/security.rs: OK
+gram-circuit-v1/src/tests_v1.rs: OK
+gram-circuit-v1/src/types.rs: OK
+gram-pow/Cargo.toml: OK
+gram-pow/src/lib.rs: OK
+gram-storage/Cargo.toml: OK
+gram-storage/src/lib.rs: OK
+gram-storage/src/schema.rs: OK
+gram-storage/src/trees.rs: OK
+gram-storage/src/types.rs: OK
+gram-mempool/Cargo.toml: OK
+gram-mempool/src/a3.rs: OK
+gram-mempool/src/a3_tests.rs: OK
+gram-mempool/src/lib.rs: OK
+gram-mempool/src/rate.rs: OK
+gram-zk-verifier/src/canonical.rs: OK
+gram-zk-verifier/src/claim.rs: OK
+gram-zk-verifier/src/lib.rs: OK
+gram-zk-verifier/src/main.rs: OK
+gram-zk-verifier/src/merkle.rs: OK
+gram-zk-verifier/src/succinct.rs: OK
+relation/src/lib.rs: OK
+methods/guest/src/main.rs: OK
+gram-node/src/lib.rs: OK
+core/gram-wallet/Cargo.toml: OK
+core/gram-wallet/src/address.rs: OK
+core/gram-wallet/src/bip39-english.txt: OK
+core/gram-wallet/src/coinselect.rs: OK
+core/gram-wallet/src/cold.rs: OK
+core/gram-wallet/src/encsnap.rs: OK
+core/gram-wallet/src/lib.rs: OK
+core/gram-wallet/src/memo.rs: OK
+core/gram-wallet/src/mnemonic.rs: OK
+core/gram-wallet/src/payment.rs: OK
+core/gram-wallet/src/pow.rs: OK
+core/gram-wallet/tests/v1_4_cold_e2e.rs: OK
+core/gram-wallet/tests/v1_4_restore_encrypted.rs: OK
+core/gram-wallet/tests/v1_4_wallet_core.rs: OK
+core/gram-wallet/tests/v1_wallet.rs: OK
+== Unsafe-code ban ==
+forbid(unsafe_code) and token scan passed for 5 crates
+== Forbidden normal/build dependencies ==
+--- gram-circuit-v1 default ---
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+--- gram-circuit-v1 --all-features ---
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+--- gram-pow default ---
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+--- gram-pow --all-features ---
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+--- gram-storage default ---
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+--- gram-storage --all-features ---
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+--- gram-mempool default ---
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+--- gram-mempool --all-features ---
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+--- gram-wallet default ---
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+--- gram-wallet --all-features ---
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+--- gram-net default ---
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+--- gram-net --all-features ---
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+--- gram-rpc default ---
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+--- gram-rpc --all-features ---
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+--- gram-node-v1 default ---
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+--- gram-node-v1 --all-features ---
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+ALL INVARIANTS PASSED

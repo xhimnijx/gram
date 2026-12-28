@@ -1110,12 +1110,28 @@ impl Storage {
     /// `begin_reorg`/`resume_reorg` for crash-resumable deep reorgs.
     pub fn rollback_to(&mut self, ancestor: Hash) -> Result<u64, StorageError> {
         self.ensure_no_journal()?;
-        let ancestor_header = self
-            .header_by_id(&ancestor)?
-            .ok_or(StorageError::MissingBlock(ancestor))?;
-        if ancestor_header.height < self.pruned_below()? {
+        // MEDIUM-6: decide everything from one read transaction BEFORE the
+        // first rollback_tip.  A missing target, a target below the persisted
+        // pruning floor, or a target header on a side branch must fail without
+        // mutating the canonical tip or any canonical row.
+        let rt = self.db.begin_read().map_err(db_error)?;
+        let state = load_state(&rt, &self.g_pool1)?.ok_or(StorageError::NotInitialized)?;
+        let Some(ancestor_header) = read_header(&rt, &ancestor)? else {
+            return Err(StorageError::PrunedHistory);
+        };
+        let floor = match read_get(&rt, TABLE_META, M_PRUNED_BELOW)? {
+            Some(bytes) => decode_u64(&bytes)?,
+            None => 0,
+        };
+        if ancestor_header.height < floor {
             return Err(StorageError::PrunedHistory);
         }
+        if !is_ancestor(&rt, ancestor, state.tip_id)? {
+            return Err(StorageError::InvalidInput(
+                "ancestor is not on the current canonical chain".into(),
+            ));
+        }
+        drop(rt);
         let mut count = 0u64;
         loop {
             let tip = self.tip()?;
@@ -1726,6 +1742,7 @@ impl Storage {
 
     /// O(1) active-commitment existence (existing `commitment_index`).
     pub fn is_active_commitment(&self, commitment: &DigestV1) -> Result<bool, StorageError> {
+        self.ensure_no_journal()?;
         let rt = self.db.begin_read().map_err(db_error)?;
         Ok(read_get(
             &rt,
@@ -1737,6 +1754,7 @@ impl Storage {
 
     /// O(1) immature-coinbase refcount (V1-5 index; 0 if not immature).
     pub fn immature_commitment_count(&self, commitment: &DigestV1) -> Result<u64, StorageError> {
+        self.ensure_no_journal()?;
         let rt = self.db.begin_read().map_err(db_error)?;
         match read_get(
             &rt,
@@ -1752,6 +1770,7 @@ impl Storage {
     /// coinbase output.  This is the parity-equivalent replacement for the
     /// legacy leaf+rolling-coinbase scan in gram-mempool.
     pub fn is_known_commitment(&self, commitment: &DigestV1) -> Result<bool, StorageError> {
+        self.ensure_no_journal()?;
         let rt = self.db.begin_read().map_err(db_error)?;
         let raw = crate::trees::digest_raw(commitment);
         if read_get(&rt, TABLE_COMMITMENT_INDEX, &raw)?.is_some() {
@@ -1765,6 +1784,7 @@ impl Storage {
 
     /// O(1) confirmed canonical regular-txid index.
     pub fn is_confirmed_txid(&self, txid: &Hash) -> Result<bool, StorageError> {
+        self.ensure_no_journal()?;
         let rt = self.db.begin_read().map_err(db_error)?;
         Ok(read_get(&rt, TABLE_CONFIRMED_TXIDS, txid)?.is_some())
     }

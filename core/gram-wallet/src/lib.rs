@@ -357,21 +357,25 @@ impl WalletKeys {
         }
         let outgoing = match &memo {
             MemoV1::Outgoing(record) => {
+                // R2-HIGH-1: an unauthenticated memo02 record may not enter
+                // outgoing history, but a positively-valued note committed to
+                // pk is still a legitimate incoming note and must be credited.
                 if verify_outgoing_record_mac_v1(&self.g_pool1, &self.ovk, &rho, &rcm, record)
-                    .is_err()
+                    .is_ok()
                 {
-                    return Err(WalletError::NotMine);
+                    Some(OutgoingPaymentRecord {
+                        commitment,
+                        pk: record.pk,
+                        value: record.value,
+                        rho: record.rho,
+                        rcm: record.rcm,
+                        sent_shared_secret: record.sent_shared_secret,
+                        ovk_mac: record.ovk_mac,
+                        memo: record.memo.clone(),
+                    })
+                } else {
+                    None
                 }
-                Some(OutgoingPaymentRecord {
-                    commitment,
-                    pk: record.pk,
-                    value: record.value,
-                    rho: record.rho,
-                    rcm: record.rcm,
-                    sent_shared_secret: record.sent_shared_secret,
-                    ovk_mac: record.ovk_mac,
-                    memo: record.memo.clone(),
-                })
             }
             _ => None,
         };

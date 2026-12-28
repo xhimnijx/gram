@@ -2928,38 +2928,36 @@ impl PowWallet {
                             else {
                                 continue;
                             };
-                            if let Some(record) = &scanned.outgoing {
-                                // HIGH-1: memo02 is accepted only when its private
-                                // ovk MAC verifies and the sibling recipient
-                                // ciphertext commits/decrypts to the exact record.
-                                if verify_outgoing_record_against_tx_v1(
-                                    &g_pool1,
-                                    &key.ovk,
-                                    &scanned.self_rho,
-                                    &scanned.self_rcm,
-                                    record,
-                                    index as u8,
-                                    entry,
-                                )
-                                .is_err()
-                                {
-                                    continue;
-                                }
-                                // Defense in depth: a wallet sender must have
-                                // spent a wallet-owned/known nullifier in this tx.
-                                let nf_known = tx_nullifiers.iter().any(|nf| {
-                                    self.state.nullifier_spends.contains_key(nf)
-                                        || self
-                                            .state
+                            let outgoing_authenticated = match &scanned.outgoing {
+                                Some(record) => {
+                                    // HIGH-1/R2: the private ovk MAC + sibling
+                                    // binding authenticate outgoing history only.
+                                    let sibling_ok = verify_outgoing_record_against_tx_v1(
+                                        &g_pool1,
+                                        &key.ovk,
+                                        &scanned.self_rho,
+                                        &scanned.self_rcm,
+                                        record,
+                                        index as u8,
+                                        entry,
+                                    )
+                                    .is_ok();
+                                    // R2-HIGH-1: nullifier ownership is checked
+                                    // strictly against wallet-owned (incl. spent)
+                                    // notes and notes created earlier in this block.
+                                    let nf_known = tx_nullifiers.iter().any(|nf| {
+                                        self.state
                                             .notes
                                             .values()
                                             .any(|note| note.nullifier == *nf)
-                                        || created_notes.iter().any(|note| note.nullifier == *nf)
-                                });
-                                if !nf_known {
-                                    continue;
+                                            || created_notes.iter().any(|note| note.nullifier == *nf)
+                                    });
+                                    sibling_ok && nf_known
                                 }
-                            }
+                                None => false,
+                            };
+                            // ALWAYS credit a positively-valued spendable note,
+                            // even when outgoing memo02 authentication fails.
                             if let Some(note) = scanned.spendable {
                                 if self.state.notes.contains_key(&note.commitment)
                                     || !seen_created.insert(note.commitment)
@@ -2983,15 +2981,17 @@ impl PowWallet {
                                     created_by_txid: txid,
                                 });
                             }
-                            if let Some(record) = scanned.outgoing {
-                                payments.push(WalletPaymentV1 {
-                                    txid,
-                                    height,
-                                    recipient_output_index: 1u8 - index as u8,
-                                    record,
-                                    ct0: entry.ct0,
-                                    ct1: entry.ct1,
-                                });
+                            if outgoing_authenticated {
+                                if let Some(record) = scanned.outgoing {
+                                    payments.push(WalletPaymentV1 {
+                                        txid,
+                                        height,
+                                        recipient_output_index: 1u8 - index as u8,
+                                        record,
+                                        ct0: entry.ct0,
+                                        ct1: entry.ct1,
+                                    });
+                                }
                             }
                             break;
                         }

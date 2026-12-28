@@ -33,3 +33,18 @@
 - Legacy CLI/node consumers remain outside V1-4 scope; no full-workspace gate or external audit is claimed.
 
 Stop for Antigravity Phase V1-4 Round 2 sign-off.
+
+## Round 2 addendum — `[R2-HIGH-1]` and zeroization polish
+
+Base for this addendum: `c7634d58d8a741840be5b24df086689691cb9555`. Only `core/gram-wallet/src/{lib,memo,payment,pow}.rs` and `tests/v1_4_restore_encrypted.rs` changed; no Cargo, dependency, CI, script, or frozen-crate edit.
+
+- **Spendable credit is decoupled from outgoing-history authorization.** `PowWallet::prepare_block` no longer `continue`s when memo02 sibling/MAC verification or the sender-nullifier check fails. It always credits a positively-valued note returned by `scan_output_v1` and commits to this wallet's `pk`/`sk`; only `payments.push(..)` is gated by both authentication and `nf_known`. `nf_known` matches wallet-owned notes plus notes created earlier in the same block; the dead spent-nullifier-map term is removed.
+- `scan_output_v1` accordingly returns an unauthenticated positive memo02 output as a spendable note with `outgoing=None`; invalid-MAC value-zero memo02 remains `NotMine` and never credits or records. Authenticated outgoing records keep the full MAC + sibling + nullifier checks.
+- Existing leaked-OVK/Mallory and nullifier defense tests were updated to assert the correct distinction: outgoing `payments` stay empty, while legitimate positive-value funds committed to `pk` are credited. Two new synthetic-block regressions reproduce the flows:
+  - cross-subaddress cold spend: input on subaddress 5, positive 60,000 change to subaddress 0, scanned by gap-1 wallet owning subaddress 0; balance equals watch-only 60,000 and payments stay empty;
+  - birthday restore: pre-birthday funding on subaddress 0, spend at the explicit birthday height routing 40,000 positive change to subaddress 0; restore credits the birthday note with total balance 40,000.
+- Zeroization polish: transient derived AEAD key/nonce and decrypted plaintext buffers in `verify_outgoing_record_against_tx_v1` and `verify_payment_proof_v1` are `Zeroizing`, matching `decrypt_output_plaintext`.
+
+**Verification:** `./scripts/check_invariants.sh` exit 0 (32/32 frozen hashes, unsafe gate, zero forbidden crates default/all-features); `cargo check -j 4 -p gram-wallet --release` success with zero crate warnings. Full independent `cargo test -j 4 -p gram-wallet --features test-utils --release -- --test-threads=1`: **29 passed, 0 failed** (library 1, cold real-proof E2E 2, restore/encrypted/R2 regression 8, wallet core 5, legacy wallet suite 13). Logs: [wallet tests](../phase4/r2-own-wallet-tests.log), [check](../phase4/r2-final-check.log), [invariants](../phase4/r2-invariants.log).
+
+Stop for Antigravity Phase V1-4 Round 3 quick sign-off.

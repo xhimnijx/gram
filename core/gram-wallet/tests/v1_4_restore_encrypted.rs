@@ -19,7 +19,7 @@ use gram_wallet::cold::{
     BundleChangeV1, BundleInputV1, BundleRecipientV1, ColdSignerV1, UnsignedSpendBundleV1,
     WatchOnlyWallet,
 };
-use gram_wallet::mnemonic::mnemonic_from_entropy_25_v1;
+use gram_wallet::mnemonic::{mnemonic_from_entropy_24_v1, mnemonic_from_entropy_25_v1};
 use gram_wallet::memo::{make_outgoing_record_v1, MemoV1, OutgoingRecordV1};
 use gram_wallet::payment::verify_payment_proof_v1;
 use gram_wallet::pow::{
@@ -972,7 +972,7 @@ fn mallory_funding(
 }
 
 #[test]
-fn mallory_public_address_cannot_inject_value_zero_or_positive_memo02() {
+fn mallory_public_address_cannot_authenticate_memo02_but_positive_note_credits() {
     let chain = chain_id();
     let entropy = [0x71u8; 32];
     let phrase = mnemonic_from_entropy_25_v1(&entropy, 0).unwrap();
@@ -1070,17 +1070,21 @@ fn mallory_public_address_cannot_inject_value_zero_or_positive_memo02() {
         anchor = wallet.commitment_root();
         assert_eq!(wallet.payments().count(), 0);
         assert_eq!(watch.payments.len(), 0);
-        assert!(wallet.note_status(&forged.commitment).is_none());
-        assert!(watch.notes.iter().all(|note| note.commitment != forged.commitment));
+        if value > 0 {
+            // R2-HIGH-1: the value is real incoming money committed to pk;
+            // only the unauthenticated outgoing history is rejected.
+            assert!(wallet.note_status(&forged.commitment).is_some());
+            assert!(watch.notes.iter().any(|note| note.commitment == forged.commitment));
+        } else {
+            assert!(wallet.note_status(&forged.commitment).is_none());
+            assert!(watch.notes.iter().all(|note| note.commitment != forged.commitment));
+        }
     }
-    assert_eq!(wallet.notes().count(), 1);
-    assert_eq!(walk_notes(&watch), 1);
-    assert!(wallet.notes().all(|note| note.value == 100_000));
-    assert!(watch.notes.iter().all(|note| note.value == 100_000));
-}
-
-fn walk_notes(watch: &WatchOnlyWallet) -> usize {
-    watch.notes.len()
+    assert_eq!(wallet.notes().count(), 2);
+    assert_eq!(watch.notes.len(), 2);
+    assert_eq!(wallet.total_balance(), 100_077);
+    assert!(wallet.notes().any(|note| note.value == 77));
+    assert!(watch.notes.iter().any(|note| note.value == 77));
 }
 
 #[test]
@@ -1155,8 +1159,209 @@ fn pow_wallet_defense_in_depth_rejects_valid_memo02_without_owned_nullifier() {
     let body = sc.append(coinbase_foreign(&foreign, 107, 0x9901), vec![tx]);
     wallet.scan_block(&body, &RealSpendProverV1).unwrap();
     // MAC and sibling binding both pass (ovk known in this adversarial test),
-    // but the transaction spends no wallet-owned/known nullifier.
+    // but the transaction spends no wallet-owned/known nullifier: no outgoing
+    // payment history, while the positive 77 note is still legitimate credit.
     assert_eq!(wallet.payments().count(), 0);
-    assert!(wallet.note_status(&forged.commitment).is_none());
-    assert_eq!(wallet.notes().count(), 1);
+    assert!(wallet.note_status(&forged.commitment).is_some());
+    assert_eq!(wallet.notes().count(), 2);
+    assert_eq!(wallet.total_balance(), 100_077);
+}
+
+#[test]
+fn r2_cross_subaddress_cold_spend_gap1_pow_wallet_credits_positive_change() {
+    let chain = chain_id();
+    let entropy = [0x73u8; 32];
+    let phrase25 = mnemonic_from_entropy_25_v1(&entropy, 0).unwrap();
+    let signer = ColdSignerV1::from_mnemonic_25_v1(&phrase25, "", chain, 0).unwrap();
+    let g = signer.g_pool1();
+    let pk5 = signer.derive_pk_v1(5).unwrap();
+    let pk0 = signer.derive_pk_v1(0).unwrap();
+    let foreign = WalletKeys::from_seed(chain, &[0xF9; 32], 0).unwrap();
+    let mut sc = SChain::new(chain);
+    let rho = words(0xA100, 0);
+    let rcm = words(0xA100, 1);
+    sc.append_simple(vec![CoinbaseOutputV1 {
+        value: 100_000,
+        pk: pk5,
+        rho,
+        rcm,
+    }]);
+    for height in 2..=106u64 {
+        sc.append(coinbase_foreign(&foreign, height, 0xA200 + height), Vec::new());
+    }
+    // Obtain the canonical path/root from a full-view restore.
+    let full_view_wallet = PowWallet::restore_from_mnemonic_blocks(
+        chain, &sc.blocks, &phrase25, "", 0, 6, None, 6,
+    )
+    .unwrap();
+    let anchor = full_view_wallet.commitment_root();
+    let path = full_view_wallet.commitment_path(0).unwrap();
+    let rrho = words(0xA300, 0);
+    let rrcm = words(0xA300, 1);
+    let crho = words(0xA300, 2);
+    let crcm = words(0xA300, 3);
+    let bundle = UnsignedSpendBundleV1 {
+        g_pool1: g,
+        anchor_root: anchor,
+        height: 106,
+        fee: 10_000,
+        inputs: vec![BundleInputV1 {
+            is_dummy: false,
+            subaddr: 5,
+            value: 100_000,
+            rho,
+            rcm,
+            pos_bits: pos_bits(0),
+            siblings: path,
+        }],
+        recipient: BundleRecipientV1 {
+            pk: foreign.pk,
+            ek_kem: foreign.bundle().ek_kem,
+            value: 30_000,
+            rho: rrho,
+            rcm: rrcm,
+            memo: "gap1 change credit".to_string(),
+        },
+        change: BundleChangeV1 {
+            is_self: true,
+            subaddr: 0,
+            value: 60_000,
+            rho: crho,
+            rcm: crcm,
+        },
+        exit_openings: None,
+    };
+    let prover = MockProver::new();
+    let signed = signer.sign_with_prover(&bundle, &prover).unwrap();
+    let body = sc.append(
+        coinbase_foreign(&foreign, 107, 0xA401),
+        vec![signed.transaction],
+    );
+    assert_eq!(pk0, signer.derive_pk_v1(0).unwrap());
+
+    // Gap=1 wallet owns only subaddr0: it cannot know the subaddr5 input
+    // nullifier, so outgoing auth must fail, but the 60,000 change note is
+    // real incoming credit committed to its own pk.
+    let gap1 = PowWallet::restore_from_mnemonic_blocks(
+        chain, &sc.blocks, &phrase25, "", 0, 1, None, 6,
+    )
+    .unwrap();
+    assert_eq!(gap1.payments().count(), 0);
+    assert_eq!(gap1.notes().count(), 1);
+    assert_eq!(gap1.total_balance(), 60_000);
+    assert_eq!(
+        gap1.notes().next().unwrap().commitment,
+        note_commitment_v1(&g, 60_000, &pk0, &crho, &crcm).unwrap()
+    );
+
+    let mut watch = WatchOnlyWallet::from_full_view_key(signer.full_view_key_v1(1).unwrap());
+    let mut telemetry = gram_wallet::ScanTelemetry::default();
+    for block in &sc.blocks {
+        watch.scan_block(block, &mut telemetry).unwrap();
+    }
+    let watch_total: u64 = watch.notes.iter().map(|note| note.value).sum();
+    assert_eq!(u128::from(watch_total), gap1.total_balance());
+    assert_eq!(watch_total, 60_000);
+    let _ = body;
+}
+
+#[test]
+fn r2_birthday_restore_credits_change_at_birthday_after_pre_birthday_input() {
+    let chain = chain_id();
+    let entropy = [0x74u8; 32];
+    let phrase25 = mnemonic_from_entropy_25_v1(&entropy, 0).unwrap();
+    let phrase24 = mnemonic_from_entropy_24_v1(&entropy);
+    let signer = ColdSignerV1::from_mnemonic_25_v1(&phrase25, "", chain, 0).unwrap();
+    let g = signer.g_pool1();
+    let pk0 = signer.derive_pk_v1(0).unwrap();
+    let foreign = WalletKeys::from_seed(chain, &[0xFA; 32], 0).unwrap();
+    let birthday = 107u64;
+    let mut sc = SChain::new(chain);
+    let rho = words(0xB100, 0);
+    let rcm = words(0xB100, 1);
+    sc.append_simple(vec![CoinbaseOutputV1 {
+        value: 100_000,
+        pk: pk0,
+        rho,
+        rcm,
+    }]);
+    for height in 2..=106u64 {
+        sc.append(coinbase_foreign(&foreign, height, 0xB200 + height), Vec::new());
+    }
+    let pre = PowWallet::restore_from_mnemonic_blocks(
+        chain,
+        &sc.blocks,
+        &phrase24,
+        "",
+        0,
+        1,
+        Some(birthday),
+        6,
+    )
+    .unwrap();
+    assert_eq!(pre.total_balance(), 0);
+    let anchor = pre.commitment_root();
+    let path = pre.commitment_path(0).unwrap();
+    let rrho = words(0xB300, 0);
+    let rrcm = words(0xB300, 1);
+    let crho = words(0xB300, 2);
+    let crcm = words(0xB300, 3);
+    let bundle = UnsignedSpendBundleV1 {
+        g_pool1: g,
+        anchor_root: anchor,
+        height: 106,
+        fee: 10_000,
+        inputs: vec![BundleInputV1 {
+            is_dummy: false,
+            subaddr: 0,
+            value: 100_000,
+            rho,
+            rcm,
+            pos_bits: pos_bits(0),
+            siblings: path,
+        }],
+        recipient: BundleRecipientV1 {
+            pk: foreign.pk,
+            ek_kem: foreign.bundle().ek_kem,
+            value: 50_000,
+            rho: rrho,
+            rcm: rrcm,
+            memo: "birthday change".to_string(),
+        },
+        change: BundleChangeV1 {
+            is_self: true,
+            subaddr: 0,
+            value: 40_000,
+            rho: crho,
+            rcm: crcm,
+        },
+        exit_openings: None,
+    };
+    let prover = MockProver::new();
+    let signed = signer.sign_with_prover(&bundle, &prover).unwrap();
+    sc.append(
+        coinbase_foreign(&foreign, birthday, 0xB401),
+        vec![signed.transaction],
+    );
+
+    // The 100k funding note is below birthday (and not credited); the spend
+    // occurs exactly at birthday and routes 40k positive change to subaddr0.
+    let restored = PowWallet::restore_from_mnemonic_blocks(
+        chain,
+        &sc.blocks,
+        &phrase24,
+        "",
+        0,
+        1,
+        Some(birthday),
+        6,
+    )
+    .unwrap();
+    assert_eq!(restored.payments().count(), 0);
+    assert_eq!(restored.notes().count(), 1);
+    assert_eq!(restored.total_balance(), 40_000);
+    assert_eq!(
+        restored.notes().next().unwrap().created_height,
+        birthday
+    );
 }

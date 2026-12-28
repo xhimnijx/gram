@@ -13,6 +13,7 @@ use gram_pow::{
 };
 use gram_storage::BlockTransaction;
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 use crate::{aead_key_nonce_v1, field_to_digest_v1, WalletError};
 
@@ -206,9 +207,13 @@ pub fn verify_outgoing_record_against_tx_v1(
         return Err(WalletError::NotMine);
     }
     let (key, nonce) = aead_key_nonce_v1(&record.sent_shared_secret, &g_bytes);
+    let key = Zeroizing::new(key);
+    let nonce = Zeroizing::new(nonce);
     let aad = note_aead_aad_v1(&g_bytes, ct);
-    let plaintext = aes256_gcm_decrypt(&key, &nonce, &ct[CT_V1_AEAD_RANGE], &aad)
-        .map_err(|_| WalletError::NotMine)?;
+    let plaintext = Zeroizing::new(
+        aes256_gcm_decrypt(&key, &nonce, &ct[CT_V1_AEAD_RANGE], &aad)
+            .map_err(|_| WalletError::NotMine)?,
+    );
     let (value, rho, rcm, memo) =
         decode_note_plaintext_with_memo_v1(&plaintext).map_err(|_| WalletError::NotMine)?;
     if value != record.value || rho != record.rho || rcm != record.rcm {

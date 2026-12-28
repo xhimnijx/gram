@@ -26,6 +26,8 @@ members = [
     "gram-pow",
     "gram-storage",
     "gram-rpc",
+    "gram-miner",
+    "gram-cli-v1",
     "spec/vector-generator",
 ]
 

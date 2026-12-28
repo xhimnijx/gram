@@ -1,0 +1,37 @@
+[package]
+name = "gram-miner"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Standalone open-source CPU (and optional wgpu) Argon2d v1.3 miner for Gram pool_v1"
+license = "MIT"
+
+[lib]
+name = "gram_miner"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gram-miner"
+path = "src/bin/gram-miner.rs"
+
+[dependencies]
+gram-pow = { path = "../gram-pow" }
+gram-rpc = { path = "../gram-rpc" }
+gram-wallet = { path = "../core/gram-wallet" }
+gram-types = { path = "../core/gram-types" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+hex = "=0.4.3"
+
+# Optional GPU backend. `wgpu` and every wgpu/naga crate are reachable ONLY
+# when the non-default `gpu` feature is enabled; the default dependency tree
+# contains none of them.
+[dependencies.wgpu]
+version = "=25.0.2"
+optional = true
+default-features = false
+features = ["wgsl", "dx12", "metal", "vulkan", "gles", "webgpu"]
+
+[features]
+default = []
+gpu = ["dep:wgpu"]

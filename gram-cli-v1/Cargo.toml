@@ -1,0 +1,33 @@
+[package]
+name = "gram-cli-v1"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Unified pool_v1 operator CLI (node, wallet, miner, genesis, TUI)"
+license = "MIT"
+
+[lib]
+name = "gram_cli_v1"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gram-cli-v1"
+path = "src/main.rs"
+
+[dependencies]
+gram-circuit-v1 = { path = "../gram-circuit-v1" }
+gram-net = { path = "../gram-net" }
+gram-node-v1 = { path = "../gram-node-v1" }
+gram-pow = { path = "../gram-pow" }
+gram-rpc = { path = "../gram-rpc" }
+gram-storage = { path = "../gram-storage" }
+gram-wallet = { path = "../core/gram-wallet" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "=0.10.9"
+hex = "=0.4.3"
+zeroize = { version = "=1.9.2", features = ["derive"] }
+getrandom = "=0.3.4"
+ratatui = "=0.29.0"
+crossterm = "=0.28.1"
+ctrlc = { version = "3.4", features = ["termination"] }

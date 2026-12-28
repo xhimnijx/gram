@@ -14,6 +14,7 @@ gram-storage = { path = "../gram-storage" }
 gram-types = { path = "../core/gram-types" }
 
 [dev-dependencies]
+gram-miner = { path = "../gram-miner" }
 gram-note = { path = "../core/gram-note" }
 gram-storage = { path = "../gram-storage", features = ["test-utils"] }
 gram-wallet = { path = "../core/gram-wallet" }

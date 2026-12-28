@@ -772,6 +772,27 @@ fn streaming_lexer_accepts_params_before_method_and_leading_spaces() {
 }
 
 #[test]
+fn r3_info1_whitespace_before_colons_over_64k_sendrawtransaction_succeeds() {
+    let backend = Arc::new(MockBackend::new());
+    let (handle, addr) = start(RpcConfig::loopback(0), &backend);
+    // >64 KiB body so the streaming depth-aware lexer is active. Whitespace is
+    // legal JSON in every position around ":" and between keys/tokens.
+    let raw = vec![0x77u8; 45_000];
+    let body = format!(
+        "{{ \"jsonrpc\" : \"2.0\" , \"id\" : 1 , \"params\" : [ \"{}\" ] , \"method\" : \"sendrawtransaction\" }}",
+        encode_hex(&raw)
+    );
+    assert!(body.len() > 64 * 1024);
+    let (status, _, payload) = post_raw(addr, body.as_bytes(), "");
+    assert_eq!(status, 200);
+    let response: Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(response["result"]["status"], "accepted");
+    assert_eq!(response["result"]["relay"], "stem");
+    assert_eq!(backend.send_raw_calls(), vec![raw]);
+    handle.shutdown().expect("clean shutdown");
+}
+
+#[test]
 fn large_body_budget_returns_503_when_exhausted_and_recovers() {
     use std::io::Write;
     let backend = Arc::new(MockBackend::new());

@@ -38,9 +38,11 @@ jobs:
         run: ./scripts/check_invariants.sh
       - name: Check active pool_v1 crates
         run: >-
-          cargo check -j 4
+          cargo check -j 4 --release
           -p gram-circuit-v1 -p gram-pow -p gram-storage
-          -p gram-mempool -p gram-wallet --release
+          -p gram-mempool -p gram-wallet
+          -p gram-net -p gram-rpc -p gram-node-v1
+          -p gram-miner -p gram-cli-v1
 
   fast-tests:
     name: fast non-STARK tests
@@ -63,6 +65,16 @@ jobs:
         run: cargo test -j 4 -p gram-wallet --features test-utils --release --test v1_4_wallet_core -- --test-threads=1
       - name: gram-storage library tests
         run: cargo test -j 4 -p gram-storage --release --lib -- --test-threads=1
+      - name: gram-net release tests
+        run: cargo test -j 4 -p gram-net --release
+      - name: gram-rpc release tests
+        run: cargo test -j 4 -p gram-rpc --release
+      - name: gram-node-v1 node/API tests
+        run: cargo test -j 4 -p gram-node-v1 --test v1_node --release
+      - name: gram-miner release tests
+        run: cargo test -j 4 -p gram-miner --release
+      - name: gram-cli-v1 release tests
+        run: cargo test -j 4 -p gram-cli-v1 --release
 
   real-stark-e2e:
     name: real Plonky3 E2E
@@ -87,3 +99,17 @@ jobs:
         run: cargo test -j 4 -p gram-storage --features test-utils --release -- --test-threads=1
       - name: gram-wallet full release tests
         run: cargo test -j 4 -p gram-wallet --features test-utils --release -- --test-threads=1
+      - name: gram-net full release tests
+        run: cargo test -j 4 -p gram-net --release
+      - name: gram-rpc full release tests
+        run: cargo test -j 4 -p gram-rpc --release
+      - name: gram-node-v1 real-proof E2E
+        run: cargo test -j 4 -p gram-node-v1 --test e2e_real_proof --release -- --nocapture
+      - name: gram-node-v1 chaos soak
+        run: cargo test -j 4 -p gram-node-v1 --test chaos_soak --release -- --nocapture
+      - name: gram-miner full release tests
+        run: cargo test -j 4 -p gram-miner --release
+      - name: gram-cli-v1 full release tests
+        run: cargo test -j 4 -p gram-cli-v1 --release
+      - name: Reproducible release artifacts
+        run: ./scripts/build_release.sh --locked

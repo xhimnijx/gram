@@ -889,6 +889,11 @@ impl LargeBodyLexer {
                     self.primitive = true;
                     continue;
                 }
+                // R3-INFO-1: JSON whitespace is allowed between a depth-1 key
+                // string and its colon. Skip it BEFORE consuming pending_key.
+                if byte.is_ascii_whitespace() {
+                    continue;
+                }
                 if let Some(kind) = self.pending_key.take() {
                     if byte == b':' {
                         self.value_key = Some(kind);
@@ -897,9 +902,6 @@ impl LargeBodyLexer {
                     return LexDecision::Reject {
                         message: "malformed top-level JSON-RPC member",
                     };
-                }
-                if byte.is_ascii_whitespace() {
-                    continue;
                 }
                 if self.top_expect_key {
                     if byte == b'"' {

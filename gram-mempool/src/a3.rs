@@ -34,7 +34,7 @@ use gram_pow::{
     validate_turnstile_exit_v1, CiphertextV1, DigestV1, PowError, TxKindV1, COINBASE_V1_MAX_LEN,
     CT_V1_LEN, EXIT_OPENINGS_V1_LEN, HEADER_LEN, MAX_BLOCK_BYTES, MAX_REGULAR_TXS,
 };
-use gram_storage::{coinbase_output_commitment_v1, Storage, StorageError};
+use gram_storage::{Storage, StorageError};
 use gram_types::{hash_tagged, Hash};
 use p3_field::PrimeField32;
 use sha2::{Digest as _, Sha512};
@@ -121,9 +121,10 @@ pub trait ChainStateView {
     fn is_confirmed_txid(&self, txid: &Hash) -> bool;
 }
 
-/// Read-only `gram_storage::Storage` adapter. Storage has no public
-/// commitment-membership or canonical-txid index, so these two queries scan the
-/// committed tables. Any storage error is treated conservatively as rejection.
+/// Read-only `gram_storage::Storage` adapter. V1-5 storage exposes O(1)
+/// active-commitment, immature-coinbase-refcount and confirmed-txid indexes
+/// maintained atomically with connect/disconnect; no chain/leaf scan is needed
+/// here. Any storage error is treated conservatively as rejection.
 impl ChainStateView for Storage {
     fn g_pool1(&self) -> DigestV1 {
         Storage::g_pool1(self)
@@ -141,54 +142,7 @@ impl ChainStateView for Storage {
     }
 
     fn is_known_commitment(&self, commitment: &DigestV1) -> bool {
-        let Ok(state) = Storage::state(self) else {
-            return true;
-        };
-        for index in 0..state.commitment_leaf_count {
-            match Storage::commitment_leaf(self, index) {
-                Ok(Some(leaf)) if &leaf == commitment => return true,
-                Ok(Some(_)) => {}
-                _ => return true,
-            }
-        }
-        let Ok(tip) = Storage::tip(self) else {
-            return true;
-        };
-        if tip.height >= 1 {
-            let window_start = tip
-                .height
-                .saturating_sub(COINBASE_MATURITY.saturating_sub(1))
-                .max(1);
-            let g_pool1 = Storage::g_pool1(self);
-            let mut block_id = tip.block_id;
-            let mut height = tip.height;
-            while height >= window_start {
-                let Ok(Some(header)) = Storage::header_by_id(self, &block_id) else {
-                    return true;
-                };
-                if header.height != height {
-                    return true;
-                }
-                let Ok(Some(body)) = Storage::block_by_id(self, &block_id) else {
-                    return true;
-                };
-                if let Some(coinbase) = &body.coinbase {
-                    for output in &coinbase.outputs {
-                        match coinbase_output_commitment_v1(&g_pool1, output) {
-                            Ok(candidate) if &candidate == commitment => return true,
-                            Ok(_) => {}
-                            Err(_) => return true,
-                        }
-                    }
-                }
-                if height == window_start {
-                    break;
-                }
-                block_id = header.parent_block_id;
-                height -= 1;
-            }
-        }
-        false
+        Storage::is_known_commitment(self, commitment).unwrap_or(true)
     }
 
     fn anchor_allowed(&self, anchor: &DigestV1) -> bool {
@@ -196,32 +150,7 @@ impl ChainStateView for Storage {
     }
 
     fn is_confirmed_txid(&self, txid: &Hash) -> bool {
-        let Ok(tip) = Storage::tip(self) else {
-            return true;
-        };
-        let mut block_id = tip.block_id;
-        for _ in 0..=tip.height {
-            let Ok(Some(header)) = Storage::header_by_id(self, &block_id) else {
-                return true;
-            };
-            // The genesis block is header-only and storage does not persist a
-            // separate body row for it; it can never confirm a regular txid.
-            if header.height == 0 {
-                return false;
-            }
-            let Ok(Some(body)) = Storage::block_by_id(self, &block_id) else {
-                return true;
-            };
-            for tx in &body.transactions {
-                match tx.txid() {
-                    Ok(confirmed) if &confirmed == txid => return true,
-                    Ok(_) => {}
-                    Err(_) => return true,
-                }
-            }
-            block_id = header.parent_block_id;
-        }
-        true
+        Storage::is_confirmed_txid(self, txid).unwrap_or(true)
     }
 }
 
@@ -500,6 +429,10 @@ struct AcceptedEntry {
     item: MempoolTx,
     txid: Hash,
     encoded_len: usize,
+    /// V1-5 / R2-LOW-1: canonical tip height at which this accepted proof was
+    /// admitted.  Kept on the live entry so reproof cooldown does not depend on
+    /// the bounded `seen` history outliving every later acceptance.
+    accepted_height: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -998,11 +931,19 @@ impl Mempool {
             .map(|key| key.proof_sha512)
     }
 
-    fn trim_seen(&mut self) {
+    fn trim_seen(&mut self, protect: Option<&Hash>) {
         while self.seen.len() > self.config.max_seen {
+            // R2-LOW-1: never trim the seen record of a still-live accepted
+            // transaction.  Otherwise a long-lived accepted entry silently
+            // loses its proof height and an immediate re-proof is treated as
+            // if it had just been accepted at the current tip.
             let victim = self
                 .seen
                 .iter()
+                .filter(|(id, _)| {
+                    !self.accepted.contains_key(*id)
+                        && protect.map_or(true, |protected| protected != *id)
+                })
                 .min_by_key(|(id, record)| (record.last_seq, **id))
                 .map(|(id, _)| *id);
             let Some(victim) = victim else {
@@ -1055,7 +996,10 @@ impl Mempool {
                     last_seq: seq,
                 },
             );
-            self.trim_seen();
+            // The just-inserted record is not yet in `accepted` at this call
+            // site (finish_job inserts the live entry immediately afterwards),
+            // so protect it explicitly in addition to all live accepted ids.
+            self.trim_seen(Some(&txid));
         }
     }
 
@@ -1275,17 +1219,23 @@ impl Mempool {
                 item,
                 txid,
                 encoded_len: info.encoded_len,
+                accepted_height: tip_height,
             });
             return Ok(Admission::Accepted { txid });
         }
 
         if known_proof.is_some() {
-            let last_height = self
-                .seen
-                .get(&txid)
-                .and_then(|record| record.last_job_height)
-                .or_else(|| {
-                    if replaces_accepted {
+                let last_height = self
+                    .seen
+                    .get(&txid)
+                    .and_then(|record| record.last_job_height)
+                    .or_else(|| {
+                        self.accepted
+                            .get(&txid)
+                            .map(|entry| entry.accepted_height)
+                    })
+                    .or_else(|| {
+                        if replaces_accepted {
                         Some(tip_height)
                     } else {
                         None
@@ -1460,6 +1410,7 @@ impl Mempool {
                     item: entry.item,
                     txid: entry.txid,
                     encoded_len: entry.encoded_len,
+                    accepted_height: info.tip_height,
                 });
                 Ok(Admission::Accepted { txid: *txid })
             }
@@ -1712,6 +1663,7 @@ impl Mempool {
                 item: entry.item,
                 txid,
                 encoded_len: entry.encoded_len,
+                accepted_height: info.tip_height,
             });
         }
         dropped.sort_by_key(|drop| drop.txid);

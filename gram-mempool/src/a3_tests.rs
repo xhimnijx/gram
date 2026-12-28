@@ -8,7 +8,6 @@ use gram_pow::{
 };
 use gram_storage::BlockTransaction;
 use gram_types::Hash;
-use p3_field::PrimeField32;
 use sha2::{Digest as _, Sha512};
 
 use super::*;
@@ -1546,6 +1545,92 @@ fn storage_chain_view_adapter_reads_genesis_and_empty_sets() {
     assert!(!ChainStateView::is_confirmed_txid(view, &[0x55u8; 64]));
     drop(storage);
     let _ = std::fs::remove_file(&path);
+}
+
+// R2-LOW-1 regression: a long-lived accepted transaction must survive more
+// than `max_seen` later acceptances, retain its original accepted height for
+// cooldown, and unlock a re-proof at exactly accepted_height + cooldown.
+#[test]
+fn r2_low_1_long_lived_accepted_survives_seen_trim_and_reproof_unlocks() {
+    let fixture = Fixture::new();
+    let mut view = fixture.view.clone();
+    let mut config = bulk_config();
+    config.max_seen = 2;
+    let mut mempool = Mempool::new(config);
+    let clock = ManualClock::new(0);
+    let peer = RateKey::new(12);
+    let accept = CountingProofVerifier::new(AcceptAll);
+
+    let long_lived = fixture.item(70_001, 10, 70_001);
+    let txid = long_lived.txid().unwrap();
+    assert_eq!(
+        mempool
+            .submit_and_verify(long_lived.clone(), &view, peer, &clock, &accept)
+            .unwrap(),
+        Admission::Accepted { txid }
+    );
+    assert_eq!(
+        mempool
+            .seen
+            .get(&txid)
+            .and_then(|record| record.last_job_height),
+        Some(100)
+    );
+    assert_eq!(mempool.accepted.get(&txid).unwrap().accepted_height, 100);
+
+    // Six later acceptances (> max_seen=2) at the same tip must not evict the
+    // live accepted transaction's seen/proof-height record.
+    for offset in 0..6u64 {
+        let other = fixture.item(71_000 + offset, 10, 71_000 + offset as u32);
+        assert!(matches!(
+            mempool
+                .submit_and_verify(other, &view, peer, &clock, &accept)
+                .unwrap(),
+            Admission::Accepted { .. }
+        ));
+    }
+    assert!(mempool.is_accepted(&txid));
+    assert_eq!(
+        mempool
+            .seen
+            .get(&txid)
+            .and_then(|record| record.last_job_height),
+        Some(100),
+        "live accepted seen record must survive trimming"
+    );
+    assert_eq!(mempool.seen_count(), 7, "all seven are live accepted entries");
+    assert_eq!(mempool.accepted.get(&txid).unwrap().accepted_height, 100);
+
+    // Just before the cooldown expires the replacement is rejected with the
+    // original accepted height (not a fresh tip-height anchor).
+    let mut reproof = long_lived.clone();
+    reproof.proof = small_proof(79_999);
+    view.tip_height = 105;
+    assert_eq!(
+        mempool.submit(reproof.clone(), &view, peer, &clock),
+        Err(MempoolError::ReproofCooldown { next_height: 106 })
+    );
+    assert!(mempool.is_accepted(&txid));
+
+    // At accepted_height + cooldown (100 + 6) the re-proof is accepted and
+    // atomically replaces the old proof/receipt.
+    view.tip_height = 106;
+    assert_eq!(
+        mempool
+            .submit_and_verify(reproof, &view, peer, &clock, &accept)
+            .unwrap(),
+        Admission::Accepted { txid }
+    );
+    assert!(mempool.is_accepted(&txid));
+    assert_eq!(mempool.accepted.get(&txid).unwrap().accepted_height, 106);
+    assert_eq!(
+        mempool
+            .seen
+            .get(&txid)
+            .and_then(|record| record.last_job_height),
+        Some(106)
+    );
+    assert_eq!(accept.calls(), 8);
 }
 
 #[test]

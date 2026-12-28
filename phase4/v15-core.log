@@ -1,0 +1,26 @@
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+    Finished `release` profile [optimized] target(s) in 4.22s
+     Running unittests src/lib.rs (target/release/deps/gram_storage-cebdc86f4ae448b4)
+
+running 4 tests
+test trees::tests::v1_384_bit_radix_smt_matches_naive_oracle_and_compresses ... ok
+test trees::tests::v1_poseidon_commitment_tree_zero_to_512_matches_independent_oracle ... ok
+test types::tests::block_body_decode_rejects_input_above_max_block_bytes ... ok
+test types::tests::undo_decode_rejects_every_hostile_vector_count_before_allocation ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.54s
+
+     Running tests/v1_2_core.rs (target/release/deps/v1_2_core-ef0aab5e84b9dd6e)
+
+running 6 tests
+test corrupt_undo_and_truncated_undo_abort_without_state_change ... ok
+test dynamic_coinbase_counts_under_mint_maturity_activation_and_rollback ... ok
+test genesis_validation_schema_v2_reopen_and_pinned_identity ... ok
+test open_rejects_corrupted_tip_root_and_genesis_header ... ok
+test reorg_failpoints_coinbase_only_are_atomic_resumable_and_invisible ... ok
+test under_mint_does_not_break_supply_invariant_and_burned_is_exact ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 27.78s
+

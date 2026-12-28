@@ -23,6 +23,11 @@ pub const TABLE_VERIFIED_PROOFS: BytesTable =
     TableDefinition::new("gram/v2/verified_proofs");
 pub const TABLE_UNDO: BytesTable = TableDefinition::new("gram/v2/undo");
 pub const TABLE_REORG_JOURNAL: BytesTable = TableDefinition::new("gram/v2/reorg_journal");
+/// V1-5 additive tables.  Existing rows/encodings are unchanged.
+pub const TABLE_BLOCKS_STRIPPED: BytesTable = TableDefinition::new("gram/v2/blocks_stripped");
+pub const TABLE_IMMATURE_INDEX: BytesTable = TableDefinition::new("gram/v2/immature_index");
+pub const TABLE_CONFIRMED_TXIDS: BytesTable = TableDefinition::new("gram/v2/confirmed_txids");
+pub const TABLE_CANONICAL_HEIGHT: BytesTable = TableDefinition::new("gram/v2/canonical_height");
 
 /// Numeric ids are used inside `Pending`/`BeforeImage`; they are a stable part
 /// of the undo format (changing them is a schema version bump).
@@ -42,8 +47,12 @@ pub const ID_WORK: u8 = 12;
 pub const ID_VERIFIED_PROOFS: u8 = 13;
 pub const ID_UNDO: u8 = 14;
 pub const ID_REORG_JOURNAL: u8 = 15;
+pub const ID_IMMATURE_INDEX: u8 = 16;
+pub const ID_CONFIRMED_TXIDS: u8 = 17;
+pub const ID_CANONICAL_HEIGHT: u8 = 18;
+pub const ID_BLOCKS_STRIPPED: u8 = 19;
 
-pub const ALL_TABLES: [BytesTable; 16] = [
+pub const ALL_TABLES: [BytesTable; 20] = [
     TABLE_META,
     TABLE_HEADERS,
     TABLE_BLOCKS,
@@ -60,6 +69,10 @@ pub const ALL_TABLES: [BytesTable; 16] = [
     TABLE_VERIFIED_PROOFS,
     TABLE_UNDO,
     TABLE_REORG_JOURNAL,
+    TABLE_BLOCKS_STRIPPED,
+    TABLE_IMMATURE_INDEX,
+    TABLE_CONFIRMED_TXIDS,
+    TABLE_CANONICAL_HEIGHT,
 ];
 
 pub fn table_for_id(id: u8) -> Option<BytesTable> {
@@ -80,6 +93,10 @@ pub fn table_for_id(id: u8) -> Option<BytesTable> {
         ID_VERIFIED_PROOFS => Some(TABLE_VERIFIED_PROOFS),
         ID_UNDO => Some(TABLE_UNDO),
         ID_REORG_JOURNAL => Some(TABLE_REORG_JOURNAL),
+        ID_IMMATURE_INDEX => Some(TABLE_IMMATURE_INDEX),
+        ID_CONFIRMED_TXIDS => Some(TABLE_CONFIRMED_TXIDS),
+        ID_CANONICAL_HEIGHT => Some(TABLE_CANONICAL_HEIGHT),
+        ID_BLOCKS_STRIPPED => Some(TABLE_BLOCKS_STRIPPED),
         _ => None,
     }
 }
@@ -88,7 +105,7 @@ pub fn table_for_id(id: u8) -> Option<BytesTable> {
 /// chain data (headers/blocks/work/proofs/undo/journal) deliberately persists
 /// disconnected branch data.
 pub fn is_state_table(id: u8) -> bool {
-    id <= ID_EXIT_CLAIMS
+    id <= ID_EXIT_CLAIMS || matches!(id, ID_IMMATURE_INDEX | ID_CONFIRMED_TXIDS | ID_CANONICAL_HEIGHT)
 }
 
 // Meta keys.  The values are canonical little-endian/binary blobs.
@@ -124,3 +141,5 @@ pub const M_SUPPLY_FEES_REMINTED: &[u8] = b"supply.fees_reminted";
 pub const M_SUPPLY_EXIT_CLAIMS: &[u8] = b"supply.exit_claims";
 pub const M_SUPPLY_BURNED: &[u8] = b"supply.burned";
 pub const M_POOL_VERSION: &[u8] = b"pool.version";
+pub const M_PRUNE_MODE: &[u8] = b"prune.mode";
+pub const M_PRUNED_BELOW: &[u8] = b"pruned_below";

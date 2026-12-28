@@ -32,3 +32,8 @@ required-features = ["test-utils"]
 name = "v1_2_extra"
 path = "tests/v1_2_extra.rs"
 required-features = ["test-utils"]
+
+[[test]]
+name = "v1_5_pruning"
+path = "tests/v1_5_pruning.rs"
+required-features = ["test-utils"]

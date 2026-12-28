@@ -86,6 +86,12 @@ pub enum StorageError {
     MissingBlock(Hash),
     SupplyInvariant(String),
     Failpoint(&'static str),
+    /// Requested data was removed by the configured pruning mode.
+    Pruned,
+    /// The requested rollback/reorg crosses the persisted pruning floor.
+    PrunedHistory,
+    /// A database opened with a different persisted `PruneMode`.
+    PruneModeMismatch,
 }
 
 impl fmt::Display for StorageError {
@@ -112,6 +118,15 @@ impl fmt::Display for StorageError {
             Self::MissingBlock(id) => write!(f, "missing persisted block {id:02x?}"),
             Self::SupplyInvariant(message) => write!(f, "supply invariant violated: {message}"),
             Self::Failpoint(name) => write!(f, "injected failpoint: {name}"),
+            Self::Pruned => write!(f, "block body/proof was pruned by the configured PruneMode"),
+            Self::PrunedHistory => write!(
+                f,
+                "rollback/reorg would cross the persisted pruning floor"
+            ),
+            Self::PruneModeMismatch => write!(
+                f,
+                "database was opened with a different persisted prune mode"
+            ),
         }
     }
 }
@@ -140,6 +155,88 @@ pub enum ValidationMode {
     /// exists for internal tests or an explicit `test-utils` feature build.
     #[cfg(any(test, feature = "test-utils"))]
     SkipPow,
+}
+
+/// V1-5 additive pruning policy.  `Archive` is the default and stores every
+/// full body/proof forever.  `Proofs` keeps the last `keep_blocks` canonical
+/// blocks full and strips only `ProofV1` bytes from older canonical bodies;
+/// `Consensus` keeps the last `keep_blocks` full and drops older bodies while
+/// retaining headers and every consensus tree/counter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PruneMode {
+    #[default]
+    Archive,
+    Proofs { keep_blocks: u64 },
+    Consensus { keep_blocks: u64 },
+}
+
+impl PruneMode {
+    pub const MIN_KEEP_BLOCKS: u64 = 2000;
+
+    pub fn keep_blocks(self) -> Option<u64> {
+        match self {
+            Self::Archive => None,
+            Self::Proofs { keep_blocks } | Self::Consensus { keep_blocks } => Some(keep_blocks),
+        }
+    }
+
+    fn validate(self) -> Result<(), StorageError> {
+        if let Some(keep) = self.keep_blocks() {
+            if keep < Self::MIN_KEEP_BLOCKS {
+                return Err(StorageError::InvalidInput(format!(
+                    "PruneMode keep_blocks {keep} is below the floor {}",
+                    Self::MIN_KEEP_BLOCKS
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn encode(self) -> Vec<u8> {
+        match self {
+            Self::Archive => vec![0u8],
+            Self::Proofs { keep_blocks } => {
+                let mut out = vec![1u8];
+                out.extend_from_slice(&keep_blocks.to_le_bytes());
+                out
+            }
+            Self::Consensus { keep_blocks } => {
+                let mut out = vec![2u8];
+                out.extend_from_slice(&keep_blocks.to_le_bytes());
+                out
+            }
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, StorageError> {
+        match bytes.first().copied() {
+            Some(0) if bytes.len() == 1 => Ok(Self::Archive),
+            Some(tag @ (1 | 2)) if bytes.len() == 9 => {
+                let keep_blocks = u64::from_le_bytes(bytes[1..9].try_into().unwrap());
+                if keep_blocks < Self::MIN_KEEP_BLOCKS {
+                    return Err(StorageError::CorruptState(format!(
+                        "persisted PruneMode keep_blocks {keep_blocks} below floor"
+                    )));
+                }
+                if tag == 1 {
+                    Ok(Self::Proofs { keep_blocks })
+                } else {
+                    Ok(Self::Consensus { keep_blocks })
+                }
+            }
+            _ => Err(StorageError::CorruptState(
+                "invalid persisted PruneMode encoding".into(),
+            )),
+        }
+    }
+}
+
+/// Result of an idempotent `Storage::prune` invocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PruneOutcome {
+    pub mode: PruneMode,
+    pub pruned_below: u64,
+    pub blocks_pruned: u64,
 }
 
 /// Template for `seal_next_block`: the caller supplies timestamp, nonce,
@@ -226,6 +323,7 @@ pub struct Storage {
     g_pool1: DigestV1,
     empty_root: Hash,
     mode: ValidationMode,
+    prune_mode: PruneMode,
 }
 
 impl Storage {
@@ -236,7 +334,31 @@ impl Storage {
         g: Hash,
         expected_empty_state_root: Option<Hash>,
     ) -> Result<Self, StorageError> {
-        Self::open_inner(path, g, expected_empty_state_root, ValidationMode::Strict, None)
+        Self::open_inner(
+            path,
+            g,
+            expected_empty_state_root,
+            ValidationMode::Strict,
+            None,
+            PruneMode::Archive,
+        )
+    }
+
+    /// Strict production open with an explicit persisted pruning policy.
+    pub fn open_with_prune(
+        path: impl AsRef<Path>,
+        g: Hash,
+        expected_empty_state_root: Option<Hash>,
+        prune_mode: PruneMode,
+    ) -> Result<Self, StorageError> {
+        Self::open_inner(
+            path,
+            g,
+            expected_empty_state_root,
+            ValidationMode::Strict,
+            None,
+            prune_mode,
+        )
     }
 
     /// Strict production open which additionally pins the stored canonical
@@ -254,6 +376,25 @@ impl Storage {
             expected_empty_state_root,
             ValidationMode::Strict,
             Some(expected_genesis_id),
+            PruneMode::Archive,
+        )
+    }
+
+    /// Pinned-genesis production open with an explicit persisted pruning mode.
+    pub fn open_pinned_with_prune(
+        path: impl AsRef<Path>,
+        g: Hash,
+        expected_empty_state_root: Option<Hash>,
+        prune_mode: PruneMode,
+        expected_genesis_id: Hash,
+    ) -> Result<Self, StorageError> {
+        Self::open_inner(
+            path,
+            g,
+            expected_empty_state_root,
+            ValidationMode::Strict,
+            Some(expected_genesis_id),
+            prune_mode,
         )
     }
 
@@ -264,7 +405,32 @@ impl Storage {
         expected_empty_state_root: Option<Hash>,
         mode: ValidationMode,
     ) -> Result<Self, StorageError> {
-        Self::open_inner(path, g, expected_empty_state_root, mode, None)
+        Self::open_inner(
+            path,
+            g,
+            expected_empty_state_root,
+            mode,
+            None,
+            PruneMode::Archive,
+        )
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn open_with_mode_and_prune(
+        path: impl AsRef<Path>,
+        g: Hash,
+        expected_empty_state_root: Option<Hash>,
+        mode: ValidationMode,
+        prune_mode: PruneMode,
+    ) -> Result<Self, StorageError> {
+        Self::open_inner(
+            path,
+            g,
+            expected_empty_state_root,
+            mode,
+            None,
+            prune_mode,
+        )
     }
 
     fn open_inner(
@@ -273,7 +439,9 @@ impl Storage {
         expected_empty_state_root: Option<Hash>,
         mode: ValidationMode,
         expected_genesis_id: Option<Hash>,
+        prune_mode: PruneMode,
     ) -> Result<Self, StorageError> {
+        prune_mode.validate()?;
         let g_pool1 = hash_pool_v1(&g);
         let empty_root = empty_state_root(&g);
         if let Some(expected) = expected_empty_state_root {
@@ -284,15 +452,17 @@ impl Storage {
             }
         }
         let db = Database::create(path).map_err(db_error)?;
-        ensure_schema(&db, &g, &empty_root)?;
+        ensure_schema(&db, &g, &empty_root, prune_mode)?;
         let storage = Self {
             db,
             g,
             g_pool1,
             empty_root,
             mode,
+            prune_mode,
         };
         storage.validate_identity(expected_genesis_id)?;
+        storage.initialize_prune_metadata()?;
         // Validate the committed tip summary eagerly: a corrupted state root
         // or malformed height must make open fail, not surface only on a later
         // tip()/state() call.
@@ -327,6 +497,71 @@ impl Storage {
 
     pub fn validation_mode(&self) -> ValidationMode {
         self.mode
+    }
+
+    pub fn prune_mode(&self) -> PruneMode {
+        self.prune_mode
+    }
+
+    /// Lowest height that may remain as a canonical tip after rollback.  Zero
+    /// means no history has been pruned and full rollback is allowed.
+    pub fn pruned_below(&self) -> Result<u64, StorageError> {
+        let rt = self.db.begin_read().map_err(db_error)?;
+        match read_get(&rt, TABLE_META, M_PRUNED_BELOW)? {
+            Some(bytes) => decode_u64(&bytes),
+            None => Ok(0),
+        }
+    }
+
+    fn initialize_prune_metadata(&self) -> Result<(), StorageError> {
+        let (persisted_mode, below_present) = {
+            let rt = self.db.begin_read().map_err(db_error)?;
+            let mode_bytes = read_get(&rt, TABLE_META, M_PRUNE_MODE)?;
+            let below = read_get(&rt, TABLE_META, M_PRUNED_BELOW)?;
+            match mode_bytes {
+                Some(bytes) => (Some(PruneMode::decode(&bytes)?), below.is_some()),
+                None => {
+                    if below.is_some() {
+                        return Err(StorageError::CorruptState(
+                            "pruned_below exists without prune.mode".into(),
+                        ));
+                    }
+                    (None, false)
+                }
+            }
+        };
+        match persisted_mode {
+            Some(stored) => {
+                if stored != self.prune_mode {
+                    return Err(StorageError::PruneModeMismatch);
+                }
+                if !below_present {
+                    let mut txn = self.db.begin_write().map_err(db_error)?;
+                    txn.set_durability(Durability::Immediate).map_err(db_error)?;
+                    tx_put(&txn, TABLE_META, M_PRUNED_BELOW, &0u64.to_le_bytes())?;
+                    txn.commit().map_err(db_error)?;
+                }
+            }
+            None => {
+                // A pre-V1-5 database has no mode rows and is Archive.  Opening
+                // it as Proofs/Consensus is a different-mode open and must fail
+                // instead of silently enabling pruning on old data.
+                if self.prune_mode != PruneMode::Archive {
+                    return Err(StorageError::PruneModeMismatch);
+                }
+                let mut txn = self.db.begin_write().map_err(db_error)?;
+                txn.set_durability(Durability::Immediate).map_err(db_error)?;
+                tx_put(
+                    &txn,
+                    TABLE_META,
+                    M_PRUNE_MODE,
+                    &self.prune_mode.encode(),
+                )?;
+                tx_put(&txn, TABLE_META, M_PRUNED_BELOW, &0u64.to_le_bytes())?;
+                txn.commit().map_err(db_error)?;
+            }
+        }
+        Ok(())
     }
 
     fn validate_identity(
@@ -596,6 +831,13 @@ impl Storage {
             return Err(StorageError::AlreadyInitialized);
         }
         tx_put(&txn, TABLE_HEADERS, &block_id, &header.encode())?;
+        // V1-5 canonical height index includes the genesis header id.
+        tx_put(
+            &txn,
+            TABLE_CANONICAL_HEIGHT,
+            &0u64.to_le_bytes(),
+            &block_id,
+        )?;
         tx_put(&txn, TABLE_META, M_GENESIS_ID, &block_id)?;
         tx_put(&txn, TABLE_META, M_GENESIS_TIME, &genesis_time.to_le_bytes())?;
         tx_put(&txn, TABLE_META, M_GENESIS_NONCE, &expected_nonce.to_le_bytes())?;
@@ -774,6 +1016,25 @@ impl Storage {
     /// Validate and canonically connect `body` to the current tip.  All state
     /// writes, the header/body/work rows, verified proof records, tip metadata
     /// and the undo record commit in one immediate-durability transaction.
+    /// In non-Archive pruning modes, newly eligible old canonical bodies are
+    /// pruned in this same transaction (see `PruneMode`).
+    pub fn prune(&mut self) -> Result<PruneOutcome, StorageError> {
+        self.ensure_no_journal()?;
+        let tip = self.tip()?;
+        if self.prune_mode == PruneMode::Archive {
+            return Ok(PruneOutcome {
+                mode: self.prune_mode,
+                pruned_below: self.pruned_below()?,
+                blocks_pruned: 0,
+            });
+        }
+        let mut txn = self.db.begin_write().map_err(db_error)?;
+        txn.set_durability(Durability::Immediate).map_err(db_error)?;
+        let outcome = prune_in_txn(&txn, self.prune_mode, tip.height)?;
+        txn.commit().map_err(db_error)?;
+        Ok(outcome)
+    }
+
     pub fn connect_block(
         &mut self,
         body: &BlockBody,
@@ -802,6 +1063,12 @@ impl Storage {
         }
         apply_execution(&txn, body, &execution)?;
         write_verified_proofs(&txn, body)?;
+        // V1-5: non-Archive modes prune canonical history in the very same
+        // immediate transaction as the block/write/index update, so a crash
+        // can never observe mixed prune/consensus state.
+        if self.prune_mode != PruneMode::Archive {
+            prune_in_txn(&txn, self.prune_mode, body.header.height)?;
+        }
         txn.commit().map_err(db_error)?;
         Ok(ConnectOutcome {
             block_id,
@@ -820,6 +1087,13 @@ impl Storage {
     /// the disconnected branch are preserved by ID.
     pub fn rollback_tip(&mut self) -> Result<RollbackOutcome, StorageError> {
         self.ensure_no_journal()?;
+        let tip = self.tip()?;
+        if tip.height == 0 {
+            return Err(StorageError::CannotRollback);
+        }
+        if tip.height - 1 < self.pruned_below()? {
+            return Err(StorageError::PrunedHistory);
+        }
         let mut txn = self.db.begin_write().map_err(db_error)?;
         txn.set_durability(Durability::Immediate).map_err(db_error)?;
         let (undo, prior) = rollback_tip_in_txn(&txn, &self.g_pool1)?;
@@ -836,6 +1110,12 @@ impl Storage {
     /// `begin_reorg`/`resume_reorg` for crash-resumable deep reorgs.
     pub fn rollback_to(&mut self, ancestor: Hash) -> Result<u64, StorageError> {
         self.ensure_no_journal()?;
+        let ancestor_header = self
+            .header_by_id(&ancestor)?
+            .ok_or(StorageError::MissingBlock(ancestor))?;
+        if ancestor_header.height < self.pruned_below()? {
+            return Err(StorageError::PrunedHistory);
+        }
         let mut count = 0u64;
         loop {
             let tip = self.tip()?;
@@ -872,6 +1152,13 @@ impl Storage {
         let from_tip = state.tip_id;
         let common_header = read_header(&rt, &common_ancestor)?
             .ok_or(StorageError::MissingBlock(common_ancestor))?;
+        let floor = match read_get(&rt, TABLE_META, M_PRUNED_BELOW)? {
+            Some(bytes) => decode_u64(&bytes)?,
+            None => 0,
+        };
+        if common_header.height < floor {
+            return Err(StorageError::PrunedHistory);
+        }
         if read_header(&rt, &target_tip)?.is_none() {
             return Err(StorageError::MissingBlock(target_tip));
         }
@@ -1045,6 +1332,17 @@ impl Storage {
             }
             match journal.phase {
                 ReorgPhase::Disconnecting => {
+                    let common_height = self
+                        .header_by_id(&journal.common_ancestor)?
+                        .ok_or_else(|| {
+                            StorageError::CorruptState(
+                                "journal common ancestor header missing".into(),
+                            )
+                        })?
+                        .height;
+                    if common_height < self.pruned_below()? {
+                        return Err(StorageError::PrunedHistory);
+                    }
                     if journal.cursor == journal.common_ancestor {
                         // Repair an older/partially normalised journal phase.
                         let mut txn = self.db.begin_write().map_err(db_error)?;
@@ -1320,7 +1618,197 @@ impl Storage {
 
     pub fn block_by_id(&self, block_id: &Hash) -> Result<Option<BlockBody>, StorageError> {
         let rt = self.db.begin_read().map_err(db_error)?;
-        read_block(&rt, block_id, &self.g)
+        match self.prune_mode {
+            // Proofs keeps a proof-stripped row for old canonical blocks, so
+            // this best-effort accessor still serves wallet scanning/restore.
+            PruneMode::Proofs { .. } => read_full_or_stripped_block(&rt, block_id, &self.g),
+            // Archive has full bodies; Consensus drops old bodies entirely.
+            PruneMode::Archive | PruneMode::Consensus { .. } => {
+                read_block(&rt, block_id, &self.g)
+            }
+        }
+    }
+
+    /// V1-5 explicit full-body accessor.  Old pruned bodies return
+    /// `StorageError::Pruned`; truly missing blocks return `MissingBlock`.
+    pub fn load_full_block(&self, block_id: &Hash) -> Result<BlockBody, StorageError> {
+        let rt = self.db.begin_read().map_err(db_error)?;
+        if let Some(body) = read_full_block_raw(&rt, block_id, &self.g)? {
+            return Ok(body);
+        }
+        if let Some(header) = read_header(&rt, block_id)? {
+            if header.height == 0 {
+                return Ok(BlockBody::genesis(header));
+            }
+            if self.is_pruned_in_read(&rt, block_id, &header)? {
+                return Err(StorageError::Pruned);
+            }
+        }
+        Err(StorageError::MissingBlock(*block_id))
+    }
+
+    /// V1-5 stripped-body accessor: Archive returns the full body; Proofs
+    /// returns the full body for recent blocks and the proof-stripped body for
+    /// old canonical blocks; Consensus returns `Pruned` for dropped bodies.
+    pub fn load_stripped_block(&self, block_id: &Hash) -> Result<BlockBody, StorageError> {
+        let rt = self.db.begin_read().map_err(db_error)?;
+        if let Some(bytes) = read_get(&rt, TABLE_BLOCKS, block_id)? {
+            let body = BlockBody::decode(&bytes)?;
+            if body.header.g != self.g {
+                return Err(StorageError::CorruptState(
+                    "stored block has a different chain id".into(),
+                ));
+            }
+            return Ok(body);
+        }
+        if let Some(bytes) = read_get(&rt, TABLE_BLOCKS_STRIPPED, block_id)? {
+            let body = BlockBody::decode_stripped(&bytes)?;
+            if body.header.g != self.g {
+                return Err(StorageError::CorruptState(
+                    "stored stripped block has a different chain id".into(),
+                ));
+            }
+            return Ok(body);
+        }
+        if let Some(header) = read_header(&rt, block_id)? {
+            if header.height == 0 {
+                return Ok(BlockBody::genesis(header));
+            }
+            if self.is_pruned_in_read(&rt, block_id, &header)? {
+                return Err(StorageError::Pruned);
+            }
+        }
+        Err(StorageError::MissingBlock(*block_id))
+    }
+
+    /// True iff the block's stored body/proof was removed by pruning.
+    pub fn is_pruned(&self, block_id: &Hash) -> Result<bool, StorageError> {
+        let rt = self.db.begin_read().map_err(db_error)?;
+        match read_header(&rt, block_id)? {
+            Some(header) => self.is_pruned_in_read(&rt, block_id, &header),
+            None => Ok(false),
+        }
+    }
+
+    fn is_pruned_in_read(
+        &self,
+        rt: &ReadTransaction,
+        block_id: &Hash,
+        header: &Header,
+    ) -> Result<bool, StorageError> {
+        if header.height == 0 {
+            return Ok(false);
+        }
+        if read_get(rt, TABLE_BLOCKS, block_id)?.is_some() {
+            return Ok(false);
+        }
+        if read_get(rt, TABLE_BLOCKS_STRIPPED, block_id)?.is_some() {
+            return Ok(true);
+        }
+        if self.prune_mode != PruneMode::Archive {
+            let floor = match read_get(rt, TABLE_META, M_PRUNED_BELOW)? {
+                Some(bytes) => decode_u64(&bytes)?,
+                None => 0,
+            };
+            return Ok(header.height < floor);
+        }
+        Ok(false)
+    }
+
+    /// Height-floor form of `is_pruned`: true for non-genesis canonical
+    /// heights below the persisted pruning floor in a non-Archive mode.
+    pub fn is_height_pruned(&self, height: u64) -> Result<bool, StorageError> {
+        if height == 0 || self.prune_mode == PruneMode::Archive {
+            return Ok(false);
+        }
+        Ok(height < self.pruned_below()?)
+    }
+
+    /// O(1) active-commitment existence (existing `commitment_index`).
+    pub fn is_active_commitment(&self, commitment: &DigestV1) -> Result<bool, StorageError> {
+        let rt = self.db.begin_read().map_err(db_error)?;
+        Ok(read_get(
+            &rt,
+            TABLE_COMMITMENT_INDEX,
+            &crate::trees::digest_raw(commitment),
+        )?
+        .is_some())
+    }
+
+    /// O(1) immature-coinbase refcount (V1-5 index; 0 if not immature).
+    pub fn immature_commitment_count(&self, commitment: &DigestV1) -> Result<u64, StorageError> {
+        let rt = self.db.begin_read().map_err(db_error)?;
+        match read_get(
+            &rt,
+            TABLE_IMMATURE_INDEX,
+            &crate::trees::digest_raw(commitment),
+        )? {
+            Some(bytes) => decode_u64(&bytes),
+            None => Ok(0),
+        }
+    }
+
+    /// O(1) mempool commitment query: active leaf OR currently-immature
+    /// coinbase output.  This is the parity-equivalent replacement for the
+    /// legacy leaf+rolling-coinbase scan in gram-mempool.
+    pub fn is_known_commitment(&self, commitment: &DigestV1) -> Result<bool, StorageError> {
+        let rt = self.db.begin_read().map_err(db_error)?;
+        let raw = crate::trees::digest_raw(commitment);
+        if read_get(&rt, TABLE_COMMITMENT_INDEX, &raw)?.is_some() {
+            return Ok(true);
+        }
+        Ok(match read_get(&rt, TABLE_IMMATURE_INDEX, &raw)? {
+            Some(bytes) => decode_u64(&bytes)? > 0,
+            None => false,
+        })
+    }
+
+    /// O(1) confirmed canonical regular-txid index.
+    pub fn is_confirmed_txid(&self, txid: &Hash) -> Result<bool, StorageError> {
+        let rt = self.db.begin_read().map_err(db_error)?;
+        Ok(read_get(&rt, TABLE_CONFIRMED_TXIDS, txid)?.is_some())
+    }
+
+    /// Anchor-ring slot root for `height` if it is still in the current
+    /// parent window (heights `[tip+1-2000, tip]`).
+    pub fn anchor_root_at_height(&self, height: u64) -> Result<Option<DigestV1>, StorageError> {
+        self.ensure_no_journal()?;
+        let rt = self.db.begin_read().map_err(db_error)?;
+        let state = load_state(&rt, &self.g_pool1)?.ok_or(StorageError::NotInitialized)?;
+        let lower = (state.height + 1).saturating_sub(ANCHOR_WINDOW);
+        if height < lower || height > state.height {
+            return Ok(None);
+        }
+        let key = ((height % ANCHOR_WINDOW) as u16).to_le_bytes();
+        match read_get(&rt, TABLE_ANCHORS, &key)? {
+            Some(bytes) => Ok(Some(gram_pow::decode_digest_v1(&bytes).map_err(
+                |error| StorageError::CorruptState(format!("anchor digest: {error}")),
+            )?)),
+            None => Ok(None),
+        }
+    }
+
+    /// ASERT target required for the next block at the current committed tip.
+    pub fn next_target(&self) -> Result<U256Bytes, StorageError> {
+        self.ensure_no_journal()?;
+        let rt = self.db.begin_read().map_err(db_error)?;
+        let state = load_state(&rt, &self.g_pool1)?.ok_or(StorageError::NotInitialized)?;
+        let parent = read_header(&rt, &state.tip_id)?
+            .ok_or_else(|| StorageError::CorruptState("tip header missing".into()))?;
+        expected_target(&rt, state.height + 1, parent.timestamp)
+    }
+
+    /// O(1) canonical block id at `height` from the V1-5 height index.
+    /// Refuses to serve while a reorg journal exists.
+    pub fn block_id_at_height(&self, height: u64) -> Result<Option<Hash>, StorageError> {
+        self.ensure_no_journal()?;
+        let rt = self.db.begin_read().map_err(db_error)?;
+        match read_get(&rt, TABLE_CANONICAL_HEIGHT, &height.to_le_bytes())? {
+            Some(bytes) => Ok(Some(bytes.try_into().map_err(|_| {
+                StorageError::CorruptState("canonical height block id is not 64 bytes".into())
+            })?)),
+            None => Ok(None),
+        }
     }
 
     pub fn is_nullifier_spent(&self, nullifier: &DigestV1) -> Result<bool, StorageError> {
@@ -1505,7 +1993,12 @@ impl Storage {
 // Schema bootstrap
 // ---------------------------------------------------------------------------
 
-fn ensure_schema(db: &Database, g: &Hash, empty_root: &Hash) -> Result<(), StorageError> {
+fn ensure_schema(
+    db: &Database,
+    g: &Hash,
+    empty_root: &Hash,
+    prune_mode: PruneMode,
+) -> Result<(), StorageError> {
     let mut txn = db.begin_write().map_err(db_error)?;
     txn.set_durability(Durability::Immediate).map_err(db_error)?;
     {
@@ -1515,6 +2008,13 @@ fn ensure_schema(db: &Database, g: &Hash, empty_root: &Hash) -> Result<(), Stora
                 .map_err(db_error)?;
             meta.insert(M_NETWORK_G, &g[..]).map_err(db_error)?;
             meta.insert(M_EMPTY_STATE_ROOT, &empty_root[..]).map_err(db_error)?;
+            // A brand-new database adopts the requested persisted mode.  A
+            // pre-V1-5 database (schema row present, no prune rows) is treated
+            // as Archive by initialize_prune_metadata and refuses a mode switch.
+            meta.insert(M_PRUNE_MODE, &prune_mode.encode()[..])
+                .map_err(db_error)?;
+            meta.insert(M_PRUNED_BELOW, &0u64.to_le_bytes()[..])
+                .map_err(db_error)?;
         }
     }
     for definition in ALL_TABLES {
@@ -1860,6 +2360,133 @@ fn read_block<R: KvRead + ?Sized>(
     Ok(None)
 }
 
+fn read_full_block_raw<R: KvRead + ?Sized>(
+    r: &R,
+    block_id: &Hash,
+    g: &Hash,
+) -> Result<Option<BlockBody>, StorageError> {
+    if let Some(bytes) = r.get_row(TABLE_BLOCKS, block_id)? {
+        let body = BlockBody::decode(&bytes)?;
+        if body.header.g != *g {
+            return Err(StorageError::CorruptState(
+                "stored block has a different chain id".into(),
+            ));
+        }
+        return Ok(Some(body));
+    }
+    if let Some(header) = read_header(r, block_id)? {
+        if header.height == 0 {
+            return Ok(Some(BlockBody::genesis(header)));
+        }
+    }
+    Ok(None)
+}
+
+fn read_full_or_stripped_block<R: KvRead + ?Sized>(
+    r: &R,
+    block_id: &Hash,
+    g: &Hash,
+) -> Result<Option<BlockBody>, StorageError> {
+    if let Some(body) = read_full_block_raw(r, block_id, g)? {
+        return Ok(Some(body));
+    }
+    if let Some(bytes) = r.get_row(TABLE_BLOCKS_STRIPPED, block_id)? {
+        let body = BlockBody::decode_stripped(&bytes)?;
+        if body.header.g != *g {
+            return Err(StorageError::CorruptState(
+                "stored stripped block has a different chain id".into(),
+            ));
+        }
+        return Ok(Some(body));
+    }
+    Ok(None)
+}
+
+/// Apply the configured pruning policy at `tip_height` inside `txn`.  This is
+/// called both from `connect_block` (same transaction as the new block) and
+/// from explicit `Storage::prune` (one immediate transaction).  It only
+/// touches canonical bodies at heights below the new floor; no consensus
+/// table, tree, supply counter, header, anchor, incomplete bucket or index is
+/// modified.  `pruned_below` is monotonic and is persisted with the mode in
+/// the same transaction.
+fn prune_in_txn(
+    txn: &WriteTransaction,
+    mode: PruneMode,
+    tip_height: u64,
+) -> Result<PruneOutcome, StorageError> {
+    let current_below = match tx_get(txn, TABLE_META, M_PRUNED_BELOW)? {
+        Some(bytes) => decode_u64(&bytes)?,
+        None => 0,
+    };
+    let Some(keep_blocks) = mode.keep_blocks() else {
+        return Ok(PruneOutcome {
+            mode,
+            pruned_below: current_below,
+            blocks_pruned: 0,
+        });
+    };
+    let target_below = if tip_height > keep_blocks {
+        tip_height - keep_blocks + 1
+    } else {
+        0
+    };
+    if target_below <= current_below {
+        return Ok(PruneOutcome {
+            mode,
+            pruned_below: current_below,
+            blocks_pruned: 0,
+        });
+    }
+    let mut blocks_pruned = 0u64;
+    for height in current_below..target_below {
+        if height == 0 {
+            // Genesis is header-only and is never body-pruned.
+            continue;
+        }
+        let key = height.to_le_bytes();
+        let Some(block_id_bytes) = tx_get(txn, TABLE_CANONICAL_HEIGHT, &key)? else {
+            // A legacy DB without the additive height index cannot be pruned
+            // safely; fail closed instead of guessing or deleting bodies.
+            return Err(StorageError::CorruptState(format!(
+                "canonical height index missing for prune height {height}"
+            )));
+        };
+        let block_id: Hash = block_id_bytes.try_into().map_err(|_| {
+            StorageError::CorruptState("canonical height block id is not 64 bytes".into())
+        })?;
+        if let Some(full_bytes) = tx_get(txn, TABLE_BLOCKS, &block_id)? {
+            match mode {
+                PruneMode::Archive => unreachable!("Archive handled above"),
+                PruneMode::Proofs { .. } => {
+                    let body = BlockBody::decode(&full_bytes)?;
+                    let stripped = body.with_proofs_stripped().encode()?;
+                    tx_put(txn, TABLE_BLOCKS_STRIPPED, &block_id, &stripped)?;
+                    tx_del(txn, TABLE_BLOCKS, &block_id)?;
+                    blocks_pruned += 1;
+                }
+                PruneMode::Consensus { .. } => {
+                    tx_del(txn, TABLE_BLOCKS, &block_id)?;
+                    blocks_pruned += 1;
+                }
+            }
+        }
+        // Missing full row means a previous invocation already pruned it (or
+        // it was a header-only/legacy gap); do not manufacture a body.
+    }
+    tx_put(
+        txn,
+        TABLE_META,
+        M_PRUNED_BELOW,
+        &target_below.to_le_bytes(),
+    )?;
+    tx_put(txn, TABLE_META, M_PRUNE_MODE, &mode.encode())?;
+    Ok(PruneOutcome {
+        mode,
+        pruned_below: target_below,
+        blocks_pruned,
+    })
+}
+
 fn load_anchor_slots<R: KvRead + ?Sized>(
     r: &R,
 ) -> Result<[Option<DigestV1>; ANCHOR_RING_SLOTS], StorageError> {
@@ -2118,6 +2745,9 @@ impl Pending {
     fn put(&mut self, table: u8, key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) {
         self.writes.insert((table, key.into()), Some(value.into()));
     }
+    fn del(&mut self, table: u8, key: impl Into<Vec<u8>>) {
+        self.writes.insert((table, key.into()), None);
+    }
 }
 
 struct Execution {
@@ -2280,6 +2910,9 @@ fn execute_block<R: KvRead + ?Sized>(
 
     for (index, entry) in body.transactions.iter().enumerate() {
         let txid = entry.txid()?;
+        // V1-5 O(1) canonical confirmation index.  Before-images restore it
+        // exactly on rollback/reorg because it is an undoable state table.
+        pending.put(ID_CONFIRMED_TXIDS, txid.to_vec(), vec![1u8]);
         for nf in &entry.statement.nf {
             let nf = field_to_digest(nf);
             if r.get_row(TABLE_NULLIFIERS, &crate::trees::digest_raw(&nf))?
@@ -2366,6 +2999,44 @@ fn execute_block<R: KvRead + ?Sized>(
         ));
     }
     let new_bucket = static_info.coinbase_commitments.clone();
+    // V1-5 O(1) immature-coinbase refcount index.  The bucket leaving the
+    // 100-block window is decremented for every commitment (all outputs, in
+    // any 1..=128 cardinality), then the new coinbase's outputs increment.
+    // Counts are kept as canonical u64 LE; zero-count rows are removed.
+    if let Some(old_outputs) = &immature_bucket_before {
+        for commitment in old_outputs {
+            let raw = crate::trees::digest_raw(commitment);
+            let current = match r.get_row(TABLE_IMMATURE_INDEX, &raw)? {
+                Some(bytes) => decode_u64(&bytes)?,
+                None => 0,
+            };
+            if current == 0 {
+                return Err(StorageError::CorruptState(format!(
+                    "immature commitment refcount underflow at height {height}"
+                )));
+            }
+            if current == 1 {
+                pending.del(ID_IMMATURE_INDEX, raw);
+            } else {
+                pending.put(
+                    ID_IMMATURE_INDEX,
+                    raw,
+                    (current - 1).to_le_bytes().to_vec(),
+                );
+            }
+        }
+    }
+    for commitment in &new_bucket {
+        let raw = crate::trees::digest_raw(commitment);
+        let current = match r.get_row(TABLE_IMMATURE_INDEX, &raw)? {
+            Some(bytes) => decode_u64(&bytes)?,
+            None => 0,
+        };
+        let next = current
+            .checked_add(1)
+            .ok_or_else(|| StorageError::CorruptState("immature refcount overflow".into()))?;
+        pending.put(ID_IMMATURE_INDEX, raw, next.to_le_bytes().to_vec());
+    }
     pending.put(
         ID_IMMATURE,
         vec![bucket_idx as u8],
@@ -2441,6 +3112,11 @@ fn execute_block<R: KvRead + ?Sized>(
         .map_err(|error| invalid(format!("work: {error}")))?;
     let new_work = add_work(&prior.work, &delta_work);
     let block_id = header.block_id();
+    pending.put(
+        ID_CANONICAL_HEIGHT,
+        height.to_le_bytes().to_vec(),
+        block_id.to_vec(),
+    );
 
     // Pending writes: state tables/meta only.  Header/body/work/undo/proof rows
     // are written by `apply_execution` alongside these.

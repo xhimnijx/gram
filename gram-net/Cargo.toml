@@ -5,14 +5,13 @@ edition = "2021"
 publish = false
 
 [dependencies]
+# OS CSPRNG is only used for fresh handshake nonces/key seeds and Dandelion
+# epoch randomness. There is no TLS, DNS, async runtime or HTTP dependency.
 getrandom = "=0.3.4"
-gram-codec = { path = "../core/gram-codec" }
-gram-consensus = { path = "../gram-consensus" }
-gram-crypto = { path = "../core/gram-crypto", default-features = false, features = ["ml-dsa"] }
-gram-mempool = { path = "../gram-mempool" }
-gram-state = { path = "../core/gram-state" }
-gram-tx = { path = "../core/gram-tx" }
-gram-types = { path = "../core/gram-types" }
-
-[dev-dependencies]
-gram-consensus = { path = "../gram-consensus" }
+# Pinned wallet feature supplies FIPS-203 ML-KEM-1024, AES-256-GCM and SHA-512.
+# `default-features = false` deliberately excludes ML-DSA/consensus crypto.
+gram-crypto = { path = "../core/gram-crypto", default-features = false, features = ["wallet"] }
+# Frozen consensus primitives: exact grammar/V1 header, coinbase, Merkle root,
+# integer ASERT, MTP and Argon2d PoW.
+gram-pow = { path = "../gram-pow" }
+zeroize = "=1.9.2"

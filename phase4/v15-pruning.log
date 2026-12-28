@@ -1,0 +1,18 @@
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/gram/gram/gram-zk-verifier/Cargo.toml
+workspace: /home/gram/gram/Cargo.toml
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+   Compiling gram-storage v0.1.0 (/home/gram/gram/gram-storage)
+    Finished `release` profile [optimized] target(s) in 21.02s
+     Running tests/v1_5_pruning.rs (target/release/deps/v1_5_pruning-43a9bd9941f3b5b2)
+
+running 4 tests
+test index_parity_128_output_coinbases_immature_buckets_active_leaves_and_multi_branch_reorg ... ok
+test pruning_consensus_mode_2052_blocks_drops_old_bodies_and_rolls_back_at_floor ... ok
+test pruning_modes_floor_errors_and_archive_noop ... ok
+test pruning_proofs_mode_2052_blocks_strips_old_and_rolls_back_at_floor ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 454.39s
+

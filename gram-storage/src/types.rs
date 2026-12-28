@@ -253,7 +253,7 @@ impl BlockTransaction {
     /// Canonical storage record:
     /// `statement(345) || ct0(1852) || ct1(1852) || exit_flag:u8 ||
     ///  [exit_openings(176)] || proof_len:u32 || proof`.
-    fn encode_record(&self) -> Result<Vec<u8>, StorageError> {
+    pub fn encode_record(&self) -> Result<Vec<u8>, StorageError> {
         let statement = self.statement_bytes()?;
         let kind = self.kind()?;
         let mut out = Vec::with_capacity(
@@ -284,7 +284,11 @@ impl BlockTransaction {
         Ok(out)
     }
 
-    fn decode_record(record: &[u8]) -> Result<Self, StorageError> {
+    pub fn decode_record(record: &[u8]) -> Result<Self, StorageError> {
+        Self::decode_record_inner(record, false)
+    }
+
+    fn decode_record_inner(record: &[u8], allow_stripped: bool) -> Result<Self, StorageError> {
         const FIXED: usize = STATEMENT_V1_BYTES + 2 * CT_V1_LEN;
         if record.len() < FIXED + 1 + 4 {
             return codec("truncated transaction record");
@@ -334,9 +338,13 @@ impl BlockTransaction {
         }
         let proof = record[at..at + proof_len].to_vec();
         // Decode-validate the canonical ProofV1 shape before any block can be
-        // stored.  Verification repeats this in the real verifier.
-        ProofV1::decode(&proof)
-            .map_err(|error| StorageError::Codec(format!("ProofV1 decode: {error}")))?;
+        // stored.  Verification repeats this in the real verifier.  V1-5
+        // proof-stripped rows (allow_stripped) carry a zero-length proof and
+        // retain every other field exactly.
+        if !(allow_stripped && proof.is_empty()) {
+            ProofV1::decode(&proof)
+                .map_err(|error| StorageError::Codec(format!("ProofV1 decode: {error}")))?;
+        }
         Ok(Self {
             statement,
             ct0,
@@ -364,6 +372,16 @@ impl BlockBody {
             coinbase: None,
             transactions: Vec::new(),
         }
+    }
+
+    /// V1-5 pruned representation: identical header, coinbase, statements,
+    /// ciphertexts and public exit openings; every regular `proof` is empty.
+    pub fn with_proofs_stripped(&self) -> Self {
+        let mut body = self.clone();
+        for tx in &mut body.transactions {
+            tx.proof.clear();
+        }
+        body
     }
 
     pub fn regular_txids(&self) -> Result<Vec<Hash>, StorageError> {
@@ -419,6 +437,16 @@ impl BlockBody {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, StorageError> {
+        Self::decode_inner(bytes, false)
+    }
+
+    /// Decode the V1-5 proof-stripped row format.  Empty proofs are accepted;
+    /// any non-empty proof is still canonical `ProofV1`-decoded.
+    pub fn decode_stripped(bytes: &[u8]) -> Result<Self, StorageError> {
+        Self::decode_inner(bytes, true)
+    }
+
+    fn decode_inner(bytes: &[u8], allow_stripped: bool) -> Result<Self, StorageError> {
         if bytes.len() > MAX_BLOCK_BYTES {
             return Err(StorageError::Codec(format!(
                 "block body is {} bytes, above MAX_BLOCK_BYTES ({MAX_BLOCK_BYTES})",
@@ -469,7 +497,12 @@ impl BlockBody {
             if record_len > bytes.len() - at {
                 return codec("transaction record length exceeds block body");
             }
-            transactions.push(BlockTransaction::decode_record(&bytes[at..at + record_len])?);
+            let record = &bytes[at..at + record_len];
+            transactions.push(if allow_stripped {
+                BlockTransaction::decode_record_inner(record, true)?
+            } else {
+                BlockTransaction::decode_record(record)?
+            });
             at += record_len;
         }
         if at != bytes.len() {

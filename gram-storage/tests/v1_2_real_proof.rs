@@ -4,6 +4,7 @@
 //! Three proofs are generated (P1 normal, P2 normal re-proof, P_EXIT); each
 //! takes about a minute in this VM.  No mock verifier exists.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -139,6 +140,28 @@ fn connect(st: &mut Storage, body: &BlockBody) {
     st.connect_block(body).unwrap();
 }
 
+/// Test-only legacy scan of canonical bodies (never used by production O(1)
+/// lookups) to check the V1-5 confirmed-txid index parity at real-proof
+/// checkpoints.
+fn assert_txid_index_parity(st: &Storage, candidates: &[Hash]) {
+    let tip = st.tip().unwrap();
+    let mut legacy: BTreeSet<Hash> = BTreeSet::new();
+    for height in 1..=tip.height {
+        let id = st.block_id_at_height(height).unwrap().unwrap();
+        let body = st.load_stripped_block(&id).unwrap();
+        for tx in &body.transactions {
+            legacy.insert(tx.txid().unwrap());
+        }
+    }
+    for txid in candidates {
+        assert_eq!(
+            st.is_confirmed_txid(txid).unwrap(),
+            legacy.contains(txid),
+            "confirmed txid O(1) index parity"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Field helpers / witness construction
 // ---------------------------------------------------------------------------
@@ -266,6 +289,15 @@ fn real_proof_normal_exit_same_txid_reorg_and_max16() {
             .unwrap();
         connect(&mut st, &body);
     }
+    // Before activation the two input commitments are immature coinbase
+    // outputs: O(1) indexes must see them as known but not active.
+    let input_cm0 = field_digest(&cm_in[0]);
+    let input_cm1 = field_digest(&cm_in[1]);
+    for cm in [&input_cm0, &input_cm1] {
+        assert!(!st.is_active_commitment(cm).unwrap());
+        assert_eq!(st.immature_commitment_count(cm).unwrap(), 1);
+        assert!(st.is_known_commitment(cm).unwrap());
+    }
     assert_eq!(st.state().unwrap().commitment_leaf_count, 0);
     // Height 101 activates the height-1 bucket (the two input notes) in order.
     ts += 120;
@@ -282,6 +314,11 @@ fn real_proof_normal_exit_same_txid_reorg_and_max16() {
         st.commitment_leaf(1).unwrap(),
         Some(field_digest(&cm_in[1]))
     );
+    for cm in [&input_cm0, &input_cm1] {
+        assert!(st.is_active_commitment(cm).unwrap());
+        assert_eq!(st.immature_commitment_count(cm).unwrap(), 0);
+        assert!(st.is_known_commitment(cm).unwrap());
+    }
 
     // The exact circuit path comes from storage.commitment_path, not a
     // separately manufactured tree.
@@ -398,6 +435,27 @@ fn real_proof_normal_exit_same_txid_reorg_and_max16() {
     let ts101 = ts;
     // Branch A first: real proof P1.
     let body_normal_p1 = make_normal_block(&st, tx_normal_p1.clone(), ts101 + 120, 200_102);
+    // V1-5 proof-stripped codec: only ProofV1 bytes disappear; header,
+    // coinbase, statement, both ciphertexts and public openings are retained.
+    let stripped_codec = BlockBody::decode_stripped(
+        &body_normal_p1.with_proofs_stripped().encode().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stripped_codec.header, body_normal_p1.header);
+    assert_eq!(stripped_codec.coinbase, body_normal_p1.coinbase);
+    assert_eq!(stripped_codec.transactions.len(), 1);
+    assert_eq!(
+        stripped_codec.transactions[0].statement,
+        body_normal_p1.transactions[0].statement
+    );
+    assert_eq!(stripped_codec.transactions[0].ct0, body_normal_p1.transactions[0].ct0);
+    assert_eq!(stripped_codec.transactions[0].ct1, body_normal_p1.transactions[0].ct1);
+    assert_eq!(
+        stripped_codec.transactions[0].exit_openings,
+        body_normal_p1.transactions[0].exit_openings
+    );
+    assert!(stripped_codec.transactions[0].proof.is_empty());
+    assert!(BlockBody::decode(&body_normal_p1.with_proofs_stripped().encode().unwrap()).is_err());
     st.connect_block(&body_normal_p1).expect("real P1 block connects");
     let state102_p1 = st.state().unwrap();
     assert_eq!(state102_p1.height, 102);
@@ -409,16 +467,22 @@ fn real_proof_normal_exit_same_txid_reorg_and_max16() {
     assert_eq!(state102_p1.total_supply, state102_p1.supply.subsidy_issued);
     assert_eq!(st.verified_proof_records(&txid_normal).unwrap().len(), 1);
     let record_p1 = st.verified_proof_records(&txid_normal).unwrap();
+    assert!(st.is_confirmed_txid(&txid_normal).unwrap());
+    assert_txid_index_parity(&st, &[txid_normal]);
 
     // Roll back to h=101 and connect the same statement/txid with proof P2.
     // A different timestamp yields a different block id/body, both persist.
     st.rollback_tip().unwrap();
     assert_eq!(st.state().unwrap(), state101);
+    assert!(!st.is_confirmed_txid(&txid_normal).unwrap());
+    assert_txid_index_parity(&st, &[txid_normal]);
     let body_normal_p2 = make_normal_block(&st, tx_normal_p2.clone(), ts101 + 121, 200_102);
     assert_ne!(body_normal_p2.header.block_id(), body_normal_p1.header.block_id());
     assert_eq!(body_normal_p2.header.state_root, body_normal_p1.header.state_root);
     st.connect_block(&body_normal_p2)
         .expect("real P2 block connects");
+    assert!(st.is_confirmed_txid(&txid_normal).unwrap());
+    assert_txid_index_parity(&st, &[txid_normal]);
     let state102_p2 = st.state().unwrap();
     assert_eq!(state102_p2.state_root, state102_p1.state_root);
     let records = st.verified_proof_records(&txid_normal).unwrap();
@@ -496,6 +560,9 @@ fn real_proof_normal_exit_same_txid_reorg_and_max16() {
         .expect("TurnstileExit block seals");
     st.connect_block(&body_exit)
         .expect("real TurnstileExit block connects");
+    assert!(st.is_confirmed_txid(&txid_exit).unwrap());
+    assert!(!st.is_confirmed_txid(&txid_normal).unwrap());
+    assert_txid_index_parity(&st, &[txid_normal, txid_exit]);
     let state_exit102 = st.state().unwrap();
     assert_eq!(state_exit102.height, 102);
     assert_eq!(state_exit102.nullifier_count, 2);
@@ -525,6 +592,7 @@ fn real_proof_normal_exit_same_txid_reorg_and_max16() {
     let tip_b = st.tip().unwrap().block_id;
     let state_b = st.state().unwrap();
     assert_eq!(state_b.height, 107);
+    assert_txid_index_parity(&st, &[txid_normal, txid_exit]);
     assert_eq!(st.exit_claim(&txid_exit).unwrap().unwrap().exit_value, 153);
 
     // Roll back to the common ancestor h=101, build branch A with real P1 plus
@@ -551,6 +619,9 @@ fn real_proof_normal_exit_same_txid_reorg_and_max16() {
     let state_a = st.state().unwrap();
     assert_eq!(state_a.height, 105);
     assert_ne!(tip_a, tip_b);
+    assert!(st.is_confirmed_txid(&txid_normal).unwrap());
+    assert!(!st.is_confirmed_txid(&txid_exit).unwrap());
+    assert_txid_index_parity(&st, &[txid_normal, txid_exit]);
 
     let outcome = st.reorg_to(state101.tip_block_id, tip_b).unwrap();
     assert_eq!(outcome.from_tip, tip_a);
@@ -559,6 +630,9 @@ fn real_proof_normal_exit_same_txid_reorg_and_max16() {
     assert_eq!(outcome.attached, 6);
     assert_eq!(st.tip().unwrap().block_id, tip_b);
     assert_eq!(st.state().unwrap(), state_b, "real-proof branch reorg must be exact");
+    assert!(!st.is_confirmed_txid(&txid_normal).unwrap());
+    assert!(st.is_confirmed_txid(&txid_exit).unwrap());
+    assert_txid_index_parity(&st, &[txid_normal, txid_exit]);
     assert_eq!(st.exit_claim(&txid_exit).unwrap().unwrap().exit_value, 153);
     assert!(st.is_proof_verified(&txid_exit).unwrap());
     assert!(st.block_by_id(&tip_a).unwrap().is_some());

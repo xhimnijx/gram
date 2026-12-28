@@ -1,0 +1,894 @@
+//! Pure-std HTTP/1.1 JSON-RPC server.
+//!
+//! One thread per accepted connection, bounded by `max_connections`; a
+//! non-blocking accept loop with a stop flag; per-socket and per-request
+//! deadlines; bounded request lines, headers, header count and bodies. Nothing
+//! in this module logs tokens, IP addresses or request bodies.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::backend::RpcBackend;
+use crate::config::{BearerToken, RpcConfig};
+use crate::error::{
+    RpcError, ServerError, ERR_INVALID_REQUEST, ERR_UNAUTHORIZED, ERR_UNAVAILABLE,
+};
+use crate::jsonrpc;
+
+const READ_CHUNK: usize = 8192;
+
+struct Shared {
+    stop: AtomicBool,
+    active: AtomicUsize,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            active: AtomicUsize::new(0),
+        }
+    }
+
+    /// Try to reserve one connection slot without exceeding `max`.
+    fn acquire(&self, max: usize) -> bool {
+        let mut current = self.active.load(Ordering::Acquire);
+        loop {
+            if current >= max {
+                return false;
+            }
+            match self.active.compare_exchange_weak(
+                current,
+                current.saturating_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn release(&self) {
+        let mut current = self.active.load(Ordering::Acquire);
+        loop {
+            if current == 0 {
+                return;
+            }
+            match self.active.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+struct ConnGuard {
+    shared: Arc<Shared>,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.shared.release();
+    }
+}
+
+/// A bound HTTP JSON-RPC server, not yet accepting. Call [`RpcServer::run`] to
+/// start its accept thread.
+pub struct RpcServer {
+    listener: TcpListener,
+    config: RpcConfig,
+    backend: Arc<dyn RpcBackend>,
+}
+
+impl RpcServer {
+    /// Validate `config`, then bind the listener synchronously. Port 0 is
+    /// allowed and [`RpcServer::local_addr`] exposes the assigned port.
+    pub fn bind(config: RpcConfig, backend: Arc<dyn RpcBackend>) -> Result<Self, ServerError> {
+        config.validate()?;
+        let listener = TcpListener::bind(config.bind_addr)?;
+        Ok(Self {
+            listener,
+            config,
+            backend,
+        })
+    }
+
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    /// Spawn the accept loop and return a shutdown/join handle.
+    pub fn run(self) -> Result<RpcServerHandle, ServerError> {
+        let RpcServer {
+            listener,
+            config,
+            backend,
+        } = self;
+        listener.set_nonblocking(true)?;
+        let local_addr = listener.local_addr()?;
+        let shared = Arc::new(Shared::new());
+        let shared_accept = shared.clone();
+        let join = thread::Builder::new()
+            .name("gram-rpc-accept".into())
+            .spawn(move || accept_loop(listener, config, backend, shared_accept))
+            .map_err(|error| ServerError::Thread(error.to_string()))?;
+        Ok(RpcServerHandle {
+            shared,
+            join: Some(join),
+            local_addr,
+        })
+    }
+
+    /// Blocking convenience: run until [`RpcServerHandle::stop`] is called by
+    /// another thread holding a cloned stop flag (or until shutdown).
+    pub fn serve(self) -> Result<(), ServerError> {
+        let handle = self.run()?;
+        handle.wait().map_err(|_| ServerError::Thread("server thread panicked".into()))
+    }
+}
+
+/// Running server handle. Dropping it signals stop and joins the accept and
+/// connection threads (bounded by the configured read timeout).
+pub struct RpcServerHandle {
+    shared: Arc<Shared>,
+    join: Option<JoinHandle<()>>,
+    local_addr: SocketAddr,
+}
+
+impl RpcServerHandle {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn stop(&self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.shared.stop.load(Ordering::SeqCst)
+    }
+
+    pub fn active_connections(&self) -> usize {
+        self.shared.active.load(Ordering::SeqCst)
+    }
+
+    /// Signal stop and wait for the accept loop and all connection threads.
+    pub fn wait(mut self) -> std::thread::Result<()> {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            join.join()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Alias for [`RpcServerHandle::wait`] with a more intent-revealing name.
+    pub fn shutdown(self) -> std::thread::Result<()> {
+        self.wait()
+    }
+}
+
+impl Drop for RpcServerHandle {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn reject_overloaded(stream: &mut TcpStream) {
+    let _ = stream.set_nonblocking(true);
+    let _ = stream.write_all(
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\nRetry-After: 1\r\n\r\n",
+    );
+}
+
+fn accept_loop(
+    listener: TcpListener,
+    config: RpcConfig,
+    backend: Arc<dyn RpcBackend>,
+    shared: Arc<Shared>,
+) {
+    let mut handles: Vec<JoinHandle<()>> = Vec::new();
+    while !shared.stop.load(Ordering::SeqCst) {
+        // Reap completed connection threads so the handle vector stays bounded
+        // by max_connections.
+        let mut index = 0;
+        while index < handles.len() {
+            if handles[index].is_finished() {
+                let handle = handles.swap_remove(index);
+                let _ = handle.join();
+            } else {
+                index += 1;
+            }
+        }
+        match listener.accept() {
+            Ok((mut stream, _peer_addr)) => {
+                // The peer address is intentionally never logged or stored.
+                if !shared.acquire(config.max_connections) {
+                    reject_overloaded(&mut stream);
+                    continue;
+                }
+                let guard = ConnGuard {
+                    shared: shared.clone(),
+                };
+                let configured = stream.set_nonblocking(false).is_ok()
+                    && stream.set_nodelay(true).is_ok()
+                    && stream.set_read_timeout(Some(config.read_timeout)).is_ok()
+                    && stream.set_write_timeout(Some(config.write_timeout)).is_ok();
+                if !configured {
+                    // Dropping `guard` releases the connection slot.
+                    drop(guard);
+                    continue;
+                }
+                let backend_conn = backend.clone();
+                let config_conn = config.clone();
+                let shared_conn = shared.clone();
+                let spawned = thread::Builder::new()
+                    .name("gram-rpc-conn".into())
+                    .spawn(move || {
+                        let _guard = guard;
+                        let _ = serve_connection(stream, &*backend_conn, &config_conn, &shared_conn);
+                    });
+                match spawned {
+                    Ok(handle) => handles.push(handle),
+                    Err(_) => {
+                        // The closure (and its ConnGuard) was dropped by the
+                        // failed spawn, so the slot is already released.
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                // Transient accept errors (e.g. descriptor pressure) must not
+                // spin; back off briefly and continue until shutdown.
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    for handle in handles {
+        let _ = handle.join();
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+struct HttpReject {
+    status: u16,
+    reason: &'static str,
+    code: i64,
+    message: String,
+}
+
+impl HttpReject {
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: 400,
+            reason: "Bad Request",
+            code: ERR_INVALID_REQUEST,
+            message: message.into(),
+        }
+    }
+}
+
+struct RequestHead {
+    method: String,
+    target: String,
+    version_minor: u8,
+    content_length: Option<usize>,
+    content_type: Option<String>,
+    authorization: Option<String>,
+    connection_close: bool,
+    connection_keep_alive: bool,
+    transfer_encoding: bool,
+    expect_continue: bool,
+}
+
+fn is_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_'
+                | b'`' | b'|' | b'~'
+        )
+}
+
+fn parse_head(head: &[u8], config: &RpcConfig) -> Result<RequestHead, HttpReject> {
+    let text = std::str::from_utf8(head)
+        .map_err(|_| HttpReject::bad_request("request head is not ASCII/UTF-8"))?;
+    let mut lines = text.split("\r\n");
+    let request_line = lines
+        .next()
+        .ok_or_else(|| HttpReject::bad_request("missing request line"))?;
+    if request_line.len() > config.max_request_line_bytes {
+        return Err(HttpReject {
+            status: 414,
+            reason: "URI Too Long",
+            code: ERR_INVALID_REQUEST,
+            message: "request line exceeds limit".into(),
+        });
+    }
+    let parts: Vec<&str> = request_line.split(' ').collect();
+    if parts.len() != 3 || parts.iter().any(|part| part.is_empty()) {
+        return Err(HttpReject::bad_request("malformed request line"));
+    }
+    let method = parts[0];
+    if !method.bytes().all(is_tchar) {
+        return Err(HttpReject::bad_request("invalid method token"));
+    }
+    let target = parts[1];
+    if !target.starts_with('/') || !target.is_ascii() {
+        return Err(HttpReject::bad_request("invalid request target"));
+    }
+    let version_minor = match parts[2] {
+        "HTTP/1.1" => 1u8,
+        "HTTP/1.0" => 0u8,
+        _ => {
+            return Err(HttpReject {
+                status: 505,
+                reason: "HTTP Version Not Supported",
+                code: ERR_INVALID_REQUEST,
+                message: "only HTTP/1.0 and HTTP/1.1 are supported".into(),
+            })
+        }
+    };
+
+    let mut header_count = 0usize;
+    let mut content_length: Option<usize> = None;
+    let mut content_type: Option<String> = None;
+    let mut authorization: Option<String> = None;
+    let mut has_host = false;
+    let mut connection_close = false;
+    let mut connection_keep_alive = false;
+    let mut transfer_encoding = false;
+    let mut expect_continue = false;
+
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return Err(HttpReject::bad_request("obsolete header folding is not accepted"));
+        }
+        header_count += 1;
+        if header_count > config.max_headers {
+            return Err(HttpReject {
+                status: 431,
+                reason: "Request Header Fields Too Large",
+                code: ERR_INVALID_REQUEST,
+                message: "too many header fields".into(),
+            });
+        }
+        let Some(colon) = line.find(':') else {
+            return Err(HttpReject::bad_request("header field has no colon"));
+        };
+        let name = &line[..colon];
+        if name.is_empty() || !name.bytes().all(|byte| is_tchar(byte) && byte.is_ascii()) {
+            return Err(HttpReject::bad_request("invalid header field name"));
+        }
+        let value = line[colon + 1..].trim_matches(|character| character == ' ' || character == '\t');
+        if value
+            .bytes()
+            .any(|byte| (byte < 0x20 && byte != b'\t') || byte == 0x7f || byte >= 0x80)
+        {
+            return Err(HttpReject::bad_request("invalid header field value"));
+        }
+        let name_lower = name.to_ascii_lowercase();
+        match name_lower.as_str() {
+            "content-length" => {
+                if content_length.is_some() {
+                    return Err(HttpReject::bad_request("duplicate Content-Length"));
+                }
+                if value.is_empty()
+                    || value.len() > 20
+                    || !value.bytes().all(|byte| byte.is_ascii_digit())
+                {
+                    return Err(HttpReject::bad_request("invalid Content-Length"));
+                }
+                let parsed = value
+                    .parse::<usize>()
+                    .map_err(|_| HttpReject::bad_request("Content-Length is out of range"))?;
+                content_length = Some(parsed);
+            }
+            "content-type" => {
+                if content_type.is_some() {
+                    return Err(HttpReject::bad_request("duplicate Content-Type"));
+                }
+                content_type = Some(value.to_string());
+            }
+            "authorization" => {
+                if authorization.is_some() {
+                    return Err(HttpReject::bad_request("duplicate Authorization"));
+                }
+                authorization = Some(value.to_string());
+            }
+            "host" => {
+                if has_host {
+                    return Err(HttpReject::bad_request("duplicate Host"));
+                }
+                if value.is_empty() || value.len() > 255 || value.contains(' ') {
+                    return Err(HttpReject::bad_request("invalid Host"));
+                }
+                has_host = true;
+            }
+            "connection" => {
+                for token in value.split(',').map(|token| token.trim().to_ascii_lowercase()) {
+                    if token == "close" {
+                        connection_close = true;
+                    } else if token == "keep-alive" {
+                        connection_keep_alive = true;
+                    }
+                }
+            }
+            "transfer-encoding" => {
+                transfer_encoding = true;
+            }
+            "expect" => {
+                if value.eq_ignore_ascii_case("100-continue") {
+                    expect_continue = true;
+                } else {
+                    return Err(HttpReject {
+                        status: 417,
+                        reason: "Expectation Failed",
+                        code: ERR_INVALID_REQUEST,
+                        message: "unsupported Expect value".into(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    if version_minor == 1 && !has_host {
+        return Err(HttpReject::bad_request("HTTP/1.1 requires a Host header"));
+    }
+    Ok(RequestHead {
+        method: method.to_string(),
+        target: target.to_string(),
+        version_minor,
+        content_length,
+        content_type,
+        authorization,
+        connection_close,
+        connection_keep_alive,
+        transfer_encoding,
+        expect_continue,
+    })
+}
+
+fn bearer_matches(value: &str, token: &BearerToken) -> bool {
+    let mut parts = value.splitn(2, ' ');
+    let Some(scheme) = parts.next() else {
+        return false;
+    };
+    let Some(candidate) = parts.next() else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("Bearer") {
+        return false;
+    }
+    // Compare exactly, in constant time. Do not trim the token itself; an
+    // Authorization header must match byte-for-byte after "Bearer ".
+    token.verify(candidate.as_bytes())
+}
+
+fn error_envelope(id: Value, error: &RpcError) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": error.to_json(),
+    })
+}
+
+fn error_envelope_bytes(id: Value, error: &RpcError) -> Vec<u8> {
+    match serde_json::to_vec(&error_envelope(id, error)) {
+        Ok(bytes) => bytes,
+        Err(_) => b"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"internal error\"}}".to_vec(),
+    }
+}
+
+fn send_json_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &[u8],
+    close: bool,
+    extra_headers: &[(&str, &str)],
+) -> std::io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\nServer: gram-rpc\r\n",
+        body.len(),
+        if close { "close" } else { "keep-alive" }
+    );
+    for (name, value) in extra_headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    if !body.is_empty() {
+        stream.write_all(body)?;
+    }
+    stream.flush()
+}
+
+fn send_empty_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    close: bool,
+) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: {}\r\nServer: gram-rpc\r\n\r\n",
+        if close { "close" } else { "keep-alive" }
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.flush()
+}
+
+fn send_http_error(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    code: i64,
+    message: &str,
+    close: bool,
+    extra_headers: &[(&str, &str)],
+) -> std::io::Result<()> {
+    let error = RpcError::new(code, message);
+    let body = error_envelope_bytes(Value::Null, &error);
+    send_json_response(stream, status, reason, &body, close, extra_headers)
+}
+
+fn serve_connection(
+    mut stream: TcpStream,
+    backend: &dyn RpcBackend,
+    config: &RpcConfig,
+    shared: &Arc<Shared>,
+) -> std::io::Result<()> {
+    let absolute_max = config
+        .max_body_bytes
+        .max(config.max_submit_block_bytes)
+        .max(config.max_send_raw_transaction_bytes);
+    let mut buffer: Vec<u8> = Vec::with_capacity(READ_CHUNK);
+    let mut served = 0usize;
+
+    loop {
+        if shared.stop.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let idle_since = Instant::now();
+        let mut request_start: Option<Instant> = if buffer.is_empty() {
+            None
+        } else {
+            Some(idle_since)
+        };
+
+        let header_end = loop {
+            if let Some(position) = find_bytes(&buffer, b"\r\n\r\n") {
+                break position;
+            }
+            if buffer.len() > config.max_header_bytes {
+                send_http_error(
+                    &mut stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    ERR_INVALID_REQUEST,
+                    "request headers exceed limit",
+                    true,
+                    &[],
+                )?;
+                return Ok(());
+            }
+            if shared.stop.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let now = Instant::now();
+            match request_start {
+                Some(start) => {
+                    if now.duration_since(start) > config.request_timeout {
+                        send_http_error(
+                            &mut stream,
+                            408,
+                            "Request Timeout",
+                            ERR_INVALID_REQUEST,
+                            "request deadline exceeded",
+                            true,
+                            &[],
+                        )?;
+                        return Ok(());
+                    }
+                }
+                None => {
+                    if now.duration_since(idle_since) > config.keep_alive_timeout {
+                        return Ok(());
+                    }
+                }
+            }
+            let mut chunk = [0u8; READ_CHUNK];
+            match stream.read(&mut chunk) {
+                Ok(0) => return Ok(()),
+                Ok(read) => {
+                    buffer.extend_from_slice(&chunk[..read]);
+                    if request_start.is_none() {
+                        request_start = Some(Instant::now());
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue
+                }
+                Err(_) => return Ok(()),
+            }
+        };
+
+        let head = match parse_head(&buffer[..header_end], config) {
+            Ok(head) => head,
+            Err(reject) => {
+                send_http_error(
+                    &mut stream,
+                    reject.status,
+                    reject.reason,
+                    reject.code,
+                    &reject.message,
+                    true,
+                    &[],
+                )?;
+                return Ok(());
+            }
+        };
+
+        // Authentication is checked before any body is read or parsed.
+        if let Some(token) = &config.bearer_token {
+            let authorized = head
+                .authorization
+                .as_deref()
+                .map(|value| bearer_matches(value, token))
+                .unwrap_or(false);
+            if !authorized {
+                send_http_error(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    ERR_UNAUTHORIZED,
+                    "invalid or missing bearer token",
+                    true,
+                    &[("WWW-Authenticate", "Bearer realm=\"gram-rpc\"")],
+                )?;
+                return Ok(());
+            }
+        }
+
+        if head.method != "POST" {
+            send_http_error(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                ERR_INVALID_REQUEST,
+                "only POST is supported",
+                true,
+                &[("Allow", "POST")],
+            )?;
+            return Ok(());
+        }
+        if head.target != "/" && head.target != "/rpc" {
+            send_http_error(
+                &mut stream,
+                404,
+                "Not Found",
+                ERR_INVALID_REQUEST,
+                "unknown RPC path",
+                true,
+                &[],
+            )?;
+            return Ok(());
+        }
+        if head.transfer_encoding {
+            send_http_error(
+                &mut stream,
+                501,
+                "Not Implemented",
+                ERR_INVALID_REQUEST,
+                "Transfer-Encoding is not supported",
+                true,
+                &[],
+            )?;
+            return Ok(());
+        }
+        let Some(declared_len) = head.content_length else {
+            send_http_error(
+                &mut stream,
+                411,
+                "Length Required",
+                ERR_INVALID_REQUEST,
+                "Content-Length is required",
+                true,
+                &[],
+            )?;
+            return Ok(());
+        };
+        let content_type_ok = head
+            .content_type
+            .as_deref()
+            .map(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .map(|media| media.trim().eq_ignore_ascii_case("application/json"))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if !content_type_ok {
+            send_http_error(
+                &mut stream,
+                415,
+                "Unsupported Media Type",
+                ERR_INVALID_REQUEST,
+                "Content-Type must be application/json",
+                true,
+                &[],
+            )?;
+            return Ok(());
+        }
+        if declared_len > absolute_max {
+            send_http_error(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                ERR_UNAVAILABLE,
+                "request body exceeds the configured limit",
+                true,
+                &[],
+            )?;
+            return Ok(());
+        }
+        let body_start = header_end + 4;
+        let Some(needed) = body_start.checked_add(declared_len) else {
+            send_http_error(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                ERR_UNAVAILABLE,
+                "Content-Length overflow",
+                true,
+                &[],
+            )?;
+            return Ok(());
+        };
+        if head.expect_continue {
+            stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        }
+        while buffer.len() < needed {
+            if shared.stop.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            if let Some(start) = request_start {
+                if Instant::now().duration_since(start) > config.request_timeout {
+                    send_http_error(
+                        &mut stream,
+                        408,
+                        "Request Timeout",
+                        ERR_INVALID_REQUEST,
+                        "request deadline exceeded while reading body",
+                        true,
+                        &[],
+                    )?;
+                    return Ok(());
+                }
+            }
+            let mut chunk = [0u8; READ_CHUNK];
+            match stream.read(&mut chunk) {
+                Ok(0) => return Ok(()),
+                Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue
+                }
+                Err(_) => return Ok(()),
+            }
+        }
+        let body = buffer[body_start..needed].to_vec();
+        buffer.drain(..needed);
+
+        let mut close = head.connection_close
+            || (head.version_minor == 0 && !head.connection_keep_alive)
+            || served + 1 >= config.max_requests_per_connection;
+
+        let value = match jsonrpc::parse_body(&body, config.max_json_depth) {
+            Ok(value) => value,
+            Err(error) => {
+                if body.len() > config.max_body_bytes {
+                    send_http_error(
+                        &mut stream,
+                        413,
+                        "Payload Too Large",
+                        ERR_UNAVAILABLE,
+                        "request body exceeds the default method limit",
+                        true,
+                        &[],
+                    )?;
+                    return Ok(());
+                }
+                served += 1;
+                if served >= config.max_requests_per_connection {
+                    close = true;
+                }
+                let payload = error_envelope_bytes(Value::Null, &error);
+                send_json_response(&mut stream, 200, "OK", &payload, close, &[])?;
+                if close {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
+        if body.len() > jsonrpc::allowed_body_bytes(&value, config) {
+            send_http_error(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                ERR_UNAVAILABLE,
+                "request body exceeds the limit for this method",
+                true,
+                &[],
+            )?;
+            return Ok(());
+        }
+
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            jsonrpc::handle_value(backend, value, config)
+        }));
+        let response = match outcome {
+            Ok(response) => response,
+            Err(_) => Some(error_envelope(
+                Value::Null,
+                &RpcError::internal("internal error while handling request"),
+            )),
+        };
+        served += 1;
+        if served >= config.max_requests_per_connection || shared.stop.load(Ordering::SeqCst) {
+            close = true;
+        }
+        match response {
+            Some(response) => {
+                let payload = serde_json::to_vec(&response)
+                    .unwrap_or_else(|_| error_envelope_bytes(Value::Null, &RpcError::internal("response serialization failed")));
+                send_json_response(&mut stream, 200, "OK", &payload, close, &[])?;
+            }
+            None => {
+                // Valid JSON-RPC notification: no response body.
+                send_empty_response(&mut stream, 204, "No Content", close)?;
+            }
+        }
+        if close {
+            return Ok(());
+        }
+    }
+}

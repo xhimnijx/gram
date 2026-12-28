@@ -1267,13 +1267,9 @@ name = "gram-net"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
- "gram-codec",
- "gram-consensus",
  "gram-crypto",
- "gram-mempool",
- "gram-state",
- "gram-tx",
- "gram-types",
+ "gram-pow",
+ "zeroize",
 ]
 
 [[package]]
@@ -1286,12 +1282,16 @@ dependencies = [
  "gram-mempool",
  "gram-net",
  "gram-note",
+ "gram-pow",
+ "gram-rpc",
  "gram-state",
+ "gram-storage",
  "gram-tx",
  "gram-types",
  "gram-wallet",
  "gram-zk-verifier",
  "hex",
+ "serde_json",
 ]
 
 [[package]]
@@ -1345,6 +1345,20 @@ dependencies = [
  "hex",
  "num-bigint 0.4.8",
  "p3-field",
+ "sha2",
+ "subtle",
+]
+
+[[package]]
+name = "gram-rpc"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "gram-circuit-v1",
+ "gram-pow",
+ "gram-storage",
+ "serde",
+ "serde_json",
  "sha2",
  "subtle",
 ]

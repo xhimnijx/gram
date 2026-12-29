@@ -49,10 +49,23 @@ fi
 PACKAGES=(-p gram-node-v1 -p gram-miner -p gram-cli-v1)
 BINARIES=(gram-node-v1 gram-miner gram-cli-v1)
 
-# Longest prefixes first: repo root is below HOME on the VM, and CARGO_HOME is
-# below HOME as well. Only the three normative mappings are used.
-REMAP="--remap-path-prefix=$ROOT=/gram --remap-path-prefix=$CARGO_HOME=/cargo --remap-path-prefix=$HOME=/home"
-export RUSTFLAGS="${RUSTFLAGS:-} $REMAP"
+# Use rustc's unit-separator encoding so paths containing spaces stay intact.
+# Strip symbols: unstripped symbol-table ordering differed between two builds.
+RUSTFLAG_ARGS=(
+  "--remap-path-prefix=$ROOT=/gram"
+  "--remap-path-prefix=$CARGO_HOME=/cargo"
+  "--remap-path-prefix=$HOME=/home"
+  "-Cstrip=symbols"
+)
+HOST_TRIPLE="$("$CARGO_HOME/bin/rustc" -vV | awk '/^host:/ { print $2 }')"
+case "$HOST_TRIPLE" in
+  *windows*) RUSTFLAG_ARGS+=("-Clink-arg=-Wl,--no-insert-timestamp") ;;
+esac
+unset RUSTFLAGS
+IFS=$'\x1f'
+CARGO_ENCODED_RUSTFLAGS="${RUSTFLAG_ARGS[*]}"
+export CARGO_ENCODED_RUSTFLAGS
+unset IFS
 
 build_into() {
   local target_dir="$1"

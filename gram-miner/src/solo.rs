@@ -390,6 +390,7 @@ impl SoloMiner {
         let g = decode_hex_fixed::<64>(
             value
                 .get("g")
+                .or_else(|| value.get("chain_id"))
                 .and_then(Value::as_str)
                 .ok_or_else(|| MinerError::protocol("getblockchaininfo: missing g"))?,
             "g",
@@ -469,7 +470,7 @@ impl SoloMiner {
             .collect::<Result<Vec<_>, gram_pow::PowError>>()?;
         let value = self
             .client
-            .call("getblocktemplate", json!([{"payouts": payouts}]))?;
+            .call("getblocktemplate", json!([payouts]))?;
         Ok(value)
     }
 

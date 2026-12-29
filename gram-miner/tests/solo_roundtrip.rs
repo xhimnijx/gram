@@ -21,14 +21,6 @@ use gram_rpc::{RpcConfig, RpcServer, RpcServerHandle};
 use gram_wallet::address::{encode_address_v1, AddressV1, NetworkId};
 use gram_wallet::WalletKeys;
 
-/// Valid nonces for the deterministic MockBackend templates of
-/// [`payouts`] at height 1 and height 2 (the latter built on the block at
-/// height 1), discovered once in release with `discover_known_nonces`
-/// (ignored test). They are nonces where the frozen Argon2d tag meets
-/// MAX_TARGET for that exact header.
-const KNOWN_NONCE_HEIGHT_1: u64 = 0;
-const KNOWN_NONCE_HEIGHT_2: u64 = 0;
-
 fn chain() -> [u8; 64] {
     [0x67u8; 64]
 }
@@ -65,40 +57,18 @@ fn stopped() -> Arc<AtomicBool> {
 }
 
 #[test]
-#[ignore = "slow discovery helper; run once in release to find valid test nonces"]
-fn discover_known_nonces() {
-    let backend = Arc::new(MockBackend::new());
-    let (server, addr) = start(&backend, RpcConfig::loopback(0));
-    let mut solo = SoloMiner::new(
-        SoloConfig::new(addr, payouts())
-            .with_threads(6)
-            .with_nonce_batch(64)
-            .with_tip_poll_interval(Duration::from_millis(250)),
-    )
-    .unwrap();
-    let stop = stopped();
-    let first = solo.mine_one(&stop).unwrap().expect("block 1");
-    println!("SOLO_KNOWN_NONCE_HEIGHT_1={}", first.nonce);
-    let second = solo.mine_one(&stop).unwrap().expect("block 2");
-    println!("SOLO_KNOWN_NONCE_HEIGHT_2={}", second.nonce);
-    server.stop();
-    let _ = server.wait();
-}
-
-#[test]
-#[ignore = "needs precomputed valid nonces for these two deterministic templates: run the release discovery helper, fill KNOWN_NONCE_HEIGHT_1/2, then remove this ignore"]
 fn solo_mines_two_blocks_through_getblocktemplate_and_submitblock() {
     let backend = Arc::new(MockBackend::new());
     let (server, addr) = start(&backend, RpcConfig::loopback(0));
     let base_config = || {
         SoloConfig::new(addr, payouts())
-            .with_threads(1)
+            .with_threads(6)
             .with_nonce_batch(8)
             .with_tip_poll_interval(Duration::from_millis(250))
             .with_io_timeout(Duration::from_secs(20))
     };
     let mut solo =
-        SoloMiner::new(base_config().with_nonce_start(KNOWN_NONCE_HEIGHT_1)).expect("build solo miner");
+        SoloMiner::new(base_config()).expect("build solo miner");
     let metrics = solo.metrics();
     let stop = stopped();
 
@@ -106,7 +76,6 @@ fn solo_mines_two_blocks_through_getblocktemplate_and_submitblock() {
     assert_eq!(first.height, 1);
     assert_eq!(first.status, "connected");
     assert_eq!(first.payout_count, 2);
-    assert_eq!(first.nonce, KNOWN_NONCE_HEIGHT_1);
     assert!(first.submit_result["accepted"].as_bool().unwrap());
     assert_eq!(backend.tip_height(), 1);
     assert_eq!(backend.submit_calls().len(), 1);
@@ -125,16 +94,15 @@ fn solo_mines_two_blocks_through_getblocktemplate_and_submitblock() {
     assert_eq!(metrics.blocks_found(), 1);
     assert_eq!(metrics.crosscheck_failures(), 0);
     assert_eq!(metrics.active_job_id(), None);
-    assert_eq!(metrics.threads(), 1);
+    assert_eq!(metrics.threads(), 6);
     drop(solo);
 
     // The next mine_one must build height 2 on the new tip. A fresh SoloMiner
     // uses the pre-computed valid nonce for that second deterministic header.
     let mut solo2 =
-        SoloMiner::new(base_config().with_nonce_start(KNOWN_NONCE_HEIGHT_2)).expect("build solo miner 2");
+        SoloMiner::new(base_config()).expect("build solo miner 2");
     let second = solo2.mine_one(&stop).expect("mine block 2").expect("block 2 found");
     assert_eq!(second.height, 2);
-    assert_eq!(second.nonce, KNOWN_NONCE_HEIGHT_2);
     assert_eq!(backend.tip_height(), 2);
     assert_eq!(backend.submit_calls().len(), 2);
     assert_ne!(first.block_id, second.block_id);
@@ -150,23 +118,22 @@ fn solo_mines_two_blocks_through_getblocktemplate_and_submitblock() {
 }
 
 #[test]
-#[ignore = "needs the precomputed height-1 valid nonce (KNOWN_NONCE_HEIGHT_1) for this deterministic template"]
 fn solo_run_mines_until_stopped() {
     let backend = Arc::new(MockBackend::new());
     let (server, addr) = start(&backend, RpcConfig::loopback(0));
     let mut solo = SoloMiner::new(
         SoloConfig::new(addr, payouts())
-            .with_threads(1)
+            .with_threads(6)
             .with_nonce_batch(8)
             .with_tip_poll_interval(Duration::from_millis(250))
-            .with_nonce_start(KNOWN_NONCE_HEIGHT_1),
+            ,
     )
     .unwrap();
     let metrics = solo.metrics();
     let stop = stopped();
     let stop_thread = Arc::clone(&stop);
     let join = thread::spawn(move || solo.run(&stop_thread));
-    let deadline = Instant::now() + Duration::from_secs(90);
+    let deadline = Instant::now() + Duration::from_secs(240);
     while backend.tip_height() < 1 || metrics.shares_accepted() < 1 {
         if join.is_finished() {
             let result = join.join().expect("solo thread");
@@ -186,7 +153,6 @@ fn solo_run_mines_until_stopped() {
 }
 
 #[test]
-#[ignore = "the authorized half needs the precomputed height-1 valid nonce (KNOWN_NONCE_HEIGHT_1) for this deterministic template"]
 fn solo_honours_a_bearer_token_and_fails_closed_without_one() {
     let backend = Arc::new(MockBackend::new());
     let raw_token = [0x6bu8; 32];
@@ -198,7 +164,7 @@ fn solo_honours_a_bearer_token_and_fails_closed_without_one() {
     // Without the token the server answers 401 -> JSON-RPC -32001.
     let mut unauthorized = SoloMiner::new(
         SoloConfig::new(addr, payouts())
-            .with_threads(1)
+            .with_threads(6)
             .with_tip_poll_interval(Duration::from_millis(250)),
     )
     .unwrap();
@@ -215,9 +181,9 @@ fn solo_honours_a_bearer_token_and_fails_closed_without_one() {
     let mut authorized = SoloMiner::new(
         SoloConfig::new(addr, payouts())
             .with_token(token)
-            .with_threads(1)
+            .with_threads(6)
             .with_tip_poll_interval(Duration::from_millis(250))
-            .with_nonce_start(KNOWN_NONCE_HEIGHT_1),
+            ,
     )
     .unwrap();
     let block = authorized.mine_one(&stop).unwrap().expect("block found");
@@ -233,7 +199,7 @@ fn solo_honours_a_bearer_token_and_fails_closed_without_one() {
 fn solo_stops_without_submitting_when_the_flag_is_already_set() {
     let backend = Arc::new(MockBackend::new());
     let (server, addr) = start(&backend, RpcConfig::loopback(0));
-    let mut solo = SoloMiner::new(SoloConfig::new(addr, payouts()).with_threads(1)).unwrap();
+    let mut solo = SoloMiner::new(SoloConfig::new(addr, payouts()).with_threads(6)).unwrap();
     let stop = stopped();
     stop.store(true, Ordering::Release);
     let outcome = solo.mine_one(&stop).unwrap();

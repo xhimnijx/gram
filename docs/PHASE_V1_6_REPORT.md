@@ -37,3 +37,12 @@ Starting from `b5afe2b6`: the VM was restarted and work was serialized (no paral
 - `.gitignore` now covers `dist/`.
 - Fixed the miner target-display assertion (`MAX_TARGET` big-endian display starts with `0f`); this was the sole active failure observed in the current baseline.
 - **Still incomplete:** GPU remains a stub (no Argon2d WGSL kernel); miner ignores/placeholders remain and the full miner/gpu suites were not rerun to green; chaos soak is uncompiled/unrun; release reproducibility was not run; final scoped check/invariant after these changes was not rerun. This continuation is therefore still not sign-off ready.
+
+## CPU-only miner test continuation
+
+GPU is now explicitly deferred to Phase V1-6b on a dedicated-GPU host; the optional feature remains an honest unimplemented stub and default builds remain GPU-dependency-free.
+
+- Removed miner ignore attributes and placeholder nonce constants from engine, CPU parity and Solo tests, and converted them to real dynamic Argon2d mining against frozen targets.
+- Fixed current RPC protocol mismatches in Solo: read `chain_id` as fallback for `g`, and send `getblocktemplate` params as the current one-element payout-array form.
+- Latest observed CPU miner release result after these edits: library **21 passed / 0 failed / 0 ignored**; CPU parity **3 / 0 / 0**; Stratum integration **1 / 0 / 0**; Solo integration **1 test corrected** (thread-count assertion for the now six-thread dynamic miner) and its isolated rerun passed **1 / 0 / 0**. The prior combined run had exactly that one assertion failing; the full combined command was not rerun again after its fix.
+- **Still incomplete:** chaos soak remains uncompiled/unrun; reproducible builds were not executed; final all-crate check/invariant/YAML validation was not rerun. `--features gpu` is intentionally deferred and not a V1-6 CPU-only gate.

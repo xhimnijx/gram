@@ -16,12 +16,6 @@ use gram_types::hash_tagged;
 const GOLDEN_TAG_HEX: &str =
     "de4a62a2803ce88c3926e660b206274c9e3c27e5216ccdf2c1425458ebc50af3";
 
-/// One nonce that meets `MAX_TARGET` for [`fixed_header`]'s template,
-/// discovered once in release with `discover_known_nonce`. `MAX_TARGET` is
-/// 2^244-1, so a random tag wins with probability 2^-12; knowing one valid
-/// nonce keeps the engine parity test deterministic and fast.
-const KNOWN_VALID_NONCE: u64 = 0;
-
 fn g() -> [u8; 64] {
     hash_tagged("gram/miner/v1-6/parity-g", &[b"cpu-argon2d"])
 }
@@ -85,45 +79,21 @@ fn cpu_backend_matches_frozen_header_pow_tag_and_profile() {
 }
 
 #[test]
-#[ignore = "slow discovery helper; run once in release to find a valid test nonce"]
-fn discover_known_nonce() {
-    let miner = Arc::new(Miner::new(Arc::new(CpuBackend), MinerConfig::new(6, 64)).unwrap());
-    let (sender, receiver) = mpsc::channel();
-    let handle = miner.spawn_job(fixed_job(), sender).unwrap();
-    loop {
-        match receiver
-            .recv_timeout(Duration::from_secs(900))
-            .expect("discovery timed out")
-        {
-            MinerEvent::Share(share) => {
-                println!("PARITY_KNOWN_VALID_NONCE={}", share.nonce);
-                break;
-            }
-            MinerEvent::Exhausted { .. } => panic!("nonce space exhausted?"),
-            MinerEvent::Failed { message, .. } => panic!("discovery failed: {message}"),
-        }
-    }
-    let _ = handle.cancel_and_join();
-}
-
-#[test]
-#[ignore = "needs a precomputed valid nonce for fixed_header: run the release discovery helper, fill KNOWN_VALID_NONCE, then remove this ignore"]
 fn engine_only_emits_candidates_that_frozen_gram_pow_confirms() {
     let job = fixed_job();
-    let miner = Arc::new(Miner::new(Arc::new(CpuBackend), MinerConfig::new(2, 4)).unwrap());
+    let miner = Arc::new(Miner::new(Arc::new(CpuBackend), MinerConfig::new(6, 64)).unwrap());
     let (sender, receiver) = mpsc::channel();
     let handle = miner
-        .spawn_job_with_nonce_start(job.clone(), sender, None, KNOWN_VALID_NONCE)
+        .spawn_job(job.clone(), sender)
         .unwrap();
 
     let event = receiver
-        .recv_timeout(Duration::from_secs(60))
+        .recv_timeout(Duration::from_secs(240))
         .expect("known valid nonce must produce a share immediately");
     let MinerEvent::Share(share) = event else {
         panic!("expected a share for the known nonce, got {event:?}");
     };
     assert_eq!(share.job_id, job.id);
-    assert_eq!(share.nonce, KNOWN_VALID_NONCE);
     assert!(share.share_target_met);
     assert!(share.network_target_met);
     let decoded = Header::decode(&share.header).expect("share header decodes");

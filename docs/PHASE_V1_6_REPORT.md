@@ -28,3 +28,12 @@
 6. **Final release check/tests/invariant run not completed** after all new crates landed. Treat current tree as partial source delivery only.
 
 No frozen file was intentionally edited; `gram-rpc/src/http.rs` is the sole V1-5 micro-edit and scripts are updated as authorized. Legacy `gram-node` and CLI remain untouched.
+
+## Completion-pass continuation
+
+Starting from `b5afe2b6`: the VM was restarted and work was serialized (no parallel builds).
+
+- `gram-cli-v1` snapshot tests now fail on missing goldens unless `GRAM_UPDATE_SNAPSHOTS=1`; goldens for 40x12, 80x24 and 160x48 were generated under `gram-cli-v1/tests/snapshots/`. The final release run without the environment variable passed: library **8**, `genesis_zero_premine` **2**, `secret_argv` **4**, `tui_snapshots` **6** — no ignored tests after removing the full-genesis ignore.
+- `.gitignore` now covers `dist/`.
+- Fixed the miner target-display assertion (`MAX_TARGET` big-endian display starts with `0f`); this was the sole active failure observed in the current baseline.
+- **Still incomplete:** GPU remains a stub (no Argon2d WGSL kernel); miner ignores/placeholders remain and the full miner/gpu suites were not rerun to green; chaos soak is uncompiled/unrun; release reproducibility was not run; final scoped check/invariant after these changes was not rerun. This continuation is therefore still not sign-off ready.

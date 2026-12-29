@@ -12,7 +12,7 @@ fn snapshot_path(width: u16, height: u16) -> PathBuf {
 fn check(width: u16, height: u16) {
     let rendered = render_dashboard_to_string(&demo_snapshot(), width, height);
     let path = snapshot_path(width, height);
-    if std::env::var_os("UPDATE_SNAPSHOTS").is_some() {
+    if std::env::var_os("GRAM_UPDATE_SNAPSHOTS").is_some() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, rendered.as_bytes()).unwrap();
         return;
@@ -23,13 +23,7 @@ fn check(width: u16, height: u16) {
             assert_eq!(rendered, expected, "snapshot {width}x{height} changed");
         }
         Err(error) => {
-            // First run on a fresh checkout blesses the golden file (set
-            // UPDATE_SNAPSHOTS=1 to deliberately re-bless all three). Later
-            // runs compare byte-for-byte.
-            assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, rendered.as_bytes()).unwrap();
-            assert_eq!(rendered.lines().count(), height as usize);
+            panic!("missing golden snapshot {}: {error}; run with GRAM_UPDATE_SNAPSHOTS=1", path.display());
         }
     }
 }

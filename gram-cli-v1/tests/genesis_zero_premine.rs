@@ -244,7 +244,6 @@ fn cli_genesis_verify_rejects_premine_fixture_without_mining() {
 }
 
 #[test]
-#[ignore = "full Argon2d genesis mining (~thousands of 8 MiB hashes); run with --ignored --release"]
 fn full_generate_is_deterministic_and_verifies() {
     let first = generate("mainnet", gram_pow::GENESIS_NETWORK_NAME, gram_pow::GENESIS_TIME).unwrap();
     let second = generate("mainnet", gram_pow::GENESIS_NETWORK_NAME, gram_pow::GENESIS_TIME).unwrap();

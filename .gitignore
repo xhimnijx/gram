@@ -25,3 +25,4 @@ Thumbs.db
 *.qcow2
 *.iso
 *.pid
+dist/

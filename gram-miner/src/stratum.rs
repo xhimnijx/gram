@@ -979,7 +979,7 @@ mod tests {
         assert!(decode_target_hex("00", "test").is_err());
         assert!(decode_target_hex(&"ff".repeat(32), "test").is_err());
         // Big-endian display of MAX_TARGET ends in its low byte 0x0f.
-        assert!(target_hex_display(&MAX_TARGET).ends_with("0f"));
+        assert!(target_hex_display(&MAX_TARGET).starts_with("0f"));
         assert_eq!(
             decode_target_hex(&target_hex_display(&MAX_TARGET), "test").unwrap(),
             MAX_TARGET

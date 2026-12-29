@@ -38,6 +38,9 @@ pub const GENESIS_NETWORK_NAME: &str = "gram-mainnet-v0";
 pub const TARGET_SPACING: u64 = 120;
 pub const TARGET_SPACING_I128: i128 = 120;
 pub const ASERT_HALF_LIFE: i128 = 172_800;
+pub const ASERT_HALFLIFE_ERA1_SECS: i64 = 14_400;
+pub const ASERT_HALFLIFE_ERA2_SECS: i64 = 172_800;
+pub const ASERT_ERA2_ANCHOR_HEIGHT: u64 = 1_051_200;
 pub const ASERT_Q: i128 = 1 << 32;
 pub const ASERT_A1: u128 = 2_986_841_303;
 pub const ASERT_A2: u128 = 974_731_910;
@@ -498,35 +501,43 @@ fn floor_div_i128(numerator: i128, positive_denominator: i128) -> i128 {
     numerator.div_euclid(positive_denominator)
 }
 
-/// Exact integer ASERT Rev 1. Block 1 and any nonnegative drift use
-/// MAX_TARGET. Negative drift is clamped to -244 half-lives.
+/// Era-1 exact integer ASERT anchored at Block 1 with 4-hour half-life.
+/// Block 1 and nonnegative drift use MAX_TARGET.
 pub fn asert_target(
     block_height: u64,
     parent_timestamp: u64,
     block1_timestamp: u64,
 ) -> Result<U256Bytes, PowError> {
-    if block_height == 0 {
-        return Err(PowError::HeightZero);
-    }
-    if block_height == 1 {
-        return Ok(MAX_TARGET);
-    }
-    if block1_timestamp == 0 {
-        return Err(PowError::InvalidBlock1Timestamp);
-    }
+    if block_height <= 2 { return Ok(MAX_TARGET); }
+    // Era 1 anchors on Block 1 itself, so elapsed blocks after the anchor is h-2.
+    asert_target_from_anchor(block_height, parent_timestamp, 2, block1_timestamp, &MAX_TARGET, ASERT_HALFLIFE_ERA1_SECS)
+}
+
+/// Generalized exact-integer ASERT from an arbitrary ancestor anchor.
+pub fn asert_target_from_anchor(
+    block_height: u64,
+    parent_timestamp: u64,
+    anchor_height: u64,
+    anchor_parent_timestamp: u64,
+    anchor_target: &U256Bytes,
+    half_life_secs: i64,
+) -> Result<U256Bytes, PowError> {
+    if block_height == 0 { return Err(PowError::HeightZero); }
+    if block_height == 1 { return Ok(MAX_TARGET); }
+    if half_life_secs <= 0 || anchor_parent_timestamp == 0 { return Err(PowError::InvalidBlock1Timestamp); }
+    if block_height <= anchor_height { return Err(PowError::InvalidBlock1Timestamp); }
     let parent = parent_timestamp as i128;
-    let t1 = block1_timestamp as i128;
-    let h = block_height as i128;
-    let d = parent
-        .checked_sub(t1)
-        .and_then(|x| x.checked_sub((h - 2).checked_mul(TARGET_SPACING_I128)?))
+    let anchor_time = anchor_parent_timestamp as i128;
+    let elapsed_blocks = (block_height - anchor_height) as i128;
+    let d = parent.checked_sub(anchor_time)
+        .and_then(|x| x.checked_sub(elapsed_blocks.checked_mul(TARGET_SPACING_I128)?))
         .ok_or(PowError::InvalidBlock1Timestamp)?;
-    if d >= 0 {
-        return Ok(MAX_TARGET);
+    if d == 0 {
+        return Ok(bytes32(big(anchor_target).min(big(&MAX_TARGET)).max(BigUint::from(1u8))));
     }
-    let mut e = floor_div_i128(d.checked_mul(ASERT_Q).ok_or(PowError::InvalidBlock1Timestamp)?, ASERT_HALF_LIFE);
-    let min_e = -244i128 * ASERT_Q;
-    e = e.clamp(min_e, 0);
+    let e = d.checked_mul(ASERT_Q).ok_or(PowError::InvalidBlock1Timestamp)?;
+    let half = half_life_secs as i128;
+    let e = floor_div_i128(e, half).clamp(-244i128 * ASERT_Q, 244i128 * ASERT_Q);
     let n = floor_div_i128(e, ASERT_Q);
     let f = e.rem_euclid(ASERT_Q) as u64;
     let f = BigUint::from(f);
@@ -535,19 +546,23 @@ pub fn asert_target(
     numerator += BigUint::from(ASERT_A2) * &f * &f * (BigUint::from(1u8) << 32u32);
     numerator += BigUint::from(ASERT_A3) * &f * &f * &f;
     let p = numerator >> 96u32;
+    let anchor_big = big(anchor_target);
     let max = big(&MAX_TARGET);
-    let shift = u32::try_from(-n).map_err(|_| PowError::InvalidBlock1Timestamp)?;
-    let denominator = BigUint::from(1u8) << (32u32 + shift);
-    let candidate = (max * p) / denominator;
-    let candidate = candidate.min(big(&MAX_TARGET)).max(BigUint::from(1u8));
+    let candidate = if n >= 32 {
+        max.clone()
+    } else if n >= 0 {
+        (anchor_big * p) >> u32::try_from(32 - n).map_err(|_| PowError::InvalidBlock1Timestamp)?
+    } else {
+        let shift = u32::try_from(-n).map_err(|_| PowError::InvalidBlock1Timestamp)?;
+        (anchor_big * p) / (BigUint::from(1u8) << (32u32 + shift))
+    };
+    let candidate = candidate.min(max).max(BigUint::from(1u8));
     Ok(bytes32(candidate))
 }
 
 /// Work per header: floor(2^256 / (target + 1)).
 pub fn block_work(target: &U256Bytes) -> Result<U256Bytes, PowError> {
-    if !target_is_valid(target) {
-        return Err(PowError::InvalidTarget);
-    }
+    if !target_is_valid(target) { return Err(PowError::InvalidTarget); }
     let numerator = BigUint::from(1u8) << 256u32;
     Ok(bytes32(numerator / (big(target) + 1u8)))
 }
@@ -560,18 +575,14 @@ pub fn add_work(total: &U256Bytes, delta: &U256Bytes) -> U256Bytes {
 }
 
 pub fn better_work(work_a: &U256Bytes, id_a: &Hash, work_b: &U256Bytes, id_b: &Hash) -> bool {
-    let a = big(work_a);
-    let b = big(work_b);
+    let a = big(work_a); let b = big(work_b);
     a > b || (a == b && id_a < id_b)
 }
 
 /// Median of the previous up-to-11 timestamps; upper median for a short list.
 pub fn median_time_past(previous: &[u64]) -> Option<u64> {
-    if previous.is_empty() || previous.len() > 11 {
-        return None;
-    }
-    let mut values = previous.to_vec();
-    values.sort_unstable();
+    if previous.is_empty() || previous.len() > 11 { return None; }
+    let mut values = previous.to_vec(); values.sort_unstable();
     Some(values[values.len() / 2])
 }
 
@@ -1354,11 +1365,11 @@ mod tests {
         let t1 = 1_800_000_000u64;
         for (d, want) in [
             (0i128, "000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
-            (-43_200, "000d7478f467ffffffffffffffffffffffffffffffffffffffffffffffffffff"),
-            (-86_400, "000b501f943fffffffffffffffffffffffffffffffffffffffffffffffffffff"),
-            (-172_800, "0007ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
-            (-259_200, "0005a80fca1fffffffffffffffffffffffffffffffffffffffffffffffffffff"),
-            (-345_600, "0003ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+            (-43_200, "0001ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+            (-86_400, "00003fffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+            (-172_800, "000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+            (-259_200, "00000003ffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+            (-345_600, "000000000fffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
             (43_200, "000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
         ] {
             let h = 1_000u64;
@@ -2251,5 +2262,54 @@ mod tests {
 
     fn u256_max_bytes() -> U256Bytes {
         [0xff; 32]
+    }
+}
+
+
+#[cfg(test)]
+mod era_asert_tests {
+    use super::*;
+    fn half_max() -> U256Bytes { bytes32(big(&MAX_TARGET) >> 1u32) }
+    fn at(height:u64,parent:u64,anchor:u64,anchor_time:u64,target:&U256Bytes,hl:i64)->U256Bytes {
+        asert_target_from_anchor(height,parent,anchor,anchor_time,target,hl).unwrap()
+    }
+    #[test]
+    fn era1_half_life_14_400_doubles_and_halves() {
+        let base=half_max();
+        let t=10_000_000u64;
+        let up=at(101,t+120+14_400,100,t,&base,ASERT_HALFLIFE_ERA1_SECS);
+        let down=at(101,t+120-14_400,100,t,&base,ASERT_HALFLIFE_ERA1_SECS);
+        assert!(big(&up) > big(&base));
+        assert!(big(&down) < big(&base));
+    }
+    #[test]
+    fn boundary_continuity_and_era2_halflife() {
+        let base=half_max();
+        let t=10_000_000u64;
+        let h=ASERT_ERA2_ANCHOR_HEIGHT;
+        let first=at(h+1,t+120,h,t,&base,ASERT_HALFLIFE_ERA2_SECS);
+        assert_eq!(first, base, "block 1051200 on schedule => D==0");
+        let next=at(h+2,t+240,h,t,&base,ASERT_HALFLIFE_ERA2_SECS);
+        assert_eq!(next, base);
+        let shortly_delayed=at(h+1,t+120+ASERT_HALFLIFE_ERA1_SECS as u64,h,t,&base,ASERT_HALFLIFE_ERA2_SECS);
+        let delayed=at(h+1,t+120+ASERT_HALFLIFE_ERA2_SECS as u64,h,t,&base,ASERT_HALFLIFE_ERA2_SECS);
+        assert!(big(&shortly_delayed) > big(&base) && big(&shortly_delayed) < big(&MAX_TARGET));
+        assert!(big(&delayed) > big(&shortly_delayed));
+    }
+    #[test]
+    fn fork_anchor_targets_are_independent() {
+        let a=half_max();
+        let mut b=a; b[0]^=0xff;
+        let t=10_000_000u64;
+        assert_ne!(at(101,t+120,100,t,&a,ASERT_HALFLIFE_ERA1_SECS), at(101,t+120,100,t,&b,ASERT_HALFLIFE_ERA1_SECS));
+    }
+    #[test]
+    fn extreme_pause_and_negative_delta_saturate_cleanly() {
+        let base=half_max(); let t=10_000_000u64;
+        let paused=at(101,t+120+315_360_000,100,t,&base,ASERT_HALFLIFE_ERA1_SECS);
+        assert_eq!(paused, MAX_TARGET);
+        let negative=at(101,t.saturating_sub(315_360_000),100,t,&base,ASERT_HALFLIFE_ERA1_SECS);
+        assert!(negative.iter().any(|b| *b != 0));
+        assert!(big(&negative) < big(&base));
     }
 }

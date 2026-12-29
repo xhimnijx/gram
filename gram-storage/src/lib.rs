@@ -29,9 +29,10 @@ use std::path::Path;
 use gram_circuit_v1::types::StatementV1;
 use gram_circuit_v1::{verify_spend_v1, ProofV1, MAX_PROOF_V1_BYTES};
 use gram_pow::{
-    add_work, asert_target, block_work, hash_pool_v1, subsidy_atoms, target_is_valid,
+    add_work, asert_target_from_anchor, block_work, hash_pool_v1, subsidy_atoms, target_is_valid,
     validate_mtp, CoinbaseV1, DigestV1, Header, HEADER_VERSION, MAX_BLOCK_BYTES,
-    MAX_REGULAR_TXS, MAX_TARGET,
+    MAX_REGULAR_TXS, MAX_TARGET, ASERT_ERA2_ANCHOR_HEIGHT, ASERT_HALFLIFE_ERA1_SECS,
+    ASERT_HALFLIFE_ERA2_SECS,
 };
 use gram_types::Hash;
 use redb::{Database, Durability, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata, WriteTransaction};
@@ -932,7 +933,7 @@ impl Storage {
         let parent = read_header(&rt, &prior.tip_id)?
             .ok_or_else(|| StorageError::CorruptState("tip header missing".into()))?;
         let height = prior.height + 1;
-        let target = expected_target(&rt, height, parent.timestamp)?;
+        let target = expected_target(&rt, height, parent.timestamp, &prior.tip_id)?;
         let mut header = Header::new(
             self.g,
             height,
@@ -1815,7 +1816,7 @@ impl Storage {
         let state = load_state(&rt, &self.g_pool1)?.ok_or(StorageError::NotInitialized)?;
         let parent = read_header(&rt, &state.tip_id)?
             .ok_or_else(|| StorageError::CorruptState("tip header missing".into()))?;
-        expected_target(&rt, state.height + 1, parent.timestamp)
+        expected_target(&rt, state.height + 1, parent.timestamp, &state.tip_id)
     }
 
     /// O(1) canonical block id at `height` from the V1-5 height index.
@@ -2784,10 +2785,29 @@ struct Execution {
     immature_bucket_before: Option<Vec<DigestV1>>,
 }
 
+fn candidate_ancestor_header<R: KvRead + ?Sized>(
+    r: &R,
+    parent_id: &Hash,
+    target_height: u64,
+) -> Result<Option<Header>, StorageError> {
+    let mut cursor = *parent_id;
+    loop {
+        let Some(header) = read_header(r, &cursor)? else { return Ok(None); };
+        if header.height == target_height {
+            return Ok(Some(header));
+        }
+        if header.height < target_height || header.height == 0 {
+            return Ok(None);
+        }
+        cursor = header.parent_block_id;
+    }
+}
+
 fn expected_target<R: KvRead + ?Sized>(
     r: &R,
     height: u64,
     parent_timestamp: u64,
+    parent_id: &Hash,
 ) -> Result<U256Bytes, StorageError> {
     if height == 1 {
         return Ok(MAX_TARGET);
@@ -2796,8 +2816,16 @@ fn expected_target<R: KvRead + ?Sized>(
         .get_row(TABLE_META, M_BLOCK1_TIMESTAMP)?
         .ok_or_else(|| StorageError::CorruptState("block1 timestamp missing".into()))?;
     let block1_timestamp = decode_u64(&first)?;
-    asert_target(height, parent_timestamp, block1_timestamp)
-        .map_err(|error| StorageError::InvalidBlock(format!("ASERT target: {error}")))
+    let target = if height <= ASERT_ERA2_ANCHOR_HEIGHT {
+        gram_pow::asert_target(height, parent_timestamp, block1_timestamp)
+    } else {
+        let anchor = candidate_ancestor_header(r, parent_id, ASERT_ERA2_ANCHOR_HEIGHT)?
+            .ok_or_else(|| StorageError::CorruptState("Era-2 anchor header missing on candidate branch".into()))?;
+        let anchor_parent = candidate_ancestor_header(r, parent_id, ASERT_ERA2_ANCHOR_HEIGHT - 1)?
+            .ok_or_else(|| StorageError::CorruptState("Era-2 anchor-parent header missing on candidate branch".into()))?;
+        asert_target_from_anchor(height, parent_timestamp, ASERT_ERA2_ANCHOR_HEIGHT, anchor_parent.timestamp, &anchor.target, ASERT_HALFLIFE_ERA2_SECS)
+    };
+    target.map_err(|error| StorageError::InvalidBlock(format!("ASERT target: {error}")))
 }
 
 fn median_time_past<R: KvRead + ?Sized>(
@@ -2837,7 +2865,7 @@ fn execute_block<R: KvRead + ?Sized>(
     let parent = read_header(r, &prior.tip_id)?
         .ok_or_else(|| StorageError::CorruptState("tip header missing".into()))?;
 
-    let expected = expected_target(r, height, parent.timestamp)?;
+    let expected = expected_target(r, height, parent.timestamp, &prior.tip_id)?;
     if header.target != expected {
         return Err(invalid("target does not equal the ASERT target".into()));
     }

@@ -12,8 +12,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use gram_pow::{
-    add_work, asert_target, better_work, block_work, target_is_valid, tx_merkle_root,
-    validate_local_future, validate_mtp, Header, MAX_TARGET,
+    add_work, asert_target_from_anchor, better_work, block_work, target_is_valid, tx_merkle_root,
+    validate_local_future, validate_mtp, Header, MAX_TARGET, ASERT_ERA2_ANCHOR_HEIGHT,
+    ASERT_HALFLIFE_ERA2_SECS,
 };
 
 use crate::{
@@ -331,8 +332,24 @@ impl HeaderChain {
                     let timestamp1 = parent.block1_timestamp.ok_or_else(|| {
                         HeaderChainError::Arithmetic("missing Block-1 timestamp".into())
                     })?;
-                    let target = asert_target(header.height, parent.timestamp, timestamp1)
-                        .map_err(|error| HeaderChainError::Arithmetic(error.to_string()))?;
+                    let target = if header.height <= ASERT_ERA2_ANCHOR_HEIGHT {
+                        gram_pow::asert_target(header.height, parent.timestamp, timestamp1)
+                            .map_err(|error| HeaderChainError::Arithmetic(error.to_string()))?
+                    } else {
+                        let mut cursor = parent.id;
+                        let anchor = loop {
+                            let node = pending.get(&cursor).or_else(|| self.nodes.get(&cursor))
+                                .ok_or_else(|| HeaderChainError::Arithmetic("candidate Era-2 anchor missing".into()))?;
+                            if node.height == ASERT_ERA2_ANCHOR_HEIGHT { break node.header.clone(); }
+                            if node.height < ASERT_ERA2_ANCHOR_HEIGHT { return Err(HeaderChainError::Arithmetic("candidate branch shorter than Era-2 anchor".into())); }
+                            cursor = node.parent;
+                        };
+                        cursor = anchor.parent_block_id;
+                        let anchor_parent = pending.get(&cursor).or_else(|| self.nodes.get(&cursor))
+                            .ok_or_else(|| HeaderChainError::Arithmetic("candidate Era-2 anchor parent missing".into()))?;
+                        asert_target_from_anchor(header.height, parent.timestamp, ASERT_ERA2_ANCHOR_HEIGHT, anchor_parent.timestamp, &anchor.target, ASERT_HALFLIFE_ERA2_SECS)
+                            .map_err(|error| HeaderChainError::Arithmetic(error.to_string()))?
+                    };
                     (Some(timestamp1), target)
                 };
                 if header.target != target || !target_is_valid(&header.target) {

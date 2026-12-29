@@ -58,7 +58,7 @@ use gram_net::{
 };
 use gram_pow::{
     median_time_past, subsidy_atoms, validate_coinbase, CoinbaseOutputV1, CoinbaseV1, Header,
-    ANCHOR_WINDOW, MAX_BLOCK_BYTES, MAX_REGULAR_TXS,
+    ANCHOR_WINDOW, HEADER_LEN, MAX_BLOCK_BYTES, MAX_REGULAR_TXS,
 };
 use gram_rpc::backend::{
     AnchorRootEntry, AnchorRootsData, BlockData, BlockSelector, BlockchainInfo, BlockTemplateData,
@@ -347,6 +347,10 @@ struct NodeInner {
     mempool: Mutex<PoolMempool>,
     p2p: Mutex<Option<P2pHandle>>,
     seen_txids: Mutex<VecDeque<[u8; 64]>>,
+    /// Bounded FIFO of block IDs already claimed for compact relay. Claimed
+    /// once per block across RPC submission, full-block acceptance and compact
+    /// reassembly, so cyclic peer graphs cannot echo/relay the same block twice.
+    relayed_blocks: Mutex<VecDeque<[u8; 64]>>,
     /// Bounded parent -> stored child IDs for unknown-parent blocks. When a
     /// parent becomes connected (or a side block is stored with a full chain
     /// to genesis), stored descendants are re-evaluated in height order.
@@ -360,6 +364,20 @@ struct NodeInner {
 }
 
 impl NodeInner {
+    /// Claim the one compact-relay announcement allowed for `block_id`.
+    fn claim_relay(&self, block_id: [u8; 64]) -> bool {
+        const MAX_RELAYED_BLOCKS: usize = 512;
+        let mut relayed = lock(&self.relayed_blocks);
+        if relayed.iter().any(|id| id == &block_id) {
+            return false;
+        }
+        if relayed.len() >= MAX_RELAYED_BLOCKS {
+            relayed.pop_front();
+        }
+        relayed.push_back(block_id);
+        true
+    }
+
     fn remember_txid(&self, txid: [u8; 64]) {
         let mut seen = lock(&self.seen_txids);
         if !seen.iter().any(|existing| existing == &txid) {
@@ -714,10 +732,18 @@ impl NodeV1Backend {
     }
 
     fn relay_compact(&self, raw: &[u8], nonce: u64) -> bool {
+        let Ok(header) = Header::decode(&raw[..HEADER_LEN]) else { return false };
+        if !self.inner.claim_relay(header.block_id()) {
+            return false;
+        }
+        self.relay_compact_unclaimed(raw, nonce, None)
+    }
+
+    fn relay_compact_unclaimed(&self, raw: &[u8], nonce: u64, exclude: Option<u64>) -> bool {
         let handle = lock(&self.inner.p2p);
         match handle.as_ref() {
             Some(handle) => handle
-                .relay_compact_block(raw, nonce)
+                .relay_compact_block_excluding(raw, nonce, exclude)
                 .map(|sent| sent > 0)
                 .unwrap_or(false),
             None => false,
@@ -1019,7 +1045,10 @@ impl NodeV1Backend {
 
     /// Spawn a short-lived thread that relays an already-connected block. Used
     /// only from `NetHost::on_event`, never synchronously inside a host callback.
-    fn spawn_block_relay(&self, block_id: [u8; 64]) {
+    fn spawn_block_relay(&self, block_id: [u8; 64], exclude_peer: Option<u64>) {
+        if !self.inner.claim_relay(block_id) {
+            return;
+        }
         let inner = self.inner.clone();
         let _ = std::thread::Builder::new()
             .name("gram-v1-relay".into())
@@ -1042,7 +1071,7 @@ impl NodeV1Backend {
                 let nonce = u64::from_le_bytes(nonce_bytes);
                 let handle = lock(&inner.p2p);
                 if let Some(handle) = handle.as_ref() {
-                    let _ = handle.relay_compact_block(&raw, nonce);
+                    let _ = handle.relay_compact_block_excluding(&raw, nonce, exclude_peer);
                 }
             });
     }
@@ -1610,17 +1639,21 @@ impl NetHost for NodeV1Backend {
         // persisted, logged or exposed through RPC beyond the redacted peer list.
         // Relaying on a separate thread (never synchronously from this host
         // callback) keeps gram-net's locks out of the call stack.
-        // Only a full block received from a peer is relayed once as a compact
-        // announcement. CompactBlockReassembled must NOT relay back: the sender
-        // of a compact already knows the block, and echoing every reassembly
-        // creates an unbounded compact ping-pong storm between peers.
-        if let NetEvent::BlockAccepted {
-            block_id,
-            acceptance: BlockAcceptance::Accepted,
-            ..
-        } = event
-        {
-            self.spawn_block_relay(*block_id);
+        // Relay a newly accepted block once as a compact announcement to every
+        // peer except its sender. A compact that fully reassembled and passed
+        // the strict host validator is already Accepted; forwarding it is what
+        // makes A -> B -> C two-hop propagation work. Bounded block-id dedup
+        // prevents ping-pong/broadcast storms on cyclic peer graphs. Orphans,
+        // side branches and duplicates (BlockAccepted non-Accepted or
+        // AlreadyKnown) are never relayed.
+        match event {
+            NetEvent::BlockAccepted { peer, block_id, acceptance: BlockAcceptance::Accepted } => {
+                self.spawn_block_relay(*block_id, Some(*peer));
+            }
+            NetEvent::CompactBlockReassembled { peer, block_id } => {
+                self.spawn_block_relay(*block_id, Some(*peer));
+            }
+            _ => {}
         }
     }
 }
@@ -1723,6 +1756,7 @@ impl NodeV1 {
             mempool: Mutex::new(PoolMempool::new(config.mempool.clone())),
             p2p: Mutex::new(None),
             seen_txids: Mutex::new(VecDeque::new()),
+            relayed_blocks: Mutex::new(VecDeque::new()),
             orphan_children: Mutex::new(HashMap::new()),
             chain_name: config.chain_name.clone(),
             admission_queue: Mutex::new(()),

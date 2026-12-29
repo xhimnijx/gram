@@ -480,6 +480,17 @@ impl P2pHandle {
     /// Relay one already-validated block as a compact announcement to every
     /// current peer. Returns the number of peers to which it was queued.
     pub fn relay_compact_block(&self, block: &[u8], nonce: u64) -> Result<usize, NetError> {
+        self.relay_compact_block_excluding(block, nonce, None)
+    }
+
+    /// Compact-relay to all current peers except `exclude` (the peer that just
+    /// delivered this block). Used for multi-hop propagation without echo.
+    pub fn relay_compact_block_excluding(
+        &self,
+        block: &[u8],
+        nonce: u64,
+        exclude: Option<PeerId>,
+    ) -> Result<usize, NetError> {
         let compact = compact_block_for(block, nonce)?;
         if let Ok(parts) = decode_block_v1(block) {
             let _ = ingest_trusted_header_bytes(&self.shared, &parts.header);
@@ -494,6 +505,9 @@ impl P2pHandle {
             .collect();
         let mut sent = 0;
         for (peer_id, tx) in peers {
+            if Some(peer_id) == exclude {
+                continue;
+            }
             if tx.try_send(Message::CompactBlock(compact.clone())).is_ok() {
                 sent += 1;
             } else {

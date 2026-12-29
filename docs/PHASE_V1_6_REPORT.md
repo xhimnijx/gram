@@ -59,3 +59,17 @@ Final CPU miner combined release run: **0 failed, 0 ignored** (library 21, CPU p
 - Added the compiled `gram-cli-v1` binary restore path in the final phase: resolves `target/release/gram-cli-v1{EXE_SUFFIX}`, runs `wallet restore`, `wallet sync`, and `wallet balance` with password and mnemonic files (never argv secrets), and checks `balance_spendable_atoms: 9000` against ProofsC before the Consensus ERR_PRUNED check.
 - Two full soak runs now reach both real-PoW solo blocks and mine the real Stratum block at height 109. The remaining failure is `timed out waiting for height 109`: at least one follower does not receive/apply the final block within 90 seconds, and extending final propagation grace to 300 seconds did not resolve it (16-minute test). The compiled CLI restore phase is late in the test and has therefore not yet executed.
 - No frozen file touched. `./scripts/check_invariants.sh` and scoped release check were green before these test-only changes. Reproducible build intentionally left for the host.
+
+## Authorized multi-hop compact-block relay fix
+
+The height-109 diagnostic showed ArchiveA/ArchiveB/ProofsC at 109 while ConsensusD remained at 108 with mempool size 1 and only its ProofsC link. Root cause was frozen `NodeV1::on_event` ignoring `NetEvent::CompactBlockReassembled`; the earlier anti-ping-pong fix removed all reassembly relay, breaking two-hop propagation.
+
+Authorized changes:
+
+- `gram-net/src/node.rs`: added `relay_compact_block_excluding(block, nonce, Option<PeerId>)`; existing `relay_compact_block` delegates with no exclusion. Sender peers are skipped.
+- `gram-node-v1/src/lib.rs`: `NodeV1` keeps a bounded 512-entry FIFO of relayed block IDs; `claim_relay` is checked once before local RPC or received-block relay, preventing duplicate relay on cycles. `BlockAccepted { Accepted }` and `CompactBlockReassembled` now both forward to peers except the sender. Orphans, side blocks and duplicates are not relayed.
+- `scripts/frozen_hashes.sha256`: only these two authorized frozen entries were updated; all other hashes remain unchanged.
+
+**Verification:** full `cargo test -j 4 -p gram-node-v1 --release -- --test-threads=1` passed, `0 failed, 0 ignored`: `chaos_soak` **1 passed in 1,388.76 s**, real-proof three-node E2E 1 passed in 217.72 s, `v1_node` 8 passed. The passing `chaos_soak` is the two-hop regression and reaches compiled `gram-cli-v1` restore (`balance_spendable_atoms: 9000`) plus ConsensusD `ERR_PRUNED`. Invariant gate exit 0; YAML parses with all nine 40-character action pins intact.
+
+The Windows x86_64-pc-windows-gnu reproducibility hashes recorded earlier are **pending refresh** after this authorized node-v1 change. No QEMU reproducibility run was performed. A dedicated triangle-specific test was not separately added; the bounded claim-FIFO is exercised by the passing cyclic-tolerant soak path.

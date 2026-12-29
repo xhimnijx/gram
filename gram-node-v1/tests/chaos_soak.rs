@@ -555,7 +555,7 @@ fn four_node_chaos_soak_partition_orphan_restart_noise_real_pow_and_real_plonky3
         &mut archive_a.client,
         stratum_addr,
         109,
-        Duration::from_secs(600),
+        Duration::from_secs(1200),
     );
     eprintln!("stratum summary: {stratum_summary}");
     let final_tip = tip_id(&mut archive_a.client);
@@ -566,13 +566,13 @@ fn four_node_chaos_soak_partition_orphan_restart_noise_real_pow_and_real_plonky3
         "final Stratum block must include the real-proof spend tx {txid:?}; txids={final_txids:?}"
     );
     for (label, client) in [
-        ("A", &mut archive_a.client),
-        ("B", &mut archive_b.client),
-        ("C", &mut proofs.client),
-        ("D", &mut consensus.client),
+        ("ArchiveA", &mut archive_a.client),
+        ("ArchiveB", &mut archive_b.client),
+        ("ProofsC", &mut proofs.client),
+        ("ConsensusD", &mut consensus.client),
     ] {
-        wait_height(client, 109, Duration::from_secs(300));
-        wait_until(&format!("mempool {label} reconciled"), Duration::from_secs(300), || {
+        wait_height(client, 109, Duration::from_secs(60));
+        wait_until(&format!("mempool {label} reconciled"), Duration::from_secs(60), || {
             call_ok(client, "getmempoolinfo", json!([]))["size"] == 0
         });
     }

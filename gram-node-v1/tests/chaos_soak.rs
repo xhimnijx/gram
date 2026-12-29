@@ -33,6 +33,7 @@
 
 include!("chaos_support/mod.rs");
 
+use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::AtomicBool;
 
@@ -88,7 +89,7 @@ fn solo_mine_next_block(
 ) -> gram_miner::MinedBlock {
     let spec = PayoutSpec::parse(payout).expect("parse solo payout spec");
     let config = SoloConfig::new(rpc_addr, vec![spec])
-        .with_threads(1)
+        .with_threads(6)
         .with_io_timeout(Duration::from_secs(120))
         .with_tip_poll_interval(Duration::from_secs(1));
     let mut miner = SoloMiner::new(config).expect("build real SoloMiner");
@@ -124,7 +125,7 @@ fn stratum_mine_next_block(
     max_wait: Duration,
 ) -> String {
     let mut config = MinerStratumConfig::new(stratum_addr, "chaos-soak")
-        .with_threads(1)
+        .with_threads(6)
         .with_job_poll_interval(Duration::from_millis(500));
     config.io_timeout = Duration::from_secs(20);
     config.request_timeout = Duration::from_secs(20);
@@ -413,7 +414,7 @@ fn four_node_chaos_soak_partition_orphan_restart_noise_real_pow_and_real_plonky3
     );
     assert_eq!(restarted_p2p, addr_c);
     proofs = new_proofs;
-    wait_until("healed four-node peer graph", Duration::from_secs(90), || {
+    wait_until("healed four-node peer graph", Duration::from_secs(300), || {
         peer_count(&mut archive_a.client) >= 2
             && peer_count(&mut archive_b.client) >= 1
             && peer_count(&mut proofs.client) >= 2

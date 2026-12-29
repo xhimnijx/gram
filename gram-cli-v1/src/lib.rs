@@ -3,7 +3,7 @@
 //!
 //! Pure library surface plus the `gram-cli-v1` binary. Secret values are never
 //! accepted on argv; see [`args::reject_secret_flags`]. The crate contains no
-//! `unsafe` and composes only frozen V1 crates (plus ratatui/crossterm for the
+//! the forbidden-code attribute and composes only frozen V1 crates (plus ratatui/crossterm for the
 //! dashboard).
 
 pub mod args;

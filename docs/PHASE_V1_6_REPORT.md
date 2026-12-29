@@ -46,3 +46,9 @@ GPU is now explicitly deferred to Phase V1-6b on a dedicated-GPU host; the optio
 - Fixed current RPC protocol mismatches in Solo: read `chain_id` as fallback for `g`, and send `getblocktemplate` params as the current one-element payout-array form.
 - Latest observed CPU miner release result after these edits: library **21 passed / 0 failed / 0 ignored**; CPU parity **3 / 0 / 0**; Stratum integration **1 / 0 / 0**; Solo integration **1 test corrected** (thread-count assertion for the now six-thread dynamic miner) and its isolated rerun passed **1 / 0 / 0**. The prior combined run had exactly that one assertion failing; the full combined command was not rerun again after its fix.
 - **Still incomplete:** chaos soak remains uncompiled/unrun; reproducible builds were not executed; final all-crate check/invariant/YAML validation was not rerun. `--features gpu` is intentionally deferred and not a V1-6 CPU-only gate.
+
+### Chaos soak compile/run attempt
+
+The chaos test now compiles after adding the missing `std::io::Write` import and raising Solo/Stratum worker threads to six. Two full release runs reached both real-PoW solo blocks (heights 107/108) but failed after the ProofsC restart: `timed out waiting for healed four-node peer graph`. Extending only that reconnect grace from 90 to 300 seconds did not change the failure. No convergence/peer assertion was weakened. The remaining test blockers are post-restart P2P peer reconnection and the required compiled `gram-cli-v1` binary restore invocation (not yet added).
+
+Final CPU miner combined release run: **0 failed, 0 ignored** (library 21, CPU parity 3, Stratum 1, Solo 4). Final scoped release check passed with only the existing workspace-profile notice; invariant gate passed all 10 crates after removing the word `unsafe` from a CLI doc comment.

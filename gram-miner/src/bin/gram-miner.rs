@@ -20,6 +20,7 @@ use gram_miner::solo::{
 use gram_miner::stratum::{StratumConfig, StratumMiner};
 use gram_miner::{sleep_interruptible, MinerError, PayoutSpec, SharedMetrics};
 use gram_rpc::config::BearerToken;
+use zeroize::Zeroizing;
 
 const USAGE: &str = "\
 gram-miner — standalone Argon2d v1.3 miner for Gram pool_v1
@@ -413,7 +414,7 @@ fn run_stratum(args: &[String]) -> Result<(), MinerError> {
     if let Some(token) = load_token(token_file.as_ref(), "GRAM_MINER_STRATUM_TOKEN")? {
         let token = String::from_utf8(token)
             .map_err(|_| MinerError::config("stratum token is not valid UTF-8"))?;
-        config.password = Some(token);
+        config.password = Some(Zeroizing::new(token));
     }
     let mut miner = StratumMiner::new(config)?;
     let metrics = miner.metrics();

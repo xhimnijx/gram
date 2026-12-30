@@ -1500,12 +1500,14 @@ version = "0.1.0"
 dependencies = [
  "gram-pow",
  "gram-rpc",
+ "gram-storage",
  "gram-types",
  "gram-wallet",
  "hex",
  "serde",
  "serde_json",
  "wgpu",
+ "zeroize",
 ]
 
 [[package]]

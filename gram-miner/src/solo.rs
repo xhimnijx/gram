@@ -29,13 +29,14 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use gram_pow::{
-    encode_digest_v1, hash_pool_v1, subsidy_atoms, CoinbaseOutputV1, Header, HEADER_LEN,
-    MAX_BLOCK_BYTES,
+    encode_digest_v1, hash_pool_v1, subsidy_atoms, CoinbaseOutputV1, Header, COINBASE_V1_VERSION,
+    HEADER_LEN, MAX_BLOCK_BYTES,
 };
 use gram_rpc::client::RpcClient;
 use gram_rpc::config::BearerToken;
 use gram_rpc::target::{target_hex, target_le_hex};
 use gram_rpc::wire::{patch_block_skeleton, HEADER_NONCE_OFFSET};
+use gram_storage::BlockBody;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -642,6 +643,54 @@ impl SoloMiner {
                 return Err(MinerError::protocol(format!(
                     "getblocktemplate: coinbase output {index} disagrees with the requested payout"
                 )));
+            }
+        }
+
+        // The JSON echo above is not authoritative: the miner hashes the
+        // 316-byte header and submits the full `block_skeleton_hex`. Decode
+        // that canonical `BlockBody` and require it to carry exactly the
+        // header, coinbase and transaction commitment the template claims.
+        // The skeleton is what a hostile node would otherwise use to pay an
+        // attacker; every disagreement is a Protocol error before any
+        // Argon2d work is scheduled.
+        let body = BlockBody::decode(&skeleton).map_err(|error| {
+            MinerError::protocol(format!(
+                "getblocktemplate: block_skeleton_hex is not a canonical BlockBody: {error}"
+            ))
+        })?;
+        if body.header != *header {
+            return Err(MinerError::protocol(
+                "getblocktemplate: block skeleton header disagrees with header_hex",
+            ));
+        }
+        let body_coinbase = body.coinbase.as_ref().ok_or_else(|| {
+            MinerError::protocol("getblocktemplate: block skeleton is missing the coinbase")
+        })?;
+        if body_coinbase.version != COINBASE_V1_VERSION
+            || body_coinbase.height != height
+            || body_coinbase.subsidy != subsidy
+            || body_coinbase.fees_total != fees_total
+            || body_coinbase.outputs.as_slice() != outputs
+        {
+            return Err(MinerError::protocol(
+                "getblocktemplate: block skeleton coinbase disagrees with the template or the requested payouts",
+            ));
+        }
+        let body_txids = body.txids_in_block_order().map_err(|error| {
+            MinerError::protocol(format!(
+                "getblocktemplate: block skeleton txids cannot be derived: {error}"
+            ))
+        })?;
+        if header.tx_root != gram_pow::tx_merkle_root(&body_txids) {
+            return Err(MinerError::protocol(
+                "getblocktemplate: header tx_root is not tx_merkle_root(coinbase_id || txids) of the block skeleton",
+            ));
+        }
+        if let Some(regular_count) = object.get("regular_count").and_then(Value::as_u64) {
+            if regular_count != body.transactions.len() as u64 {
+                return Err(MinerError::protocol(
+                    "getblocktemplate: regular_count disagrees with the block skeleton",
+                ));
             }
         }
 

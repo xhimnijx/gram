@@ -26,7 +26,7 @@
 //! / rejected telemetry. Disconnects are retried by [`StratumMiner::run`] with
 //! bounded exponential backoff.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -36,6 +36,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gram_pow::{target_is_valid, Header, U256Bytes, HEADER_LEN};
 use serde_json::{json, Value};
+use zeroize::Zeroizing;
 
 use crate::backend::{CpuBackend, MinerBackend};
 use crate::engine::{JobHandle, Miner, MinerConfig, DEFAULT_NONCE_BATCH, MAX_THREADS};
@@ -48,6 +49,15 @@ use crate::util::{decode_hex_fixed, sleep_interruptible};
 /// malicious pool sending an unbounded line). The server itself caps lines at
 /// 16 KiB by default; 1 MiB leaves ample room for future fields.
 pub const MAX_STRATUM_LINE_BYTES: usize = 1024 * 1024;
+/// Maximum number of unsolicited / interleaved server messages a single
+/// [`StratumClient::call`] queues in its inbox while waiting for its response.
+/// The next message beyond this bound fails the call with a Protocol error so
+/// a pool cannot grow client memory without bound.
+pub const MAX_INBOX_MESSAGES: usize = 64;
+/// Maximum number of in-flight `mining.submit` requests tracked per session.
+/// When the table is full the oldest entry (lowest request id) is evicted;
+/// entries for a job that is no longer active are pruned when the job changes.
+pub const MAX_PENDING_SHARES: usize = 256;
 /// Default socket connect/read/write timeout.
 pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(15);
 /// Default timeout for one request/response round trip.
@@ -74,8 +84,10 @@ pub struct StratumConfig {
     /// Worker name sent in `mining.authorize` and `mining.submit`.
     pub worker: String,
     /// Optional token used as the `mining.authorize` password. Loaded by the
-    /// caller from an environment variable or a file, never from argv.
-    pub password: Option<String>,
+    /// caller from an environment variable or a file, never from argv. Stored
+    /// in a [`Zeroizing<String>`] so the heap buffer is wiped on drop; `Debug`
+    /// prints only its length.
+    pub password: Option<Zeroizing<String>>,
     /// Worker threads; `0` selects the automatic count.
     pub threads: usize,
     /// Nonces per atomic range claim (>= 1).
@@ -148,7 +160,7 @@ impl StratumConfig {
 
     /// Set the authorize password/token (normally read from env or a file).
     pub fn with_password(mut self, password: impl Into<String>) -> Self {
-        self.password = Some(password.into());
+        self.password = Some(Zeroizing::new(password.into()));
         self
     }
 
@@ -350,8 +362,30 @@ impl StratumClient {
         self.read_raw_message(wait)
     }
 
+    /// Pop a message that was queued while waiting for a response, without
+    /// touching the socket. Used to process interleaved responses/notifications
+    /// before a job switch prunes the in-flight share table.
+    fn take_queued_message(&mut self) -> Option<Value> {
+        self.inbox.pop_front()
+    }
+
+    /// Queue an interleaved server message for the session loop. Fails closed
+    /// once the bounded inbox is full: a flood of unsolicited messages while a
+    /// response is outstanding becomes a Protocol error instead of unbounded
+    /// memory growth.
+    fn enqueue_inbox(&mut self, message: Value) -> Result<(), MinerError> {
+        if self.inbox.len() >= MAX_INBOX_MESSAGES {
+            return Err(MinerError::protocol(format!(
+                "stratum inbox exceeded {MAX_INBOX_MESSAGES} queued messages while waiting for a response"
+            )));
+        }
+        self.inbox.push_back(message);
+        Ok(())
+    }
+
     /// Send a request and wait for its response, queueing any interleaved
-    /// server notifications/other responses in arrival order.
+    /// server notifications/other responses in arrival order (bounded by
+    /// [`MAX_INBOX_MESSAGES`]).
     pub fn call(
         &mut self,
         method: &str,
@@ -376,11 +410,11 @@ impl StratumClient {
                 None => continue,
             };
             if object.get("method").is_some() {
-                self.inbox.push_back(message);
+                self.enqueue_inbox(message)?;
                 continue;
             }
             if object.get("id").and_then(Value::as_u64) != Some(id) {
-                self.inbox.push_back(message);
+                self.enqueue_inbox(message)?;
                 continue;
             }
             if let Some(error) = object.get("error") {
@@ -622,6 +656,29 @@ struct PendingShare {
     nonce: u64,
 }
 
+/// Record an in-flight `mining.submit`. Request ids are monotonically
+/// increasing, so the `BTreeMap`'s first key is the oldest outstanding share.
+/// The table is bounded by [`MAX_PENDING_SHARES`]; when it is full the oldest
+/// entry is evicted cleanly (its late response is then ignored) so a pool that
+/// never answers cannot grow memory without bound.
+fn track_pending_share(
+    pending: &mut BTreeMap<u64, PendingShare>,
+    id: u64,
+    share: PendingShare,
+) {
+    if pending.len() >= MAX_PENDING_SHARES {
+        let _ = pending.pop_first();
+    }
+    pending.insert(id, share);
+}
+
+/// Drop in-flight share entries that belong to a job that is no longer the
+/// active one. Called whenever a new job replaces (or is chosen after) the
+/// current job: entries for the old job can only be stale from now on.
+fn prune_pending_shares(pending: &mut BTreeMap<u64, PendingShare>, active_job_id: &str) {
+    pending.retain(|_, share| share.job_id.as_str() == active_job_id);
+}
+
 enum ServerAction {
     None,
     NewJob(MiningJob),
@@ -629,7 +686,7 @@ enum ServerAction {
 
 fn classify_server_message(
     message: &Value,
-    pending: &mut HashMap<u64, PendingShare>,
+    pending: &mut BTreeMap<u64, PendingShare>,
     metrics: &crate::metrics::MinerMetrics,
 ) -> Result<ServerAction, MinerError> {
     let object = message
@@ -760,12 +817,59 @@ impl StratumMiner {
         }
     }
 
+    /// Adopt `job` as the active job: spawn its workers, cancel/join the
+    /// previous job, and prune in-flight shares that belong to any other job.
+    /// A job with the same id as the active one is a no-op.
+    ///
+    /// Callers must process already-queued server responses (for example a
+    /// `mining.submit` acknowledgement that arrived while waiting for a
+    /// `mining.getjob` response) before calling this, so those responses are
+    /// counted before their pending entries are pruned.
+    fn switch_job(
+        &self,
+        job: MiningJob,
+        active: &mut Option<ActiveWork>,
+        pending: &mut BTreeMap<u64, PendingShare>,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<(), MinerError> {
+        let same_job = active.as_ref().is_some_and(|work| work.job.id == job.id);
+        if same_job {
+            return Ok(());
+        }
+        let (sender, receiver) = mpsc::channel();
+        let handle = self.miner.spawn_job_with_nonce_start(
+            job.clone(),
+            sender,
+            Some(Arc::clone(stop)),
+            self.config.nonce_start,
+        )?;
+        let previous = active.replace(ActiveWork {
+            job,
+            handle,
+            receiver,
+        });
+        if let Some(previous) = previous {
+            let _ = previous.handle.cancel_and_join();
+        }
+        // In-flight shares for the superseded job can only come back stale;
+        // stop tracking them.
+        if let Some(work) = active.as_ref() {
+            prune_pending_shares(pending, &work.job.id);
+        }
+        Ok(())
+    }
+
     /// Run exactly one pool session. `Ok(())` means `stop` was observed;
     /// every other ending is an error (including a clean peer disconnect,
     /// reported as `Io`).
     pub fn run_session(&mut self, stop: &Arc<AtomicBool>) -> Result<(), MinerError> {
         let mut client = StratumClient::connect(self.config.addr, self.config.io_timeout)?;
-        let password = self.config.password.clone().unwrap_or_default();
+        let password: &str = self
+            .config
+            .password
+            .as_ref()
+            .map(|value| value.as_str())
+            .unwrap_or("");
         let authorized = client.call(
             "mining.authorize",
             json!([self.config.worker, password]),
@@ -779,7 +883,7 @@ impl StratumMiner {
         let subscribe = client.call("mining.subscribe", json!([]), self.config.request_timeout)?;
         validate_subscribe_result(&subscribe)?;
 
-        let mut pending: HashMap<u64, PendingShare> = HashMap::new();
+        let mut pending: BTreeMap<u64, PendingShare> = BTreeMap::new();
         let mut active: Option<ActiveWork> = None;
         let mut last_poll = Instant::now();
         let poll_every = self.config.job_poll_interval;
@@ -806,7 +910,8 @@ impl StratumMiner {
                                 });
                                 match client.send_request("mining.submit", params) {
                                     Ok(id) => {
-                                        pending.insert(
+                                        track_pending_share(
+                                            &mut pending,
                                             id,
                                             PendingShare {
                                                 job_id: share.job_id.clone(),
@@ -848,28 +953,8 @@ impl StratumMiner {
                     match classify_server_message(&message, &mut pending, &self.metrics) {
                         Ok(ServerAction::None) => {}
                         Ok(ServerAction::NewJob(job)) => {
-                            let same_job = active
-                                .as_ref()
-                                .is_some_and(|work| work.job.id == job.id);
-                            if !same_job {
-                                let (sender, receiver) = mpsc::channel();
-                                let handle = match self.miner.spawn_job_with_nonce_start(
-                                    job.clone(),
-                                    sender,
-                                    Some(Arc::clone(stop)),
-                                    self.config.nonce_start,
-                                ) {
-                                    Ok(handle) => handle,
-                                    Err(error) => break 'session Err(error),
-                                };
-                                let previous = active.replace(ActiveWork {
-                                    job,
-                                    handle,
-                                    receiver,
-                                });
-                                if let Some(previous) = previous {
-                                    let _ = previous.handle.cancel_and_join();
-                                }
+                            if let Err(error) = self.switch_job(job, &mut active, &mut pending, stop) {
+                                break 'session Err(error);
                             }
                         }
                         Err(error) => break 'session Err(error),
@@ -897,28 +982,40 @@ impl StratumMiner {
                 match client.call("mining.getjob", params, self.config.request_timeout) {
                     Ok(value) => match mining_job_from_job_object(&value) {
                         Ok(job) => {
-                            let same_job = active
-                                .as_ref()
-                                .is_some_and(|work| work.job.id == job.id);
-                            if !same_job {
-                                let (sender, receiver) = mpsc::channel();
-                                let handle = match self.miner.spawn_job_with_nonce_start(
-                                    job.clone(),
-                                    sender,
-                                    Some(Arc::clone(stop)),
-                                    self.config.nonce_start,
-                                ) {
-                                    Ok(handle) => handle,
+                            // A `mining.submit` acknowledgement may have arrived
+                            // while `call` was waiting for this getjob response;
+                            // `call` queues such interleaved messages in the inbox.
+                            // Process every already-queued message BEFORE adopting
+                            // the new job and pruning the pending-share table:
+                            // otherwise the acknowledgement for the job being
+                            // replaced would be dropped and never counted.
+                            let mut queued_jobs: Vec<MiningJob> = Vec::new();
+                            while let Some(message) = client.take_queued_message() {
+                                match classify_server_message(&message, &mut pending, &self.metrics) {
+                                    Ok(ServerAction::None) => {}
+                                    Ok(ServerAction::NewJob(queued_job)) => {
+                                        queued_jobs.push(queued_job);
+                                    }
                                     Err(error) => break 'session Err(error),
-                                };
-                                let previous = active.replace(ActiveWork {
-                                    job,
-                                    handle,
-                                    receiver,
-                                });
-                                if let Some(previous) = previous {
-                                    let _ = previous.handle.cancel_and_join();
                                 }
+                            }
+                            // Every already-received response has now been
+                            // counted; only then adopt queued jobs (newest last)
+                            // and the getjob response, pruning old pending entries.
+                            for queued_job in queued_jobs {
+                                if let Err(error) = self.switch_job(
+                                    queued_job,
+                                    &mut active,
+                                    &mut pending,
+                                    stop,
+                                ) {
+                                    break 'session Err(error);
+                                }
+                            }
+                            if let Err(error) =
+                                self.switch_job(job, &mut active, &mut pending, stop)
+                            {
+                                break 'session Err(error);
                             }
                         }
                         Err(error) => break 'session Err(error),
@@ -1051,10 +1148,114 @@ mod tests {
         assert!(mining_job_from_job_object(&bad).is_err());
 
         let mut config = StratumConfig::new("127.0.0.1:3333".parse().unwrap(), "worker");
-        config.password = Some("super-secret-token-value".into());
+        config.password = Some(Zeroizing::new("super-secret-token-value".to_string()));
         let debug = format!("{config:?}");
         assert!(!debug.contains("super-secret-token-value"));
         assert!(debug.contains("REDACTED"));
+    }
+
+    #[test]
+    fn inbox_flood_beyond_cap_fails_closed_with_protocol_error() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind hostile stratum listener");
+        let addr = listener.local_addr().expect("local addr");
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept client");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut writer = stream;
+            // Consume the client's request line.
+            let mut request = String::new();
+            let _ = reader.read_line(&mut request);
+            // Flood unsolicited notifications and never send the response.
+            for index in 0..(MAX_INBOX_MESSAGES + 16) {
+                let notification = json!({
+                    "id": Value::Null,
+                    "method": "mining.set_difficulty",
+                    "params": [index],
+                });
+                let mut line = serde_json::to_vec(&notification).expect("serialize notification");
+                line.push(b'\n');
+                if writer.write_all(&line).is_err() {
+                    return;
+                }
+            }
+            let _ = writer.flush();
+        });
+
+        let mut client =
+            StratumClient::connect(addr, Duration::from_secs(10)).expect("connect hostile stratum");
+        let error = client
+            .call("mining.subscribe", json!([]), Duration::from_secs(10))
+            .expect_err("unsolicited flood must not be accepted");
+        match error {
+            MinerError::Protocol(message) => {
+                assert!(
+                    message.contains("inbox"),
+                    "unexpected protocol message: {message}"
+                );
+                assert!(message.contains(&MAX_INBOX_MESSAGES.to_string()));
+            }
+            other => panic!("expected Protocol inbox bound error, got {other:?}"),
+        }
+        // Exactly MAX_INBOX_MESSAGES messages were queued and the next one
+        // overflowed; draining that bounded inbox yields only those messages.
+        assert_eq!(client.inbox.len(), MAX_INBOX_MESSAGES);
+        for _ in 0..MAX_INBOX_MESSAGES {
+            assert!(client.read_message(Duration::ZERO).unwrap().is_some());
+        }
+        assert!(client.inbox.is_empty());
+        server.join().expect("flood server thread");
+    }
+
+    #[test]
+    fn pending_share_table_is_bounded_and_pruned_on_job_change() {
+        let mut pending: BTreeMap<u64, PendingShare> = BTreeMap::new();
+        for id in 1..=(MAX_PENDING_SHARES as u64) {
+            track_pending_share(
+                &mut pending,
+                id,
+                PendingShare {
+                    job_id: "job-a".to_string(),
+                    nonce: id,
+                },
+            );
+        }
+        assert_eq!(pending.len(), MAX_PENDING_SHARES);
+
+        // One more in-flight share evicts the oldest (lowest id) entry; the
+        // table never exceeds MAX_PENDING_SHARES.
+        track_pending_share(
+            &mut pending,
+            10_000,
+            PendingShare {
+                job_id: "job-a".to_string(),
+                nonce: 1,
+            },
+        );
+        assert_eq!(pending.len(), MAX_PENDING_SHARES);
+        assert!(!pending.contains_key(&1), "oldest request id must be evicted");
+        assert!(pending.contains_key(&10_000));
+
+        // Switching to a new job prunes every entry from the old job, even
+        // when the table is full; only the new job's in-flight shares remain.
+        for id in 20_000..20_010u64 {
+            track_pending_share(
+                &mut pending,
+                id,
+                PendingShare {
+                    job_id: "job-b".to_string(),
+                    nonce: id,
+                },
+            );
+        }
+        prune_pending_shares(&mut pending, "job-b");
+        assert!(pending.values().all(|share| share.job_id == "job-b"));
+        assert_eq!(pending.len(), 10);
+        assert!(pending.contains_key(&20_000));
+        assert!(!pending.contains_key(&10_000));
     }
 
     #[test]

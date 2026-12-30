@@ -791,11 +791,8 @@ fn nodev1_already_known_compact_replay_relays_nothing_and_leaves_relay_fifo_usab
         .into_iter()
         .next()
         .expect("source block X");
-    let mut storage_b = open_skip_pow(&temp_b.path, g, PruneMode::Archive);
-    let body_x = gram_storage::BlockBody::decode(&x_raw).expect("decode preloaded X");
-    storage_b.connect_block(&body_x).expect("preload X into victim B");
+    let storage_b = open_skip_pow(&temp_b.path, g, PruneMode::Archive);
     let genesis = storage_b.genesis_header().expect("genesis header").encode();
-    assert_eq!(storage_b.tip().expect("victim tip").block_id, x_id);
 
     let mut config_b = config_for(&temp_b.path, g);
     let mut p2p_b = P2pConfig::new(g, genesis.clone());
@@ -805,7 +802,7 @@ fn nodev1_already_known_compact_replay_relays_nothing_and_leaves_relay_fifo_usab
     node_b.start().expect("start node B");
     let p2p_b_addr = node_b.local_p2p_addr().expect("node B P2P listener");
     let mut client_b = RpcClient::new(node_b.local_rpc_addr().expect("node B RPC listener"));
-    assert_eq!(call_ok(&mut client_b, "getblockchaininfo", json!([]))["blocks"], 1);
+    assert_eq!(call_ok(&mut client_b, "getblockchaininfo", json!([]))["blocks"], 0);
 
     // Observer C is a real gram-net P2P peer with a recording host (not a
     // NodeV1 peer): it can see a wrongly relayed compact without changing the
@@ -851,6 +848,13 @@ fn nodev1_already_known_compact_replay_relays_nothing_and_leaves_relay_fifo_usab
                     .map_or(false, |peers| peers.len() >= 2)
         },
     );
+    // Admit X through B's normal RPC path now that both peers are connected,
+    // wait for that legitimate compact to reach C, then reset observations.
+    let submitted_x = call_ok(&mut client_b, "submitblock", json!([encode_hex(&x_raw)]));
+    assert_eq!(submitted_x["accepted"], true);
+    assert_eq!(submitted_x["status"], "connected");
+    wait_for_test("observer C receives legitimate relay of X", Duration::from_secs(20), || host_c.has_compact_event(&x_id));
+    quiet_spy_and_reset(&host_c, Duration::from_millis(300), Duration::from_secs(5));
     let header_x = Header::decode(&x_raw[..316]).expect("decode X header");
     let queued = node_a
         .relay_compact_block(&x_raw, header_x.nonce)

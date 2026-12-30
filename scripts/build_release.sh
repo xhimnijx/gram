@@ -80,7 +80,7 @@ stage_binaries() {
   mkdir -p "$out_dir"
   for bin in "${BINARIES[@]}"; do
     if [[ ! -f "$target_dir/release/$bin$EXE_EXT" ]]; then
-      echo "build_release.sh: missing built binary: $target_dir/release/$bin" >&2
+      echo "build_release.sh: missing built binary: $target_dir/release/$bin$EXE_EXT" >&2
       exit 1
     fi
     cp -f "$target_dir/release/$bin$EXE_EXT" "$out_dir/$bin$EXE_EXT"
@@ -127,18 +127,18 @@ if [[ "$VERIFY_REPRO" -eq 1 ]]; then
   stage_binaries "$TMP_A" "$TMP_A/stage"
   stage_binaries "$TMP_B" "$TMP_B/stage"
   for bin in "${BINARIES[@]}"; do
-    if ! cmp -s "$TMP_A/stage/$bin" "$TMP_B/stage/$bin"; then
-      echo "REPRODUCIBILITY FAILURE: $bin differs between $TMP_A and $TMP_B" >&2
-      sha256sum "$TMP_A/stage/$bin" "$TMP_B/stage/$bin" >&2
+    if ! cmp -s "$TMP_A/stage/$bin$EXE_EXT" "$TMP_B/stage/$bin$EXE_EXT"; then
+      echo "REPRODUCIBILITY FAILURE: $bin$EXE_EXT differs between $TMP_A and $TMP_B" >&2
+      sha256sum "$TMP_A/stage/$bin$EXE_EXT" "$TMP_B/stage/$bin$EXE_EXT" >&2
       exit 1
     fi
-    echo "bit-identical: $bin"
+    echo "bit-identical: $bin$EXE_EXT"
   done
   DIST="$ROOT/dist"
   rm -rf "$DIST"
   mkdir -p "$DIST"
   for bin in "${BINARIES[@]}"; do
-    cp -f "$TMP_A/stage/$bin" "$DIST/$bin"
+    cp -f "$TMP_A/stage/$bin$EXE_EXT" "$DIST/$bin$EXE_EXT"
   done
 else
   TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"

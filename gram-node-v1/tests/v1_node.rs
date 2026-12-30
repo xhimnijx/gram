@@ -1198,3 +1198,158 @@ fn nodev1_serves_real_stratum_config_when_payouts_present() {
     assert_eq!(call_ok(&mut client, "getblockchaininfo", json!([]))["blocks"], 0);
     node.shutdown().expect("graceful shutdown");
 }
+
+#[test]
+fn nodev1_cascade_beyond_cap_frees_orphan_children_and_pending_chain_survives() {
+    let temp = TempNode::new("cascade-leak");
+    let g = test_chain_id(0x95);
+    let storage = open_skip_pow(&temp.path, g, PruneMode::Archive);
+    let mut node = NodeV1::from_storage(
+        config_for(&temp.path, g),
+        storage,
+        Arc::new(ManualClock::new(1_900_000_000)),
+    )
+    .expect("build cascade-leak node");
+    node.start().expect("start cascade-leak RPC");
+    let mut client = RpcClient::new(node.local_rpc_addr().expect("cascade-leak RPC"));
+
+    let source = TempNode::new("cascade-leak-source");
+    // 602-block canonical branch built on independent SkipPow storage.
+    let branch = build_private_branch(&source.path, g, 602, 0x7200);
+
+    // 32 genuine pending orphans C_571..=C_602 (parents not yet delivered).
+    for height in 571usize..=602 {
+        let response = call_ok(
+            &mut client,
+            "submitblock",
+            json!([encode_hex(&branch[height - 1].0)]),
+        );
+        assert_eq!(response["accepted"], true, "pending orphan {height}: {response}");
+        assert_eq!(response["status"], "orphan", "pending orphan {height}: {response}");
+    }
+
+    // 285 out-of-order pairs (child then parent) from height 1..=570. Each pair
+    // cascades one stored child on the canonical tip. Without freeing resolved
+    // children, these cascades leak into orphan_children and evict the genuine
+    // pending C_571..=C_602 links above.
+    let mut parent = 1usize;
+    while parent <= 569 {
+        let child = parent + 1;
+        let child_response = client
+            .call("submitblock", json!([encode_hex(&branch[child - 1].0)]))
+            .expect("submit orphan child");
+        assert_eq!(child_response["accepted"], true, "child {child}: {child_response}");
+        assert_eq!(child_response["status"], "orphan", "child {child}: {child_response}");
+        let parent_response = call_ok(
+            &mut client,
+            "submitblock",
+            json!([encode_hex(&branch[parent - 1].0)]),
+        );
+        assert_eq!(parent_response["accepted"], true, "parent {parent}: {parent_response}");
+        assert_eq!(parent_response["status"], "connected", "parent {parent}: {parent_response}");
+        parent += 2;
+    }
+
+    let info = call_ok(&mut client, "getblockchaininfo", json!([]));
+    assert_eq!(
+        info["blocks"], 602,
+        "pending chain 571..=602 must survive 285 cascades: {info}"
+    );
+    assert_eq!(info["tip"]["block_id"], encode_hex(&branch[601].1));
+    node.shutdown().expect("shutdown cascade-leak node");
+}
+
+#[test]
+fn nodev1_cascade_relay_is_asynchronous_not_a_synchronous_compact_inside_accept_block() {
+    use gram_net::P2pConfig;
+    use std::time::Duration;
+
+    let temp_b = TempNode::new("cascade-relay-b");
+    let temp_source = TempNode::new("cascade-relay-source");
+    let g = test_chain_id(0x96);
+    let clock: Arc<dyn RpcClock> = Arc::new(ManualClock::new(1_900_000_000));
+    let storage_b = open_skip_pow(&temp_b.path, g, PruneMode::Archive);
+    let genesis = storage_b.genesis_header().expect("genesis header").encode();
+    let mut config_b = config_for(&temp_b.path, g);
+    let mut p2p_b = P2pConfig::new(g, genesis.clone());
+    p2p_b.listen = Some("127.1.0.1:0".parse().unwrap());
+    config_b.p2p = Some(p2p_b);
+    let mut node_b = NodeV1::from_storage(config_b, storage_b, clock).expect("node B");
+    node_b.start().expect("start victim B");
+    let p2p_b_addr = node_b.local_p2p_addr().expect("victim B P2P listener");
+    let mut client_b = RpcClient::new(node_b.local_rpc_addr().expect("victim B RPC listener"));
+
+    // B1-B2-B3 private branch; B1 is admitted via RPC, B3 is then stored as an
+    // orphan, and peer A delivers B2 as a CompactBlock to trigger the cascade.
+    let branch = build_private_branch(&temp_source.path, g, 3, 0xB300);
+    let b2_raw = branch[1].0.clone();
+    let b3_id = branch[2].1;
+
+    let net_clock: Arc<dyn gram_net::Clock> = Arc::new(gram_net::SystemClock);
+    let host_c = Arc::new(RelaySpyHost::default());
+    let mut p2p_c = P2pConfig::new(g, genesis.clone());
+    p2p_c.listen = Some("127.2.0.1:0".parse().unwrap());
+    let node_c = gram_net::P2pNode::start(p2p_c, net_clock.clone(), host_c.clone())
+        .expect("start observer C");
+    node_c.connect(p2p_b_addr).expect("observer C dials victim B");
+    wait_for_test("observer C connected to victim B", Duration::from_secs(20), || {
+        !node_c.peers().is_empty()
+            && call_ok(&mut client_b, "getpeerinfo", json!([]))
+                .as_array()
+                .map_or(false, |peers| !peers.is_empty())
+    });
+
+    let host_a = Arc::new(RelaySpyHost::default());
+    let _ = host_a.add_block(&b2_raw);
+    let mut p2p_a = P2pConfig::new(g, genesis);
+    p2p_a.listen = Some("127.3.0.1:0".parse().unwrap());
+    let node_a = gram_net::P2pNode::start(p2p_a, net_clock, host_a.clone())
+        .expect("start compact sender A");
+    node_a.connect(p2p_b_addr).expect("sender A dials victim B");
+    wait_for_test("sender A and observer C connected to victim B", Duration::from_secs(20), || {
+        !node_a.peers().is_empty()
+            && call_ok(&mut client_b, "getpeerinfo", json!([]))
+                .as_array()
+                .map_or(false, |peers| peers.len() >= 2)
+    });
+
+    let b1 = call_ok(&mut client_b, "submitblock", json!([encode_hex(&branch[0].0)]));
+    assert_eq!(b1["accepted"], true);
+    assert_eq!(b1["status"], "connected");
+    let b3 = call_ok(&mut client_b, "submitblock", json!([encode_hex(&branch[2].0)]));
+    assert_eq!(b3["accepted"], true);
+    assert_eq!(b3["status"], "orphan");
+    assert_eq!(call_ok(&mut client_b, "getblockchaininfo", json!([]))["blocks"], 1);
+
+    quiet_spy_and_reset(&host_c, Duration::from_millis(500), Duration::from_secs(10));
+    node_b.reset_relay_path_counts();
+    let b2_header = Header::decode(&b2_raw[..316]).expect("B2 header");
+    let queued = node_a
+        .relay_compact_block(&b2_raw, b2_header.nonce)
+        .expect("queue CompactBlock(B2) to victim B");
+    assert!(queued >= 1, "sender A must queue CompactBlock(B2)");
+
+    wait_for_test("victim B cascades B3 after CompactBlock(B2)", Duration::from_secs(20), || {
+        call_ok(&mut client_b, "getblockchaininfo", json!([]))["blocks"] == 3
+    });
+    wait_for_test("observer C receives the asynchronously relayed CompactBlock(B3)", Duration::from_secs(20), || {
+        host_c.has_compact_event(&b3_id)
+    });
+
+    // The regression: cascaded B3 must be dispatched to the bounded async relay
+    // worker. No synchronous relay_compact (which would run while gram-net holds
+    // shared.compact.lock() inside accept_block) may be observed.
+    let (sync_relays, async_enqueues) = node_b.relay_path_counts();
+    assert_eq!(
+        sync_relays, 0,
+        "cascade must not call synchronous relay_compact inside accept_block"
+    );
+    assert!(
+        async_enqueues >= 1,
+        "cascade must enqueue through the bounded async relay worker: {async_enqueues}"
+    );
+
+    node_a.stop();
+    node_c.stop();
+    node_b.shutdown().expect("shutdown victim B");
+}

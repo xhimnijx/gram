@@ -47,6 +47,7 @@
 //! public API to lower/inject the fixed anchor height, so the full scenario is
 //! intentionally documented rather than executed here.
 
+use gram_net::chain::HeadersForResult;
 use gram_net::{HeaderChain, HeaderChainError};
 use gram_pow::{asert_target, tx_merkle_root, Header, MAX_TARGET};
 
@@ -97,6 +98,21 @@ fn canonical_headers(g: [u8; 64], genesis: &Header, count: u64) -> Vec<(Header, 
     out
 }
 
+/// A single incoming header fits the 16-entry window (batch <= max_headers-1).
+/// Hydrate the 64-header canonical chain one header at a time, as a real IBD
+/// peer delivers it; a single 64-header batch is intentionally too large for a
+/// 16-entry window and must be rejected StoreFull.
+fn hydrate_windowed_chain(chain: &mut HeaderChain, raw: &[[u8; 316]]) -> usize {
+    let mut inserted = 0usize;
+    for bytes in raw {
+        inserted += chain
+            .hydrate_trusted_headers(std::slice::from_ref(bytes))
+            .expect("single canonical header fits the window")
+            .len();
+    }
+    inserted
+}
+
 #[test]
 fn header_chain_window16_retains_canonical_64_and_rejects_low_work_fork_spam() {
     let g = [0x71u8; 64];
@@ -112,10 +128,8 @@ fn header_chain_window16_retains_canonical_64_and_rejects_low_work_fork_spam() {
 
     let canonical = canonical_headers(g, &genesis, CANONICAL_HEADERS);
     let raw: Vec<[u8; 316]> = canonical.iter().map(|(_, bytes)| *bytes).collect();
-    let validated = chain
-        .hydrate_trusted_headers(&raw)
-        .expect("64 valid canonical headers must fit the public 16-header store window");
-    assert_eq!(validated.len(), CANONICAL_HEADERS as usize);
+    let validated = hydrate_windowed_chain(&mut chain, &raw);
+    assert_eq!(validated, CANONICAL_HEADERS as usize);
     assert_eq!(chain.best_height(), CANONICAL_HEADERS);
     assert_eq!(chain.best_tip().0, canonical[63].0.block_id());
     assert!(
@@ -228,4 +242,201 @@ fn header_chain_window16_retains_canonical_64_and_rejects_low_work_fork_spam() {
     assert_eq!(chain.len(), len_before);
     assert!(chain.contains(&genesis_id));
     assert_eq!(chain.locator().last().copied(), Some(genesis_id));
+}
+
+fn next_header_with_state(
+    g: [u8; 64],
+    parent: &Header,
+    height: u64,
+    target: [u8; 32],
+    timestamp: u64,
+    state_tag: u8,
+) -> Header {
+    Header::new(
+        g,
+        height,
+        parent.block_id(),
+        timestamp,
+        target,
+        [state_tag; 64],
+        tx_merkle_root(&[]),
+    )
+}
+
+#[test]
+fn full_windowed_reorg_and_multi_header_ibd_after_stale_side_fork_do_not_store_full() {
+    let g = [0x72u8; 64];
+    let genesis = genesis_header(g);
+    let genesis_id = genesis.block_id();
+    let genesis_bytes = genesis.encode();
+    let canonical = canonical_headers(g, &genesis, CANONICAL_HEADERS);
+    let raw: Vec<[u8; 316]> = canonical.iter().map(|(_, bytes)| *bytes).collect();
+    let block1_time = canonical[0].0.timestamp;
+
+    // (a) Routine 1-block-deep heavier reorg [S_64, S_65] off B_63 on a full
+    // 16-entry window (canonical height 64). This must succeed cleanly.
+    let mut chain = HeaderChain::from_trusted_genesis(g, &genesis_bytes)
+        .expect("trusted genesis")
+        .with_max_headers(WINDOW);
+    assert_eq!(hydrate_windowed_chain(&mut chain, &raw), 64);
+    let b63 = &canonical[62].0;
+    let s64_time = b63.timestamp + 121;
+    let s64 = next_header_with_state(
+        g,
+        b63,
+        64,
+        asert_target(64, b63.timestamp, block1_time).expect("S64 target"),
+        s64_time,
+        0x91,
+    );
+    let s65_time = s64.timestamp + 120;
+    let s65 = next_header_with_state(
+        g,
+        &s64,
+        65,
+        asert_target(65, s64.timestamp, block1_time).expect("S65 target"),
+        s65_time,
+        0x92,
+    );
+    let s65_id = s65.block_id();
+    let validated = chain
+        .hydrate_trusted_headers(&[s64.encode(), s65.encode()])
+        .expect("heavier routine reorg must be admitted on a full window");
+    assert_eq!(validated.len(), 2);
+    assert_eq!(chain.best_height(), 65);
+    assert_eq!(chain.best_tip().0, s65_id);
+    assert_eq!(chain.len(), WINDOW, "window stays bounded");
+    assert!(chain.contains(&genesis_id), "genesis retained");
+    assert!(chain.contains(&b63.block_id()), "fork point retained");
+    assert!(chain.active_path().last().copied() == Some(s65_id));
+
+    // (b) A single stale side-fork header inside a canonical batch must not
+    // wedge subsequent multi-header canonical IBD batches.
+    let mut chain2 = HeaderChain::from_trusted_genesis(g, &genesis_bytes)
+        .expect("trusted genesis")
+        .with_max_headers(WINDOW);
+    assert_eq!(hydrate_windowed_chain(&mut chain2, &raw), 64);
+    let b64 = &canonical[63].0;
+    let b65 = next_header_with_state(
+        g,
+        b64,
+        65,
+        asert_target(65, b64.timestamp, block1_time).expect("B65 target"),
+        b64.timestamp + 120,
+        0x31,
+    );
+    let b66 = next_header_with_state(
+        g,
+        &b65,
+        66,
+        asert_target(66, b65.timestamp, block1_time).expect("B66 target"),
+        b65.timestamp + 120,
+        0x32,
+    );
+    let stale_s65 = next_header_with_state(
+        g,
+        b64,
+        65,
+        asert_target(65, b64.timestamp, block1_time).expect("S65 target"),
+        b64.timestamp + 125,
+        0x77,
+    );
+    let stale_s65_id = stale_s65.block_id();
+    chain2
+        .hydrate_trusted_headers(&[b65.encode(), b66.encode(), stale_s65.encode()])
+        .expect("canonical branch wins despite one stale side header");
+    assert_eq!(chain2.best_height(), 66);
+    assert_eq!(chain2.len(), WINDOW);
+    assert!(
+        chain2.contains(&stale_s65_id),
+        "the stale side-fork header is retained inside the full window after batch admission"
+    );
+    let b67 = next_header_with_state(
+        g,
+        &b66,
+        67,
+        asert_target(67, b66.timestamp, block1_time).expect("B67 target"),
+        b66.timestamp + 120,
+        0x33,
+    );
+    let b68 = next_header_with_state(
+        g,
+        &b67,
+        68,
+        asert_target(68, b67.timestamp, block1_time).expect("B68 target"),
+        b67.timestamp + 120,
+        0x34,
+    );
+    let b68_id = b68.block_id();
+    chain2
+        .hydrate_trusted_headers(&[b67.encode(), b68.encode()])
+        .expect("multi-header canonical IBD must continue after a stale side fork");
+    assert_eq!(chain2.best_height(), 68);
+    assert_eq!(chain2.best_tip().0, b68_id);
+    assert_eq!(chain2.len(), WINDOW);
+    assert!(
+        !chain2.contains(&stale_s65_id),
+        "the stale side leaf must be reclaimed before canonical-successor IBD continues"
+    );
+
+    // (c) Low-work side-fork spam on the full window still returns StoreFull
+    // and never evicts a canonical header.
+    let before_path = chain2.active_path().to_vec();
+    let before_tip = chain2.best_tip();
+    let low = next_header_with_state(
+        g,
+        &genesis,
+        1,
+        MAX_TARGET,
+        genesis.timestamp + 50_000,
+        0xee,
+    );
+    let low_id = low.block_id();
+    let error = chain2
+        .hydrate_trusted_headers(&[low.encode()])
+        .expect_err("low-work side-fork spam must be rejected");
+    assert_eq!(error, HeaderChainError::StoreFull { max: WINDOW });
+    assert!(!chain2.contains(&low_id));
+    assert_eq!(chain2.best_tip(), before_tip);
+    assert_eq!(chain2.active_path(), before_path.as_slice());
+    assert_eq!(chain2.len(), WINDOW);
+}
+
+#[test]
+fn windowed_headers_for_never_serves_disconnected_post_window_headers() {
+    let g = [0x73u8; 64];
+    let genesis = genesis_header(g);
+    let genesis_id = genesis.block_id();
+    let genesis_bytes = genesis.encode();
+    let canonical = canonical_headers(g, &genesis, CANONICAL_HEADERS);
+    let raw: Vec<[u8; 316]> = canonical.iter().map(|(_, bytes)| *bytes).collect();
+    let mut chain = HeaderChain::from_trusted_genesis(g, &genesis_bytes)
+        .expect("trusted genesis")
+        .with_max_headers(WINDOW);
+    assert_eq!(hydrate_windowed_chain(&mut chain, &raw), 64);
+    assert_eq!(chain.best_height(), CANONICAL_HEADERS);
+    assert_eq!(chain.len(), WINDOW);
+
+    // B_1..B_49 have been evicted. A genesis locator must NOT be answered with
+    // disconnected B_50.. headers; the checked API reports host fallback.
+    let checked = chain.headers_for_checked(&[genesis_id], &[0u8; 64], 2000);
+    assert_eq!(checked, HeadersForResult::FallbackToHost);
+    let compat = chain.headers_for(&[genesis_id], &[0u8; 64], 2000);
+    assert!(
+        compat.is_empty(),
+        "compat headers_for must never return disconnected headers, got {} headers",
+        compat.len()
+    );
+    // A locator inside the in-memory suffix still serves contiguous children.
+    let in_window = canonical[55].0.block_id(); // B_56 remains in the 16-entry window
+    let checked = chain.headers_for_checked(&[in_window], &[0u8; 64], 2000);
+    match checked {
+        HeadersForResult::Headers(headers) => {
+            assert_eq!(headers.len(), (CANONICAL_HEADERS - 56) as usize);
+            let first = Header::decode(&headers[0]).expect("decode first served header");
+            assert_eq!(first.parent_block_id, in_window);
+            assert_eq!(first.height, 57);
+        }
+        other => panic!("expected in-window contiguous headers, got {other:?}"),
+    }
 }

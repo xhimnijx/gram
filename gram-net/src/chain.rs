@@ -43,6 +43,19 @@ pub enum HeaderChainError {
     Arithmetic(String),
 }
 
+/// Result of serving a `GetHeaders` request from the in-memory window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeadersForResult {
+    /// Contiguous headers starting immediately after the matched locator entry
+    /// (or from height 1 when no locator entry is known).
+    Headers(Vec<HeaderBytes>),
+    /// The matched locator lies below the retained in-memory window, so the
+    /// next in-memory header is not its child. The caller must serve the
+    /// request from the host's persisted canonical headers instead of sending
+    /// disconnected headers.
+    FallbackToHost,
+}
+
 impl fmt::Display for HeaderChainError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{self:?}")
@@ -192,7 +205,9 @@ impl HeaderChain {
     }
 
     pub fn with_max_headers(mut self, max_headers: usize) -> Self {
-        self.max_headers = max_headers.max(1);
+        // The MTP rule needs the parent plus up to 10 ancestors. Never build a
+        // window smaller than genesis + 11 MTP headers.
+        self.max_headers = max_headers.max(12);
         self
     }
 
@@ -425,27 +440,37 @@ impl HeaderChain {
             .saturating_add(pending.len())
             .saturating_sub(self.max_headers);
         let mut protected: HashSet<Hash> = HashSet::new();
-        protected.insert(self.genesis_id);
-        if batch_wins {
-            // The new batch replaces best_tip; the old best branch may now be
-            // reclaimed, but genesis and every ancestor of the winning tip are
-            // never evicted.
-            self.protect_ancestors(tip_id, &pending, &mut protected);
-        } else {
-            // Losing batch: both the old best path and the batch's fork
-            // ancestry are protected; only dead-fork leaves are reclaimable.
-            self.protect_ancestors(self.best, &pending, &mut protected);
-            self.protect_ancestors(tip_id, &pending, &mut protected);
-        }
-        let pure_canonical_extension = batch_wins
-            && self.nodes.len() == self.active_path.len()
-            && pending.values().any(|node| node.parent == self.best);
-        let evictions = if needed == 0 || pure_canonical_extension {
+        let mut window_protected: HashSet<Hash> = HashSet::new();
+        let evictions = if needed == 0 {
             Vec::new()
         } else {
+            protected.insert(self.genesis_id);
+            if batch_wins {
+                // Soft protection for the dead-leaf phase: every ancestor of
+                // the new winning tip is not a dead side-fork leaf.
+                self.protect_ancestors(tip_id, &pending, &mut protected);
+                // Hard protection for window-bottom reclamation: genesis, the
+                // last >= 11 MTP headers on the new tip, and the winning
+                // branch's own fork point/common ancestor. Older finalized
+                // canonical headers below this window may be reclaimed when a
+                // heavier batch needs their slots (extension or reorg).
+                window_protected.insert(self.genesis_id);
+                self.protect_mtp_window(tip_id, &pending, &mut window_protected);
+                if let Some(fork) = self.fork_point(tip_id, &pending) {
+                    window_protected.insert(fork);
+                }
+            } else {
+                // Losing batch (including low-work side-fork spam): both the
+                // old best path and the batch's fork ancestry are protected;
+                // only dead-fork leaves are reclaimable and canonical headers
+                // are never evicted.
+                self.protect_ancestors(self.best, &pending, &mut protected);
+                self.protect_ancestors(tip_id, &pending, &mut protected);
+            }
             self.select_evictions(
                 &pending,
                 &protected,
+                &window_protected,
                 needed,
                 &tip_work,
                 batch_wins,
@@ -480,12 +505,6 @@ impl HeaderChain {
         if self.best != old_best {
             self.rebuild_active_path()?;
         }
-        if pure_canonical_extension {
-            while self.nodes.len() > self.max_headers && self.active_path.len() > 1 {
-                let oldest = self.active_path.remove(1);
-                self.nodes.remove(&oldest);
-            }
-        }
         Ok(validated)
     }
 
@@ -496,6 +515,7 @@ impl HeaderChain {
         &self,
         pending: &HashMap<Hash, HeaderNode>,
         protected: &HashSet<Hash>,
+        window_protected: &HashSet<Hash>,
         needed: usize,
         batch_tip_work: &[u8; 32],
         batch_wins: bool,
@@ -512,7 +532,9 @@ impl HeaderChain {
         }
         let mut removed: HashSet<Hash> = HashSet::with_capacity(needed);
         let mut evicted = Vec::with_capacity(needed);
-        for _ in 0..needed {
+        // Phase 1: deterministic dead-leaf eviction. Dead non-canonical side
+        // forks are always reclaimed before any finalized canonical header.
+        while evicted.len() < needed {
             let candidate = self
                 .nodes
                 .values()
@@ -526,9 +548,7 @@ impl HeaderChain {
                 })
                 .map(|node| (node.id, node.parent, node.chain_work));
             let Some((leaf_id, parent_id, leaf_work)) = candidate else {
-                return Err(HeaderChainError::StoreFull {
-                    max: self.max_headers,
-                });
+                break;
             };
             if !batch_wins && !work_is_strictly_greater(batch_tip_work, &leaf_work) {
                 return Err(HeaderChainError::StoreFull {
@@ -541,7 +561,91 @@ impl HeaderChain {
             removed.insert(leaf_id);
             evicted.push(leaf_id);
         }
+        if evicted.len() == needed {
+            return Ok(evicted);
+        }
+        if !batch_wins {
+            // Low-work side-fork batches never evict canonical headers.
+            return Err(HeaderChainError::StoreFull {
+                max: self.max_headers,
+            });
+        }
+        // Phase 2: reclaim the oldest finalized canonical headers from the
+        // bottom of active_path (index 1..; genesis is never evicted). Nodes
+        // needed for the new tip's 11-header MTP window, the fork point/common
+        // ancestor, and every pending header are in window_protected/pending
+        // and are skipped. If the incoming batch still needs more slots than
+        // remain reclaimable, the batch itself cannot fit: StoreFull.
+        for id in self.active_path.iter().skip(1) {
+            if evicted.len() == needed {
+                break;
+            }
+            if *id == self.genesis_id
+                || window_protected.contains(id)
+                || removed.contains(id)
+                || pending.contains_key(id)
+                || !self.nodes.contains_key(id)
+            {
+                continue;
+            }
+            removed.insert(*id);
+            evicted.push(*id);
+        }
+        if evicted.len() != needed {
+            return Err(HeaderChainError::StoreFull {
+                max: self.max_headers,
+            });
+        }
         Ok(evicted)
+    }
+
+    /// Protect the new winning tip and its last 10 ancestors (the >= 11 MTP
+    /// headers needed by future children). The walk follows pending headers
+    /// first and then existing nodes; it stops at genesis or a missing parent.
+    fn protect_mtp_window(
+        &self,
+        tip_id: Hash,
+        pending: &HashMap<Hash, HeaderNode>,
+        protected: &mut HashSet<Hash>,
+    ) {
+        let mut cursor = tip_id;
+        for _ in 0..11usize {
+            protected.insert(cursor);
+            let parent = pending
+                .get(&cursor)
+                .map(|node| node.parent)
+                .or_else(|| self.nodes.get(&cursor).map(|node| node.parent));
+            match parent {
+                Some(parent) if parent != [0u8; 64] => cursor = parent,
+                _ => break,
+            }
+        }
+    }
+
+    /// Highest ancestor of the winning pending tip that is already on the
+    /// current best-work canonical path (its fork point/common ancestor).
+    fn fork_point(
+        &self,
+        tip_id: Hash,
+        pending: &HashMap<Hash, HeaderNode>,
+    ) -> Option<Hash> {
+        let active: HashSet<Hash> = self.active_path.iter().copied().collect();
+        let mut cursor = tip_id;
+        let mut steps = 0usize;
+        loop {
+            if active.contains(&cursor) {
+                return Some(cursor);
+            }
+            steps += 1;
+            if steps > self.nodes.len() + pending.len() + 1 || cursor == [0u8; 64] {
+                return None;
+            }
+            if let Some(node) = pending.get(&cursor) {
+                cursor = node.parent;
+            } else {
+                cursor = self.nodes.get(&cursor)?.parent;
+            }
+        }
     }
 
     /// Mark every ancestor of `start` (including `start`) as protected. Active
@@ -615,22 +719,57 @@ impl HeaderChain {
     /// Return at most `max_headers` best-path headers following the first
     /// locator match (or from height 1 if no locator hash is known). `stop_hash`
     /// zero means no stop; otherwise the matching header is included last.
+    ///
+    /// This compatibility wrapper never returns disconnected headers: when the
+    /// matched locator is below the in-memory window floor, it returns an empty
+    /// vector. Callers that can serve persisted headers should use
+    /// [`Self::headers_for_checked`] and fall back to the host on
+    /// [`HeadersForResult::FallbackToHost`].
     pub fn headers_for(
         &self,
         locator: &[Hash],
         stop_hash: &Hash,
         max_headers: usize,
     ) -> Vec<HeaderBytes> {
+        match self.headers_for_checked(locator, stop_hash, max_headers) {
+            HeadersForResult::Headers(headers) => headers,
+            HeadersForResult::FallbackToHost => Vec::new(),
+        }
+    }
+
+    /// Contiguity-checked `GetHeaders` serving. In-memory headers are only
+    /// returned when the first header after the matched locator entry is its
+    /// direct child (`first.parent_block_id == matched_locator_id`). If the
+    /// locator predates the in-memory window floor (for example genesis when
+    /// `B_1..B_k` have been evicted), this returns
+    /// [`HeadersForResult::FallbackToHost`] and never disconnected headers.
+    pub fn headers_for_checked(
+        &self,
+        locator: &[Hash],
+        stop_hash: &Hash,
+        max_headers: usize,
+    ) -> HeadersForResult {
         let max_headers = max_headers.min(MAX_HEADERS_PER_MESSAGE);
         if max_headers == 0 || self.active_path.len() <= 1 {
-            return Vec::new();
+            return HeadersForResult::Headers(Vec::new());
         }
         let mut start = 1usize;
+        let mut matched = self.genesis_id;
         for candidate in locator.iter().take(MAX_LOCATOR_HASHES) {
             if let Some(index) = self.active_path.iter().rposition(|id| id == candidate) {
                 start = index.saturating_add(1);
+                matched = *candidate;
                 break;
             }
+        }
+        if start >= self.active_path.len() {
+            return HeadersForResult::Headers(Vec::new());
+        }
+        let Some(first) = self.nodes.get(&self.active_path[start]) else {
+            return HeadersForResult::Headers(Vec::new());
+        };
+        if first.parent != matched {
+            return HeadersForResult::FallbackToHost;
         }
         let stop = if *stop_hash == [0u8; 64] {
             None
@@ -638,10 +777,19 @@ impl HeaderChain {
             Some(stop_hash)
         };
         let mut out = Vec::new();
+        let mut previous = matched;
         for id in self.active_path.iter().skip(start) {
             let Some(node) = self.nodes.get(id) else {
                 break;
             };
+            if node.parent != previous {
+                // The suffix should be contiguous after the first-link check;
+                // never emit a disconnected chain if that invariant is broken.
+                if out.is_empty() {
+                    return HeadersForResult::FallbackToHost;
+                }
+                break;
+            }
             out.push(node.bytes);
             if stop.is_some_and(|hash| hash == id) {
                 break;
@@ -649,8 +797,9 @@ impl HeaderChain {
             if out.len() >= max_headers {
                 break;
             }
+            previous = *id;
         }
-        out
+        HeadersForResult::Headers(out)
     }
 
     /// Build a bounded exponential-backoff locator from the best tip.
@@ -911,7 +1060,9 @@ mod tests {
     #[test]
     fn full_store_batch_higher_work_evicts_old_best_branch_atomically() {
         let (g, genesis, chain) = chain_fixture();
-        let mut chain = chain.with_max_headers(7);
+        // Minimum window = 12 (genesis + 11 headers). Fill it with old branch
+        // nodes plus junk leaves, then admit an 11-header winning batch.
+        let mut chain = chain.with_max_headers(12);
         let base = genesis.timestamp;
         let now_ms = (base + 5_000) * 1_000;
         let c1 = next_header(&genesis, g, 1, MAX_TARGET, base + 120);
@@ -922,65 +1073,96 @@ mod tests {
         let d2_time = d1.timestamp + 120;
         let d2_target = asert_target(2, d1.timestamp, d1.timestamp).unwrap();
         let d2 = next_header(&d1, g, 2, d2_target, d2_time);
+        let mut initial = vec![c1.encode(), c2.encode(), d1.encode(), d2.encode()];
+        for index in 0..7u64 {
+            let leaf = next_header(&genesis, g, 1, MAX_TARGET, base + 150 + index);
+            initial.push(leaf.encode());
+        }
         chain
-            .insert_headers_for_test(
-                &[c1.encode(), c2.encode(), d1.encode(), d2.encode()],
-                now_ms,
-            )
+            .insert_headers_for_test(&initial, now_ms)
             .unwrap();
-        assert_eq!(chain.len(), 5);
+        assert_eq!(chain.len(), 12);
         assert_eq!(chain.best_height(), 2);
 
-        let f1 = next_header(&genesis, g, 1, MAX_TARGET, base + 140);
-        let f2_time = f1.timestamp + 120;
-        let f2_target = asert_target(2, f1.timestamp, f1.timestamp).unwrap();
-        let f2 = next_header(&f1, g, 2, f2_target, f2_time);
-        let f3_time = f2.timestamp + 120;
-        let f3_target = asert_target(3, f2.timestamp, f1.timestamp).unwrap();
-        let f3 = next_header(&f2, g, 3, f3_target, f3_time);
-        let f3_id = f3.block_id();
+        // 11-header heavier branch F1..F11 (the largest batch that fits a
+        // 12-entry window besides genesis).
+        let mut f = Vec::new();
+        let mut f_parent = genesis.clone();
+        let mut f_block1 = 0u64;
+        for height in 1..=11u64 {
+            let timestamp = if height == 1 {
+                f_block1 = base + 140;
+                f_block1
+            } else {
+                f_parent.timestamp + 120
+            };
+            let target = if height == 1 {
+                MAX_TARGET
+            } else {
+                asert_target(height, f_parent.timestamp, f_block1).unwrap()
+            };
+            let header = next_header(&f_parent, g, height, target, timestamp);
+            f.push(header.clone());
+            f_parent = header;
+        }
+        let f11_id = f[10].block_id();
+        let f_raw: Vec<[u8; 316]> = f.iter().map(Header::encode).collect();
         let validated = chain
-            .insert_headers_for_test(
-                &[f1.encode(), f2.encode(), f3.encode()],
-                now_ms,
-            )
+            .insert_headers_for_test(&f_raw, now_ms)
             .unwrap();
-        assert_eq!(validated.len(), 3);
-        assert_eq!(chain.len(), 7);
-        assert_eq!(chain.best_tip().0, f3_id);
-        assert_eq!(chain.best_height(), 3);
+        assert_eq!(validated.len(), 11);
+        assert_eq!(chain.len(), 12);
+        assert_eq!(chain.best_tip().0, f11_id);
+        assert_eq!(chain.best_height(), 11);
+        assert!(!chain.contains(&c1.block_id()));
+        assert!(!chain.contains(&c2.block_id()));
+        assert!(!chain.contains(&d1.block_id()));
+        assert!(!chain.contains(&d2.block_id()));
         assert!(chain.active_path().contains(&genesis.block_id()));
-        assert!(chain.active_path().contains(&f1.block_id()));
-        assert!(chain.active_path().contains(&f2.block_id()));
-        assert!(chain.active_path().contains(&f3_id));
+        for header in &f {
+            assert!(chain.active_path().contains(&header.block_id()));
+        }
+        assert!(chain.active_path().contains(&f11_id));
     }
 
     #[test]
     fn tight_store_tie_break_evicts_junk_and_advances_b2() {
         let (g, genesis, chain) = chain_fixture();
+        // The minimum window is 12 (genesis + 11 MTP headers).
         let mut chain = chain.with_max_headers(3);
+        assert_eq!(chain.max_headers, 12);
         let base = genesis.timestamp;
         let now_ms = (base + 5_000) * 1_000;
-        let junk = next_header(&genesis, g, 1, MAX_TARGET, base + 100);
-        let b1 = next_header(&genesis, g, 1, MAX_TARGET, base + 200);
+        // Fill genesis + 11 sibling height-1 leaves (equal work): the window is
+        // exactly full, with deterministic tie-break best among them.
+        let mut leaves = Vec::new();
+        let mut raw = Vec::new();
+        for index in 0..11u64 {
+            let leaf = next_header(&genesis, g, 1, MAX_TARGET, base + 100 + index * 10);
+            leaves.push(leaf.block_id());
+            raw.push(leaf.encode());
+        }
         chain
-            .insert_headers_for_test(&[junk.encode(), b1.encode()], now_ms)
+            .insert_headers_for_test(&raw, now_ms)
             .unwrap();
-        assert_eq!(chain.len(), 3);
+        assert_eq!(chain.len(), 12);
         assert_eq!(chain.best_height(), 1);
-        let b2_time = b1.timestamp + 120;
-        let b2_target = asert_target(2, b1.timestamp, b1.timestamp).unwrap();
-        let b2 = next_header(&b1, g, 2, b2_target, b2_time);
+        let best_id = chain.best_tip().0;
+        let expected_victim = *leaves.iter().filter(|id| **id != best_id).min().unwrap();
+        let best = chain.header(&best_id).unwrap();
+        let b2_time = best.timestamp + 120;
+        let b2_target = asert_target(2, best.timestamp, best.timestamp).unwrap();
+        let b2 = next_header(&best, g, 2, b2_target, b2_time);
         let b2_id = b2.block_id();
         chain
             .insert_headers_for_test(&[b2.encode()], now_ms)
             .unwrap();
-        assert_eq!(chain.len(), 3);
+        assert_eq!(chain.len(), 12);
         assert_eq!(chain.best_tip().0, b2_id);
         assert_eq!(chain.best_height(), 2);
-        assert!(!chain.contains(&junk.block_id()));
+        assert!(!chain.contains(&expected_victim));
         assert!(chain.contains(&genesis.block_id()));
-        assert!(chain.contains(&b1.block_id()));
+        assert!(chain.contains(&best_id));
         assert!(chain.contains(&b2_id));
     }
 }

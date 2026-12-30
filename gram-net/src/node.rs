@@ -38,7 +38,7 @@ use crate::peer::{
 };
 use crate::{
     Clock, Hash, HeaderBytes, NetError, PeerId, MAX_ADDR_PER_MESSAGE, MAX_BLOCK_BYTES,
-    MAX_GETBLOCKTXN_INDICES, MAX_P2P_FRAME_BYTES,
+    MAX_GETBLOCKTXN_INDICES, MAX_HEADERS_PER_MESSAGE, MAX_P2P_FRAME_BYTES,
 };
 
 pub const DEFAULT_MAX_PEERS: usize = 128;
@@ -128,6 +128,14 @@ pub trait NetHost: Send + Sync + 'static {
     /// re-mining local PoW. Default is empty; P2pNode then falls back to
     /// walking active_tip via `header_by_id` / `block_by_id`.
     fn canonical_headers(&self) -> Vec<HeaderBytes> {
+        Vec::new()
+    }
+    /// Bounded contiguous canonical header bytes following the first locator
+    /// entry that is present on the persisted canonical chain. Implementations
+    /// must read at most `limit` headers directly from storage (never load the
+    /// entire chain into RAM) and return an empty vector when no locator entry
+    /// matches. The default is empty so existing mock hosts keep compiling.
+    fn canonical_headers_after_locator(&self, _locator: &[Hash], _limit: usize) -> Vec<HeaderBytes> {
         Vec::new()
     }
     /// Header lookup for hydration/walk-back. Default None.
@@ -1197,8 +1205,15 @@ fn hydrate_chain_from_host(shared: &Arc<Shared>) -> Result<usize, NetError> {
     if filtered.is_empty() {
         return Ok(0);
     }
-    let inserted = chain.hydrate_trusted_headers(&filtered)?;
-    Ok(inserted.len())
+    // A restarted node can have far more canonical headers than one P2P
+    // `Headers` message may carry. Hydrate in bounded chunks instead of
+    // passing the whole persisted chain to one `hydrate_trusted_headers` call
+    // (which would fail BatchTooLarge above MAX_HEADERS_PER_MESSAGE).
+    let mut inserted_total = 0usize;
+    for chunk in filtered.chunks(MAX_HEADERS_PER_MESSAGE) {
+        inserted_total += chain.hydrate_trusted_headers(chunk)?.len();
+    }
+    Ok(inserted_total)
 }
 
 fn penalize(shared: &Arc<Shared>, peer_id: PeerId, kind: Misbehavior) {
@@ -1573,13 +1588,32 @@ fn handle_message(shared: &Arc<Shared>, peer_id: PeerId, message: Message) {
         }
         Message::Pong { .. } => {}
         Message::GetHeaders(request) => {
-            let headers = {
+            let checked = {
                 let chain = shared.chain.lock().unwrap();
-                chain.headers_for(
-                    &request.locator,
-                    &request.stop_hash,
-                    request.max_headers as usize,
-                )
+                chain.headers_for_checked(&request.locator, &request.stop_hash, request.max_headers as usize)
+            };
+            let headers = match checked {
+                crate::chain::HeadersForResult::Headers(headers) => headers,
+                crate::chain::HeadersForResult::FallbackToHost => {
+                    // The locator predates the in-memory window floor. Serve the
+                    // contiguous canonical suffix from the host's persisted
+                    // headers (bounded by the requested message size), never
+                    // disconnected in-memory headers.
+                    let mut headers = shared.host.canonical_headers_after_locator(
+                        &request.locator,
+                        request.max_headers as usize,
+                    );
+                    if request.stop_hash != [0u8; 64] {
+                        if let Some(index) = headers.iter().position(|bytes| {
+                            gram_pow::Header::decode(bytes)
+                                .map(|header| header.block_id() == request.stop_hash)
+                                .unwrap_or(false)
+                        }) {
+                            headers.truncate(index + 1);
+                        }
+                    }
+                    headers
+                }
             };
             if let Ok(list) = HeaderList::new(headers) {
                 let _ = send_message(shared, peer_id, Message::Headers(list));
@@ -1983,7 +2017,7 @@ mod loopback_tests {
     use super::*;
     use crate::block::{encode_block_v1, BlockParts};
     use gram_pow::{
-        tx_merkle_root, CoinbaseOutputV1, CoinbaseV1, Header, MAX_TARGET,
+        asert_target, tx_merkle_root, CoinbaseOutputV1, CoinbaseV1, Header, MAX_TARGET,
     };
     use std::collections::HashMap as StdHashMap;
     use std::time::Instant;
@@ -2036,6 +2070,29 @@ mod loopback_tests {
 
         fn canonical_headers(&self) -> Vec<HeaderBytes> {
             self.canonical_headers.lock().unwrap().clone()
+        }
+
+        fn canonical_headers_after_locator(
+            &self,
+            locator: &[Hash],
+            limit: usize,
+        ) -> Vec<HeaderBytes> {
+            let headers = self.canonical_headers.lock().unwrap();
+            let mut start = None;
+            for id in locator {
+                if let Some(position) = headers.iter().position(|bytes| {
+                    Header::decode(bytes)
+                        .map(|header| header.block_id() == *id)
+                        .unwrap_or(false)
+                }) {
+                    start = Some(position + 1);
+                    break;
+                }
+            }
+            let Some(start) = start else {
+                return Vec::new();
+            };
+            headers.iter().skip(start).take(limit).copied().collect()
         }
     }
 
@@ -2143,7 +2200,15 @@ mod loopback_tests {
         b.note_local_header(&local_header).unwrap();
         assert_eq!(b.best_header_tip(), Some((block_id, 1)));
         assert_eq!(b.relay_compact_block(&block, 42).unwrap(), 1);
-        wait_for(|| host_a.accepted_blocks.lock().unwrap().contains(&block_id));
+        wait_for(|| {
+            host_a.accepted_blocks.lock().unwrap().contains(&block_id)
+                && host_a
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|event| matches!(event, NetEvent::CompactBlockReassembled { .. }))
+        });
         assert!(host_a
             .events
             .lock()
@@ -2345,5 +2410,132 @@ mod loopback_tests {
             Message::GetHeaders(_) => {}
             other => panic!("expected GetHeaders after queued unknown parent, got {other:?}"),
         }
+    }
+
+    /// Deterministic canonical headers (including genesis at index 0) without
+    /// mining Argon2d; hydration trusts local canonical headers, so only
+    /// continuity/ASERT/MTP are exercised.
+    fn hydration_chain_headers(g: Hash, genesis: &Header, count: u64) -> Vec<HeaderBytes> {
+        let mut out = Vec::with_capacity(count as usize + 1);
+        out.push(genesis.encode());
+        let mut parent = genesis.clone();
+        let mut timestamp = genesis.timestamp;
+        let mut block1_time = 0u64;
+        for height in 1..=count {
+            timestamp += 120;
+            let target = if height == 1 {
+                block1_time = timestamp;
+                MAX_TARGET
+            } else {
+                asert_target(height, parent.timestamp, block1_time).expect("ASERT target")
+            };
+            let header = Header::new(
+                g,
+                height,
+                parent.block_id(),
+                timestamp,
+                target,
+                [0x5au8; 64],
+                tx_merkle_root(&[]),
+            );
+            out.push(header.encode());
+            parent = header;
+        }
+        out
+    }
+
+    #[test]
+    fn startup_hydration_chunks_more_than_one_headers_message() {
+        let g = [0x7bu8; 64];
+        let genesis = Header::new(
+            g,
+            0,
+            [0u8; 64],
+            1_700_000_000,
+            MAX_TARGET,
+            [0x22u8; 64],
+            tx_merkle_root(&[]),
+        );
+        let host = Arc::new(TestHost::default());
+        *host.canonical_headers.lock().unwrap() =
+            hydration_chain_headers(g, &genesis, 2_001);
+        let clock: Arc<dyn Clock> = Arc::new(crate::SystemClock);
+        // P2pNode::start uses the real startup hydration path; full Argon2d is
+        // not mined because `hydrate_trusted_headers` only skips local PoW.
+        let node = P2pNode::start(P2pConfig::new(g, genesis.encode()), clock, host)
+            .expect("2,001-header startup hydration must chunk, not BatchTooLarge");
+        let (_, height) = node.best_header_tip().expect("hydrated best tip");
+        assert_eq!(height, 2_001);
+        node.stop();
+    }
+
+    #[test]
+    fn windowed_getheaders_genesis_fallback_serves_contiguous_chain_without_invalid_header_penalty() {
+        let g = [0x7cu8; 64];
+        let genesis = Header::new(
+            g,
+            0,
+            [0u8; 64],
+            1_700_000_000,
+            MAX_TARGET,
+            [0x22u8; 64],
+            tx_merkle_root(&[]),
+        );
+        let genesis_id = genesis.block_id();
+        let genesis_bytes = genesis.encode();
+        let all_headers = hydration_chain_headers(g, &genesis, 64);
+        let non_genesis: Vec<HeaderBytes> = all_headers.iter().skip(1).copied().collect();
+
+        // Windowed server: its in-memory chain retains only genesis + B_50..B_64
+        // (max_headers=16), but the host retains the full canonical headers.
+        let server_host = Arc::new(TestHost::default());
+        *server_host.canonical_headers.lock().unwrap() = all_headers.clone();
+        let host_dyn: Arc<dyn NetHost> = server_host;
+        let shared = decision_shared(host_dyn, g, &genesis);
+        {
+            let mut chain = crate::chain::HeaderChain::from_trusted_genesis(g, &genesis_bytes)
+                .expect("trusted genesis")
+                .with_max_headers(16);
+            for bytes in &non_genesis {
+                chain
+                    .hydrate_trusted_headers(std::slice::from_ref(bytes))
+                    .expect("single canonical header fits the 16-entry window");
+            }
+            assert_eq!(chain.best_height(), 64);
+            assert_eq!(chain.len(), 16);
+            assert!(chain.headers_for(&[genesis_id], &[0u8; 64], 2000).is_empty());
+            *shared.chain.lock().unwrap() = chain;
+        }
+        let (rx, peer_addr) = add_test_peer(&shared);
+        handle_message(
+            &shared,
+            1,
+            Message::GetHeaders(GetHeaders {
+                locator: vec![genesis_id],
+                stop_hash: [0u8; 64],
+                max_headers: 2000,
+            }),
+        );
+        let served = match rx.try_recv().expect("windowed server Headers response") {
+            Message::Headers(list) => list.headers,
+            other => panic!("expected HeaderList response, got {other:?}"),
+        };
+        assert_eq!(served.len(), 64);
+        let b1 = Header::decode(&served[0]).expect("decode B1");
+        assert_eq!(b1.height, 1);
+        assert_eq!(b1.parent_block_id, genesis_id);
+        let last = Header::decode(&served[63]).expect("decode B64");
+        assert_eq!(last.height, 64);
+        // A fresh peer can hydrate this contiguous sequence from genesis to tip
+        // (simulating validated IBD) and the honest server receives no
+        // InvalidHeader penalty: the request produced Headers, not an error.
+        let mut fresh = crate::chain::HeaderChain::from_trusted_genesis(g, &genesis_bytes)
+            .expect("fresh trusted genesis");
+        fresh
+            .hydrate_trusted_headers(&served)
+            .expect("fresh genesis peer accepts contiguous fallback headers");
+        assert_eq!(fresh.best_height(), 64);
+        assert_eq!(fresh.active_path()[0], genesis_id);
+        assert_eq!(shared.policy.lock().unwrap().score(peer_addr.ip(), shared.now_ms()), 0);
     }
 }

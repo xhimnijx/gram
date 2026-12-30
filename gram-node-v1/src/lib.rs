@@ -44,6 +44,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use gram_mempool::pool_v1::{
@@ -54,7 +55,7 @@ use gram_mempool::pool_v1::{
 use gram_mempool::RateKey;
 use gram_net::{
     BlockAcceptance, HeaderBytes, NetError, NetEvent, NetHost, P2pConfig, P2pHandle, P2pNode,
-    SubmitAction,
+    SubmitAction, MAX_HEADERS_PER_MESSAGE, MAX_LOCATOR_HASHES,
 };
 use gram_pow::{
     median_time_past, subsidy_atoms, validate_coinbase, CoinbaseOutputV1, CoinbaseV1, Header,
@@ -357,6 +358,12 @@ struct NodeInner {
     /// reassembly, so cyclic peer graphs cannot echo/relay the same block twice.
     relayed_blocks: Mutex<VecDeque<[u8; 64]>>,
     relay_tx: Mutex<Option<std::sync::mpsc::SyncSender<RelayJob>>>,
+    /// Diagnostics (test/ops): synchronous relay_compact calls and relay jobs
+    /// accepted into the bounded async relay worker. Cascade descendants must
+    /// always go through the worker, never a synchronous compact relay from
+    /// inside NetHost::accept_block.
+    sync_relay_calls: AtomicU64,
+    async_relay_enqueues: AtomicU64,
     /// Bounded parent -> stored child IDs for unknown-parent blocks. When a
     /// parent becomes connected (or a side block is stored with a full chain
     /// to genesis), stored descendants are re-evaluated in height order.
@@ -742,6 +749,7 @@ impl NodeV1Backend {
         if !self.inner.claim_relay(header.block_id()) {
             return false;
         }
+        self.inner.sync_relay_calls.fetch_add(1, Ordering::Relaxed);
         self.relay_compact_unclaimed(raw, nonce, None)
     }
 
@@ -987,9 +995,11 @@ impl NodeV1Backend {
     /// After X has connected, reorged or been stored as a full-chain side block,
     /// re-evaluate every tracked stored descendant of X in ascending height
     /// order. Each descendant is attached through the same strict/reorg helper;
-    /// resolved entries are removed from the bounded orphan map. Cascaded
-    /// blocks are not re-broadcast here (the caller's relay/note path covers X;
-    /// peers already learned the headers from the forward request logic).
+    /// resolved entries are removed from the bounded orphan map immediately.
+    /// Connected/reorged cascaded tips are queued through the bounded
+    /// asynchronous relay worker (`spawn_block_relay`), never relayed
+    /// synchronously from inside NetHost::accept_block while gram-net holds its
+    /// compact lock.
     fn cascade_stored_descendants(&self, root: [u8; 64], _relay: bool) {
         let descendants = self.inner.orphan_descendants(root);
         if descendants.is_empty() {
@@ -1035,7 +1045,8 @@ impl NodeV1Backend {
             match self.attach_stored_block_inner(&body, &raw, false) {
                 Ok(result) => match result.status {
                     SubmitBlockStatus::Connected | SubmitBlockStatus::Reorged => {
-                        let _ = self.relay_compact(&raw, body.header.nonce);
+                        self.inner.forget_orphan_child(body.header.parent_block_id, child_id);
+                        self.spawn_block_relay(child_id, None);
                     }
                     // Parent still unknown: keep the link for a later connect.
                     SubmitBlockStatus::Orphan => {}
@@ -1059,6 +1070,7 @@ impl NodeV1Backend {
         if !self.inner.claim_relay(block_id) {
             return;
         }
+        self.inner.async_relay_enqueues.fetch_add(1, Ordering::Relaxed);
         let sender = lock(&self.inner.relay_tx).clone();
         if let Some(sender) = sender {
             if sender.try_send(RelayJob { block_id, exclude_peer }).is_err() {
@@ -1607,6 +1619,63 @@ impl NetHost for NodeV1Backend {
         headers
     }
 
+    /// Bounded `GetHeaders` fallback: serve contiguous canonical headers after
+    /// the first locator entry that is on the persisted canonical chain. Reads
+    /// only `limit` height->id rows and their header rows from disk (never the
+    /// whole chain); canonical headers are retained even in Consensus prune
+    /// mode. Returns empty when no locator entry matches.
+    fn canonical_headers_after_locator(
+        &self,
+        locator: &[[u8; 64]],
+        limit: usize,
+    ) -> Vec<HeaderBytes> {
+        let limit = limit.min(MAX_HEADERS_PER_MESSAGE);
+        if limit == 0 || locator.is_empty() {
+            return Vec::new();
+        }
+        let storage = lock(&self.inner.storage);
+        let Ok(tip) = storage.tip() else {
+            return Vec::new();
+        };
+        let mut start = None;
+        for id in locator.iter().take(MAX_LOCATOR_HASHES) {
+            let Ok(Some(header)) = storage.header_by_id(id) else {
+                continue;
+            };
+            if header.height > tip.height {
+                continue;
+            }
+            let Ok(Some(canonical)) = storage.block_id_at_height(header.height) else {
+                continue;
+            };
+            if canonical == *id {
+                start = Some(header.height);
+                break;
+            }
+        }
+        let Some(start) = start else {
+            return Vec::new();
+        };
+        let Some(mut height) = start.checked_add(1) else {
+            return Vec::new();
+        };
+        let mut headers = Vec::new();
+        while height <= tip.height && headers.len() < limit {
+            let Ok(Some(id)) = storage.block_id_at_height(height) else {
+                break;
+            };
+            let Ok(Some(header)) = storage.header_by_id(&id) else {
+                break;
+            };
+            headers.push(header.encode());
+            let Some(next) = height.checked_add(1) else {
+                break;
+            };
+            height = next;
+        }
+        headers
+    }
+
     fn header_by_id(&self, id: &[u8; 64]) -> Option<HeaderBytes> {
         let storage = lock(&self.inner.storage);
         storage
@@ -1750,6 +1819,8 @@ impl NodeV1 {
             seen_txids: Mutex::new(VecDeque::new()),
             relayed_blocks: Mutex::new(VecDeque::new()),
             relay_tx: Mutex::new(None),
+            sync_relay_calls: AtomicU64::new(0),
+            async_relay_enqueues: AtomicU64::new(0),
             orphan_children: Mutex::new(HashMap::new()),
             chain_name: config.chain_name.clone(),
             admission_queue: Mutex::new(()),
@@ -1863,6 +1934,25 @@ impl NodeV1 {
 
     pub fn backend(&self) -> Arc<dyn RpcBackend> {
         self.backend.clone()
+    }
+
+    /// Test/operator diagnostic: `(synchronous relay_compact calls, relay jobs
+    /// accepted by the bounded async worker)` since node creation or the last
+    /// [`Self::reset_relay_path_counts`]. Cascade descendants must only ever
+    /// increment the async counter.
+    #[doc(hidden)]
+    pub fn relay_path_counts(&self) -> (u64, u64) {
+        (
+            self.backend.inner.sync_relay_calls.load(Ordering::Relaxed),
+            self.backend.inner.async_relay_enqueues.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Test/operator diagnostic: zero the relay path counters.
+    #[doc(hidden)]
+    pub fn reset_relay_path_counts(&self) {
+        self.backend.inner.sync_relay_calls.store(0, Ordering::Relaxed);
+        self.backend.inner.async_relay_enqueues.store(0, Ordering::Relaxed);
     }
 
     pub fn local_rpc_addr(&self) -> Option<SocketAddr> {

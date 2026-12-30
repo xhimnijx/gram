@@ -74,9 +74,11 @@ fn derive_legacy_asert_meta<R: KvRead + ?Sized>(r: &R, block_id: &Hash) -> Resul
     if header.height == 0 { return Ok(Some((0, None))); }
     if header.height == 1 { return Ok(Some((header.timestamp, None))); }
     let Some(block1) = candidate_ancestor_header(r, block_id, 1)? else { return Ok(None); };
-    if header.height <= ASERT_ERA2_ANCHOR_HEIGHT { return Ok(Some((block1.timestamp, None))); }
+    if header.height < ASERT_ERA2_ANCHOR_HEIGHT { return Ok(Some((block1.timestamp, None))); }
     let Some(anchor) = candidate_ancestor_header(r, block_id, ASERT_ERA2_ANCHOR_HEIGHT)? else { return Ok(None); };
-    let Some(anchor_parent) = candidate_ancestor_header(r, block_id, ASERT_ERA2_ANCHOR_HEIGHT - 1)? else { return Ok(None); };
+    // The anchor parent is already directly reachable from the anchor header:
+    // read it by ID instead of walking the whole parent chain a second time.
+    let Some(anchor_parent) = read_header(r, &anchor.parent_block_id)? else { return Ok(None); };
     Ok(Some((block1.timestamp, Some((anchor_parent.timestamp, anchor.target)))))
 }
 fn effective_asert_meta<R: KvRead + ?Sized>(r: &R, block_id: &Hash) -> Result<Option<AsertMeta>, StorageError> {
@@ -3677,4 +3679,120 @@ fn target_path<R: KvRead + ?Sized>(
         }
     }
     Ok(reversed)
+}
+
+#[cfg(test)]
+mod r2_high3_legacy_asert_tests {
+    use super::*;
+    use crate::schema::BytesTable;
+    use redb::TableHandle;
+    use std::collections::HashMap;
+
+    /// Minimal in-memory KvRead fixture: keys are unique across the header and
+    /// meta maps, so table identity does not matter for this single derivation
+    /// path. No storage rows are mutated; this models a legacy DB that has
+    /// headers at 1, 1,051,200 and the META block-1 timestamp, but is missing
+    /// the additive TABLE_HEADER_ASERT row for height 1,051,200.
+    struct LegacyFixture {
+        headers: HashMap<Vec<u8>, Vec<u8>>,
+        meta: HashMap<Vec<u8>, Vec<u8>>,
+    }
+
+    impl KvRead for LegacyFixture {
+        fn get_row(
+            &self,
+            definition: BytesTable,
+            key: &[u8],
+        ) -> Result<Option<Vec<u8>>, StorageError> {
+            if definition.name() == TABLE_HEADERS.name() {
+                Ok(self.headers.get(key).cloned())
+            } else if definition.name() == TABLE_META.name() {
+                Ok(self.meta.get(key).cloned())
+            } else {
+                // TABLE_HEADER_ASERT is deliberately empty (legacy DB).
+                Ok(None)
+            }
+        }
+        fn iter_rows(
+            &self,
+            _definition: BytesTable,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn legacy_db_without_asert_row_at_anchor_height_derives_height_1051201_target() {
+        let g = [0x42u8; 64];
+        let genesis_time = 1_700_000_000u64;
+        let block1_time = genesis_time + 120;
+        let anchor = ASERT_ERA2_ANCHOR_HEIGHT;
+        // The anchor's parent is block 1 in this compact fixture: the legacy
+        // walk only follows parent IDs, so it needs no intermediate headers.
+        let anchor_time = block1_time + 120 * (anchor - 1);
+        let anchor_target = MAX_TARGET;
+
+        let genesis = Header::new(
+            g,
+            0,
+            [0u8; 64],
+            genesis_time,
+            MAX_TARGET,
+            [0u8; 64],
+            [0u8; 64],
+        );
+        let block1 = Header::new(
+            g,
+            1,
+            genesis.block_id(),
+            block1_time,
+            MAX_TARGET,
+            [0u8; 64],
+            [0u8; 64],
+        );
+        let anchor_header = Header::new(
+            g,
+            anchor,
+            block1.block_id(),
+            anchor_time,
+            anchor_target,
+            [0u8; 64],
+            [0u8; 64],
+        );
+        let anchor_id = anchor_header.block_id();
+
+        let mut headers: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+        for header in [&genesis, &block1, &anchor_header] {
+            headers.insert(header.block_id().to_vec(), header.encode().to_vec());
+        }
+        let mut meta: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+        meta.insert(M_BLOCK1_TIMESTAMP.to_vec(), block1_time.to_le_bytes().to_vec());
+        let fixture = LegacyFixture { headers, meta };
+
+        // The additive per-header row is absent (legacy DB).
+        assert!(read_asert_meta(&fixture, &anchor_id).unwrap().is_none());
+
+        // Pre-fix this returned Some((block1_time, None)) because of the <=
+        // off-by-one; expected_target then failed with CorruptState
+        // "candidate parent Era-2 anchor missing" for height 1,051,201.
+        let derived = derive_legacy_asert_meta(&fixture, &anchor_id)
+            .expect("legacy derivation must not error")
+            .expect("anchor header exists");
+        assert_eq!(derived.0, block1_time);
+        assert_eq!(derived.1, Some((block1_time, anchor_target)));
+
+        let parent_time = anchor_time + 120;
+        let target = expected_target(&fixture, anchor + 1, parent_time, &anchor_id)
+            .expect("height 1,051,201 legacy target must compute without CorruptState");
+        let expected = asert_target_from_anchor(
+            anchor + 1,
+            parent_time,
+            anchor,
+            block1_time,
+            &anchor_target,
+            ASERT_HALFLIFE_ERA2_SECS,
+        )
+        .expect("reference ASERT target");
+        assert_eq!(target, expected);
+    }
 }

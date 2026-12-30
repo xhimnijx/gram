@@ -1139,16 +1139,73 @@ fn ingest_trusted_header_bytes(
 }
 
 /// Hydrate the P2P HeaderChain from the host's validated canonical storage.
-/// Prefer `NetHost::canonical_headers`; otherwise walk active_tip back through
-/// `header_by_id` or recent full blocks. Hydration never re-mines PoW.
+/// Prefer bounded streaming with `canonical_headers_after_locator`; fall back
+/// to `canonical_headers`/active-tip walking for simpler hosts. Hydration never
+/// re-mines PoW and is idempotent once the in-memory window is at the host tip.
 fn hydrate_chain_from_host(shared: &Arc<Shared>) -> Result<usize, NetError> {
     let host = &shared.host;
+    let (genesis_id, best_id, best_height) = {
+        let chain = shared
+            .chain
+            .lock()
+            .map_err(|_| NetError::Unsupported("header chain lock poisoned".into()))?;
+        (chain.genesis_id(), chain.best_tip().0, chain.best_height())
+    };
+    // P2pNode::start hydrates once and NodeV1::start calls hydrate_from_host
+    // again. Once a large chain has filled the window, replaying the evicted
+    // prefix would be a losing batch on a full store and fail with StoreFull.
+    if host.active_tip() == Some(best_id) {
+        return Ok(0);
+    }
+
+    // Stream from the in-memory best (or genesis for a fresh chain) through the
+    // bounded host helper. This avoids materialising/walking an entire long
+    // chain and lets a saturated window advance by ordinary canonical batches.
+    let mut cursor = best_id;
+    let mut streamed_batches = 0usize;
+    let mut inserted_total = 0usize;
+    loop {
+        let batch =
+            host.canonical_headers_after_locator(&[cursor], MAX_HEADERS_PER_MESSAGE);
+        if batch.is_empty() {
+            break;
+        }
+        let last = batch.last().expect("non-empty canonical batch");
+        let last_header = gram_pow::Header::decode(last)
+            .map_err(|error| NetError::Host(format!("canonical header decode: {error}")))?;
+        let last_id = last_header.block_id();
+        if last_id == cursor {
+            return Err(NetError::Host(
+                "canonical header stream did not advance".into(),
+            ));
+        }
+        {
+            let mut chain = shared
+                .chain
+                .lock()
+                .map_err(|_| NetError::Unsupported("header chain lock poisoned".into()))?;
+            inserted_total += chain.hydrate_trusted_headers(&batch)?.len();
+        }
+        streamed_batches += 1;
+        cursor = last_id;
+    }
+    if streamed_batches > 0 {
+        return Ok(inserted_total);
+    }
+
+    // Compatibility fallback for hosts that only implement canonical_headers
+    // (or active-tip walking). If that list's tip is already our best, do not
+    // try to reinsert the intentionally evicted prefix.
     let mut headers = host.canonical_headers();
-    let genesis_id = shared
-        .chain
-        .lock()
-        .map(|chain| chain.genesis_id())
-        .map_err(|_| NetError::Unsupported("header chain lock poisoned".into()))?;
+    if let Some(last) = headers.last() {
+        if gram_pow::Header::decode(last)
+            .map(|header| header.block_id() == best_id)
+            .unwrap_or(false)
+            && best_height > 0
+        {
+            return Ok(0);
+        }
+    }
     if headers.is_empty() {
         if let Some(mut id) = host.active_tip() {
             let mut reversed = Vec::new();
@@ -1214,6 +1271,26 @@ fn hydrate_chain_from_host(shared: &Arc<Shared>) -> Result<usize, NetError> {
         inserted_total += chain.hydrate_trusted_headers(chunk)?.len();
     }
     Ok(inserted_total)
+}
+
+/// Confirm via the host's persisted canonical index that `raw` is the direct
+/// canonical child of its claimed parent. Used only when a full in-memory
+/// window rejects an old canonical prefix that predates its eviction floor.
+fn header_is_canonical_child(shared: &Arc<Shared>, raw: &HeaderBytes) -> bool {
+    let Ok(first) = gram_pow::Header::decode(raw) else {
+        return false;
+    };
+    let Some(next) = shared
+        .host
+        .canonical_headers_after_locator(&[first.parent_block_id], 1)
+        .into_iter()
+        .next()
+    else {
+        return false;
+    };
+    gram_pow::Header::decode(&next)
+        .map(|header| header.block_id() == first.block_id())
+        .unwrap_or(false)
 }
 
 fn penalize(shared: &Arc<Shared>, peer_id: PeerId, kind: Misbehavior) {
@@ -1643,6 +1720,20 @@ fn handle_message(shared: &Arc<Shared>, peer_id: PeerId, message: Message) {
                     maybe_request_blocks(shared, Some(peer_id));
                 }
                 Err(crate::chain::HeaderChainError::DuplicateHeader(_)) => {}
+                Err(crate::chain::HeaderChainError::StoreFull { .. }) => {
+                    // A full in-memory window can reject an old canonical
+                    // prefix that the peer is legitimately replaying below our
+                    // window floor. The host's persisted canonical index can
+                    // confirm that the batch starts with the canonical child of
+                    // its claimed parent; that is not invalid-header behavior.
+                    let already_canonical = list
+                        .headers
+                        .first()
+                        .is_some_and(|raw| header_is_canonical_child(shared, raw));
+                    if !already_canonical {
+                        penalize(shared, peer_id, Misbehavior::InvalidHeader);
+                    }
+                }
                 Err(_) => {
                     penalize(shared, peer_id, Misbehavior::InvalidHeader);
                 }
@@ -2537,5 +2628,106 @@ mod loopback_tests {
         assert_eq!(fresh.best_height(), 64);
         assert_eq!(fresh.active_path()[0], genesis_id);
         assert_eq!(shared.policy.lock().unwrap().score(peer_addr.ip(), shared.now_ms()), 0);
+    }
+
+    fn saturated_window_shared(
+        g: Hash,
+        genesis: &Header,
+        all_headers: &[HeaderBytes],
+        canonical_keep: usize,
+    ) -> Arc<Shared> {
+        let host = Arc::new(TestHost::default());
+        *host.canonical_headers.lock().unwrap() = all_headers.to_vec();
+        let host_dyn: Arc<dyn NetHost> = host;
+        let shared = decision_shared(host_dyn, g, genesis);
+        let mut chain =
+            crate::chain::HeaderChain::from_trusted_genesis(g, &genesis.encode())
+                .expect("trusted genesis")
+                .with_max_headers(16);
+        for bytes in all_headers.iter().skip(1).take(canonical_keep) {
+            chain
+                .hydrate_trusted_headers(std::slice::from_ref(bytes))
+                .expect("single canonical header fits the 16-entry window");
+        }
+        assert_eq!(chain.best_height(), canonical_keep as u64);
+        assert_eq!(chain.len(), 16);
+        *shared.chain.lock().unwrap() = chain;
+        shared
+    }
+
+    #[test]
+    fn rehydration_at_host_tip_is_idempotent_after_window_eviction() {
+        let g = [0x7du8; 64];
+        let genesis = Header::new(
+            g,
+            0,
+            [0u8; 64],
+            1_700_000_000,
+            MAX_TARGET,
+            [0x22u8; 64],
+            tx_merkle_root(&[]),
+        );
+        let all = hydration_chain_headers(g, &genesis, 64);
+        let shared = saturated_window_shared(g, &genesis, &all, 64);
+        let inserted =
+            hydrate_chain_from_host(&shared).expect("already-at-tip rehydration must not replay evicted prefix");
+        assert_eq!(inserted, 0);
+        let chain = shared.chain.lock().unwrap();
+        assert_eq!(chain.best_height(), 64);
+        assert_eq!(chain.len(), 16);
+        assert_eq!(chain.best_tip().0, Header::decode(&all[64]).unwrap().block_id());
+    }
+
+    #[test]
+    fn hydration_extends_a_saturated_window_from_its_best_without_replaying_prefix() {
+        let g = [0x7eu8; 64];
+        let genesis = Header::new(
+            g,
+            0,
+            [0u8; 64],
+            1_700_000_000,
+            MAX_TARGET,
+            [0x22u8; 64],
+            tx_merkle_root(&[]),
+        );
+        let all = hydration_chain_headers(g, &genesis, 64);
+        let shared = saturated_window_shared(g, &genesis, &all, 50);
+        let inserted = hydrate_chain_from_host(&shared)
+            .expect("bounded streaming must advance a saturated window");
+        assert_eq!(inserted, 14);
+        let chain = shared.chain.lock().unwrap();
+        assert_eq!(chain.best_height(), 64);
+        assert_eq!(chain.len(), 16);
+        assert_eq!(chain.best_tip().0, Header::decode(&all[64]).unwrap().block_id());
+    }
+
+    #[test]
+    fn storefull_canonical_child_check_distinguishes_old_prefix_from_fork_spam() {
+        let g = [0x7fu8; 64];
+        let genesis = Header::new(
+            g,
+            0,
+            [0u8; 64],
+            1_700_000_000,
+            MAX_TARGET,
+            [0x22u8; 64],
+            tx_merkle_root(&[]),
+        );
+        let all = hydration_chain_headers(g, &genesis, 64);
+        let host = Arc::new(TestHost::default());
+        *host.canonical_headers.lock().unwrap() = all;
+        let shared = decision_shared(host, g, &genesis);
+        assert!(header_is_canonical_child(&shared, &shared.host.canonical_headers()[1]));
+        let fork = Header::new(
+            g,
+            1,
+            genesis.block_id(),
+            genesis.timestamp + 5_000,
+            MAX_TARGET,
+            [0x77u8; 64],
+            tx_merkle_root(&[]),
+        )
+        .encode();
+        assert!(!header_is_canonical_child(&shared, &fork));
     }
 }

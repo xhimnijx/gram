@@ -440,3 +440,73 @@ fn windowed_headers_for_never_serves_disconnected_post_window_headers() {
         other => panic!("expected in-window contiguous headers, got {other:?}"),
     }
 }
+
+#[test]
+fn mtp_history_survives_window_eviction_for_deep_heavier_forks() {
+    let g = [0x74u8; 64];
+    let genesis = genesis_header(g);
+    let genesis_id = genesis.block_id();
+    let genesis_bytes = genesis.encode();
+    let canonical = canonical_headers(g, &genesis, CANONICAL_HEADERS);
+    let raw: Vec<[u8; 316]> = canonical.iter().map(|(_, bytes)| *bytes).collect();
+    let block1_time = canonical[0].0.timestamp;
+
+    let mut chain = HeaderChain::from_trusted_genesis(g, &genesis_bytes)
+        .expect("trusted genesis")
+        .with_max_headers(WINDOW);
+    assert_eq!(hydrate_windowed_chain(&mut chain, &raw), 64);
+    assert_eq!(chain.len(), WINDOW);
+
+    // The window retains genesis + B_50..=B_64. B_55's true 11-header MTP is
+    // B_50's timestamp; B_45..=B_49 have been evicted from the node store.
+    let b50 = &canonical[49].0;
+    let b55 = &canonical[54].0;
+    assert!(chain.contains(&b55.block_id()));
+    let stale_target = asert_target(56, b55.timestamp, block1_time).expect("S56 target");
+    let at_true_mtp = next_header_with_state(
+        g,
+        b55,
+        56,
+        stale_target,
+        b50.timestamp,
+        0x8f,
+    );
+    assert_eq!(
+        chain
+            .hydrate_trusted_headers(&[at_true_mtp.encode()])
+            .expect_err("timestamp equal to the true MTP must be rejected"),
+        HeaderChainError::TimestampNotAboveMtp
+    );
+
+    // Build a heavier 10-header fork off retained B_55. S_56 is only one second
+    // above the true MTP (B_50) and far below the shortened-history upper
+    // median (B_53) that the pre-fix walk would have used. Every following
+    // timestamp is +120s and remains above the true carried-history MTP.
+    let mut parent = b55.clone();
+    let mut timestamp = b50.timestamp + 1;
+    let mut fork = Vec::new();
+    for height in 56..=65u64 {
+        let target = asert_target(height, parent.timestamp, block1_time)
+            .expect("fork ASERT target");
+        let header = next_header_with_state(
+            g,
+            &parent,
+            height,
+            target,
+            timestamp,
+            0xa0 + (height - 56) as u8,
+        );
+        fork.push(header.encode());
+        parent = header;
+        timestamp += 120;
+    }
+    let validated = chain
+        .hydrate_trusted_headers(&fork)
+        .expect("a valid deep fork must not inherit a stricter truncated MTP");
+    assert_eq!(validated.len(), 10);
+    assert_eq!(chain.best_height(), 65);
+    assert_eq!(chain.best_tip().0, parent.block_id());
+    assert!(chain.contains(&b55.block_id()), "fork point stays retained");
+    assert!(chain.contains(&genesis_id));
+    assert_eq!(chain.len(), WINDOW);
+}

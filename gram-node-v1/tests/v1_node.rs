@@ -922,6 +922,56 @@ fn nodev1_already_known_compact_replay_relays_nothing_and_leaves_relay_fifo_usab
 }
 
 #[test]
+fn nodev1_p2p_start_streams_hydration_beyond_two_thousand_persisted_headers() {
+    use gram_net::P2pConfig;
+
+    let temp = TempNode::new("hydrate-2001");
+    let g = test_chain_id(0x97);
+    let mut storage = open_skip_pow(&temp.path, g, PruneMode::Archive);
+    let mut timestamp = 1_900_000_000u64;
+    for height in 1..=2_001u64 {
+        let coinbase = CoinbaseV1 {
+            version: 1,
+            height,
+            subsidy: subsidy_atoms(height),
+            fees_total: 0,
+            outputs: vec![payout_output(0xC400 + height as u32)],
+        };
+        let body = storage
+            .seal_next_block(BlockTemplate {
+                timestamp,
+                nonce: 0,
+                coinbase,
+                transactions: Vec::new(),
+            })
+            .expect("seal persisted hydration block");
+        storage
+            .connect_block(&body)
+            .expect("connect persisted hydration block");
+        timestamp = timestamp.checked_add(10).expect("timestamp overflow");
+    }
+    assert_eq!(storage.tip().expect("persisted tip").height, 2_001);
+    let genesis = storage.genesis_header().expect("genesis header").encode();
+
+    let mut config = config_for(&temp.path, g);
+    config.p2p = Some(P2pConfig::new(g, genesis));
+    let mut node = NodeV1::from_storage(
+        config,
+        storage,
+        Arc::new(ManualClock::new(1_900_000_000)),
+    )
+    .expect("build hydration node");
+    node.start()
+        .expect("P2P startup must stream more than 2,000 persisted headers");
+    let mut client = RpcClient::new(node.local_rpc_addr().expect("hydration RPC"));
+    assert_eq!(
+        call_ok(&mut client, "getblockchaininfo", json!([]))["blocks"],
+        2_001
+    );
+    node.shutdown().expect("shutdown hydration node");
+}
+
+#[test]
 fn nodev1_unknown_parent_compact_orphan_relays_nothing_and_leaves_relay_fifo_usable() {
     use gram_net::P2pConfig;
     use std::time::Duration;

@@ -89,6 +89,10 @@ struct HeaderNode {
     parent: Hash,
     block1_timestamp: Option<u64>,
     era2_anchor: Option<(u64, [u8; 32])>,
+    /// Newest-first timestamps for MTP (self plus up to 10 ancestors).
+    /// Carried per node so window eviction never weakens MTP validation for
+    /// retained headers or forks built on them.
+    mtp_timestamps: [u64; 11],
     chain_work: [u8; 32],
     children: u32,
 }
@@ -179,6 +183,8 @@ impl HeaderChain {
         let work = block_work(&header.target)
             .map_err(|e| HeaderChainError::Arithmetic(e.to_string()))?;
         let timestamp = header.timestamp;
+        let mut mtp_timestamps = [0u64; 11];
+        mtp_timestamps[0] = timestamp;
         let node = HeaderNode {
             header,
             bytes: *genesis_header,
@@ -188,6 +194,7 @@ impl HeaderChain {
             parent: [0u8; 64],
             block1_timestamp: None,
             era2_anchor: None,
+            mtp_timestamps,
             chain_work: work,
             children: 0,
         };
@@ -363,7 +370,8 @@ impl HeaderChain {
                 if header.target != target || !target_is_valid(&header.target) {
                     return Err(HeaderChainError::TargetMismatch);
                 }
-                if !validate_mtp(header.timestamp, &self.previous_timestamps(&parent, &pending)?) {
+                let history_len = (parent.height.min(10) + 1) as usize;
+                if !validate_mtp(header.timestamp, &parent.mtp_timestamps[..history_len]) {
                     return Err(HeaderChainError::TimestampNotAboveMtp);
                 }
                 if !validate_local_future(header.timestamp, now_ms / 1000, true) {
@@ -391,6 +399,11 @@ impl HeaderChain {
                 } else if expected_height > ASERT_ERA2_ANCHOR_HEIGHT {
                     parent.era2_anchor
                 } else { None };
+                let mut mtp_timestamps = [0u64; 11];
+                mtp_timestamps[0] = timestamp;
+                let copy_len = (parent.height.min(10) + 1).min(10) as usize;
+                mtp_timestamps[1..=copy_len]
+                    .copy_from_slice(&parent.mtp_timestamps[..copy_len]);
                 let node = HeaderNode {
                     header,
                     bytes: *raw,
@@ -400,6 +413,7 @@ impl HeaderChain {
                     parent: parent_id,
                     block1_timestamp,
                     era2_anchor,
+                    mtp_timestamps,
                     chain_work,
                     children: 0,
                 };
@@ -434,6 +448,7 @@ impl HeaderChain {
             }
         }
         let batch_wins = better_work(&tip_work, &tip_id, &self.best_work, &self.best);
+        let extends_best = batch_wins && self.pending_extends_best(tip_id, &pending);
         let needed = self
             .nodes
             .len()
@@ -446,9 +461,15 @@ impl HeaderChain {
         } else {
             protected.insert(self.genesis_id);
             if batch_wins {
-                // Soft protection for the dead-leaf phase: every ancestor of
-                // the new winning tip is not a dead side-fork leaf.
-                self.protect_ancestors(tip_id, &pending, &mut protected);
+                if !extends_best {
+                    // Soft protection for the dead-leaf phase: every ancestor
+                    // of the new winning tip is not a dead side-fork leaf. For
+                    // a direct extension of the current best, every retained
+                    // canonical node is already protected structurally by its
+                    // active child (and the old best by the pending child), so
+                    // skip the O(window) ancestor walk on the common IBD path.
+                    self.protect_ancestors(tip_id, &pending, &mut protected);
+                }
                 // Hard protection for window-bottom reclamation: genesis, the
                 // last >= 11 MTP headers on the new tip, and the winning
                 // branch's own fork point/common ancestor. Older finalized
@@ -456,7 +477,10 @@ impl HeaderChain {
                 // heavier batch needs their slots (extension or reorg).
                 window_protected.insert(self.genesis_id);
                 self.protect_mtp_window(tip_id, &pending, &mut window_protected);
-                if let Some(fork) = self.fork_point(tip_id, &pending) {
+                if extends_best {
+                    // The common ancestor of an extension is the old best.
+                    window_protected.insert(self.best);
+                } else if let Some(fork) = self.fork_point(tip_id, &pending) {
                     window_protected.insert(fork);
                 }
             } else {
@@ -520,16 +544,14 @@ impl HeaderChain {
         batch_tip_work: &[u8; 32],
         batch_wins: bool,
     ) -> Result<Vec<Hash>, HeaderChainError> {
-        let mut simulated_children: HashMap<Hash, u32> = self
-            .nodes
-            .iter()
-            .map(|(id, node)| (*id, node.children))
-            .collect();
+        // Only batch increments and removals made during selection are sparse
+        // deltas; avoid cloning the whole window's child-count map per batch.
+        let mut pending_children: HashMap<Hash, u32> = HashMap::new();
         for node in pending.values() {
-            if let Some(count) = simulated_children.get_mut(&node.parent) {
-                *count = count.saturating_add(1);
-            }
+            let count = pending_children.entry(node.parent).or_insert(0);
+            *count = count.saturating_add(1);
         }
+        let mut removed_children: HashMap<Hash, u32> = HashMap::new();
         let mut removed: HashSet<Hash> = HashSet::with_capacity(needed);
         let mut evicted = Vec::with_capacity(needed);
         // Phase 1: deterministic dead-leaf eviction. Dead non-canonical side
@@ -541,7 +563,14 @@ impl HeaderChain {
                 .filter(|node| node.height > 0)
                 .filter(|node| !protected.contains(&node.id))
                 .filter(|node| !removed.contains(&node.id))
-                .filter(|node| simulated_children.get(&node.id).copied().unwrap_or(0) == 0)
+                .filter(|node| {
+                    let extra = pending_children.get(&node.id).copied().unwrap_or(0);
+                    let gone = removed_children.get(&node.id).copied().unwrap_or(0);
+                    node.children
+                        .saturating_add(extra)
+                        .saturating_sub(gone)
+                        == 0
+                })
                 .min_by(|a, b| {
                     compare_work(&a.chain_work, &b.chain_work)
                         .then_with(|| a.id.cmp(&b.id))
@@ -555,9 +584,8 @@ impl HeaderChain {
                     max: self.max_headers,
                 });
             }
-            if let Some(count) = simulated_children.get_mut(&parent_id) {
-                *count = count.saturating_sub(1);
-            }
+            let gone = removed_children.entry(parent_id).or_insert(0);
+            *gone = gone.saturating_add(1);
             removed.insert(leaf_id);
             evicted.push(leaf_id);
         }
@@ -622,6 +650,24 @@ impl HeaderChain {
         }
     }
 
+    /// True when the winning pending tip is a direct extension of the current
+    /// best: walking its pending ancestry reaches `self.best` as the first
+    /// already-stored parent.
+    fn pending_extends_best(
+        &self,
+        tip_id: Hash,
+        pending: &HashMap<Hash, HeaderNode>,
+    ) -> bool {
+        let mut cursor = tip_id;
+        for _ in 0..=pending.len() {
+            let Some(node) = pending.get(&cursor) else {
+                return cursor == self.best;
+            };
+            cursor = node.parent;
+        }
+        false
+    }
+
     /// Highest ancestor of the winning pending tip that is already on the
     /// current best-work canonical path (its fork point/common ancestor).
     fn fork_point(
@@ -670,25 +716,6 @@ impl HeaderChain {
                 _ => break,
             }
         }
-    }
-
-    fn previous_timestamps(
-        &self,
-        parent: &HeaderNode,
-        pending: &HashMap<Hash, HeaderNode>,
-    ) -> Result<Vec<u64>, HeaderChainError> {
-        let mut timestamps = Vec::with_capacity(11);
-        let mut cursor = parent.clone();
-        loop {
-            timestamps.push(cursor.timestamp);
-            if timestamps.len() == 11 || cursor.height == 0 {
-                break;
-            }
-            let parent_id = cursor.parent;
-            let Some(parent) = pending.get(&parent_id).or_else(|| self.nodes.get(&parent_id)).cloned() else { break; };
-            cursor = parent;
-        }
-        Ok(timestamps)
     }
 
     fn rebuild_active_path(&mut self) -> Result<(), HeaderChainError> {

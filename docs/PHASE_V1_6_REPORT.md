@@ -1,11 +1,14 @@
-# Phase V1-6 remediation report — final CPU-only verification ledger
+# Phase V1-6 remediation report — Round 1 + Round 2 CPU-only verification ledger
 
 **Branch:** `pool-v1`.
 **Round 1 audit snapshot:** `014924b9f9fdebcc9ec19686dd82e90829e6feb6` (Antigravity Round 1 report, 1 CRITICAL / 2 HIGH / 5 MEDIUM / 3 LOW).
-**Final remediation code commit (B3 CI + chaos harness):** `e2a9bc28ab4fffe1b5ff174cf95e3a4d84c2a946`. This report is the final commit on top of that hash.
-**Status:** all 11 Round 1 findings are remediated. The final VM gates below are green: 33/33 CLI tests, the full 13-test `gram-node-v1` suite, and `./scripts/check_invariants.sh` exit 0. Native Windows cross-machine reproducibility hashes remain **pending host refresh on the final commit**; no `--verify-repro` was run inside QEMU, per the task instruction.
+**Round 1 remediation code commit (B3 CI + chaos harness):** `e2a9bc28ab4fffe1b5ff174cf95e3a4d84c2a946`; its final ledger commit is `9e2449247af8f0f720b3b3fc36fb227a8645bcb6`.
+**Round 2 base:** `9e2449247af8f0f720b3b3fc36fb227a8645bcb6`. **Round 2 code commits:** `356820da8bad1e9879bb4b539f0c9626a75e8ff8` (five-finding remediation) and `914ca04790178219579f768987975409f35d4886` (audit-driven header-chain hardening). This report commit is on top of `914ca04790178219579f768987975409f35d4886`.
+**Status:** all 11 Round 1 findings and all 5 Round 2 findings are remediated. Final Round 2 VM gates are green: 47 `gram-net` tests, 6 default-feature `gram-storage` tests, the feature-gated competing-branch ASERT test, all 14 `v1_node` tests, the full 16-test `gram-node-v1` suite, and `./scripts/check_invariants.sh` exit 0. Native Windows cross-machine reproducibility hashes remain **pending host refresh on the final commit**; no `--verify-repro` was run inside QEMU, per the task instruction.
 
-All edits in this remediation are confined to `gram-cli-v1/**`, `.github/workflows/ci.yml`, `gram-node-v1/tests/chaos_soak.rs`, `docs/PHASE_V1_6_REPORT.md`, plus the authorized earlier V1-6 remediation changes in `gram-pow`, `gram-net`, `gram-storage`, `gram-node-v1`, `gram-miner`, `scripts/` and `Cargo.lock`. The 74 files in `scripts/frozen_hashes.sha256` all verify; no frozen file was edited in B3.
+All Round 1 edits were confined to `gram-cli-v1/**`, `.github/workflows/ci.yml`, `gram-node-v1/tests/chaos_soak.rs`, `docs/PHASE_V1_6_REPORT.md`, plus the authorized earlier V1-6 remediation changes in `gram-pow`, `gram-net`, `gram-storage`, `gram-node-v1`, `gram-miner`, `scripts/` and `Cargo.lock`. No frozen file was edited in B3.
+
+Round 2 edits are confined to the four authorized frozen files (`gram-storage/src/lib.rs`, `gram-net/src/chain.rs`, `gram-net/src/node.rs`, `gram-node-v1/src/lib.rs`), the two non-frozen test files `gram-net/tests/v16_high1_window_and_era2.rs` and `gram-node-v1/tests/v1_node.rs`, `scripts/build_release.sh`, `scripts/frozen_hashes.sha256`, and this report. Only the four authorized frozen manifest entries changed; all 74 entries verify.
 
 ---
 
@@ -27,7 +30,7 @@ All edits in this remediation are confined to `gram-cli-v1/**`, `.github/workflo
 
 ---
 
-## 2. Final verification commands (executed in this order)
+## 2. Round 1 final verification commands (historical, commit `e2a9bc2`)
 
 1. `cargo test -j 4 -p gram-cli-v1 --release -- --test-threads=1` (without `GRAM_UPDATE_SNAPSHOTS`)
    - **33 passed, 0 failed, 0 ignored**, exit 0. Log: `/tmp/b3-cli-tests.log`.
@@ -49,7 +52,7 @@ All edits in this remediation are confined to `gram-cli-v1/**`, `.github/workflo
 
 ---
 
-## 3. Exact verified test counts across all 10 active crates
+## 3. Current verified test counts across all 10 active crates
 
 Counts are release-profile test results from the latest recorded green run for each crate. `0 failed` in every row.
 
@@ -57,20 +60,20 @@ Counts are release-profile test results from the latest recorded green run for e
 | :--- | :--- | ---: | ---: | :--- |
 | `gram-circuit-v1` | lib: 23 tests | **20** | **3** | `phase4/v1fix-release-tests.log`; crate and tests unchanged since `014924b` (3 pre-existing `#[ignore]` real-proof gates) |
 | `gram-pow` | lib: 25 | **25** | 0 | `/tmp/v16r-pow.log` (post-`cda5297`) |
-| `gram-storage` | lib 4; `v16_high1_asert_metadata` 1; `v1_2_core` 6; `v1_2_extra` 5; `v1_2_real_proof` 1; `v1_5_pruning` 4 | **21** | 0 | post-V1-6: `/tmp/v16b1-combined3.log` (lib 4 + metadata 1); test-utils suites: `phase4/v12-own-storage-tests.log` (16) and `phase4/v15-pruning.log` (4); see note below |
+| `gram-storage` | lib 5; `v16_high1_asert_metadata` 1; `v1_2_core` 6; `v1_2_extra` 5; `v1_2_real_proof` 1; `v1_5_pruning` 4 | **22** | 0 | Round 2 final: `/tmp/r2b-storage-net.log` (lib 5 + default metadata 1); feature-gated metadata `/tmp/r2b-asert.log` (1); earlier unchanged test-utils suites: `phase4/v12-own-storage-tests.log` (16) and `phase4/v15-pruning.log` (4); see note below |
 | `gram-mempool` | lib: 41 | **41** | 0 | `phase4/v15-own-targeted.log`; unchanged since `8b0f7ab` |
 | `gram-wallet` | lib 1; `v1_4_cold_e2e` 2; `v1_4_restore_encrypted` 8; `v1_4_wallet_core` 5; `v1_wallet` 13 | **29** | 0 | `phase4/r2-own-wallet-tests.log` committed with `97c501a`; unchanged since |
-| `gram-net` | lib 35; `v16_high1_window_and_era2` 1; `v1_5` 3 | **39** | 0 | `/tmp/v16b1-combined3.log` (post-V1-6 `gram-net` changes) |
+| `gram-net` | lib 40; `v16_high1_window_and_era2` 4; `v1_5` 3 | **47** | 0 | Round 2 final: `/tmp/r2b-storage-net.log` |
 | `gram-rpc` | lib 2; `rpc_http` 20; `stratum` 11 | **33** | 0 | `/tmp/v17-combined2.log`; crate unchanged since before the audit snapshot |
-| `gram-node-v1` | `chaos_soak` 1; `e2e_real_proof` 1; `v1_node` 11 | **13** | 0 | `/tmp/b3-node-tests.log` — final B3 run |
+| `gram-node-v1` | `chaos_soak` 1; `e2e_real_proof` 1; `v1_node` 14 | **16** | 0 | Round 2 final: `/tmp/r2b-full-node.log` — final hardening commit `914ca04` |
 | `gram-miner` | lib 23; `cpu_parity` 3; `gpu_feature` 1; `solo_roundtrip` 5; `stratum_roundtrip` 3 | **35** | 0 | `/tmp/v16b1-combined3.log`; reflects `d65001d` working tree (no later miner changes) |
 | `gram-cli-v1` | lib 1; `b2_security` 7; `cli_wallet_smoke` 3; `genesis_zero_premine` 12; `secret_argv` 4; `tui_snapshots` 6 | **33** | 0 | `/tmp/b3-cli-tests.log` — final B3 run at `bd1588c` |
-| **Total** | | **289** | **3** | **0 failed** |
+| **Total** | | **301** | **3** | **0 failed** |
 
 Notes:
 - The 3 ignored tests are the pre-existing `#[ignore]` gates in `gram-circuit-v1/src/tests_v1.rs` (unchanged crate); every other row, including all final `gram-cli-v1` and `gram-node-v1` suites, has **0 ignored**.
-- `gram-storage`: the two V1-6 test targets (`lib` 4 and `v16_high1_asert_metadata` 1) were rerun after the final storage change (`/tmp/v16b1-combined3.log`). The four `test-utils` suites were last verified green at the V1-2/V1-5 commits whose test files were not changed by V1-6 remediation; the full combined `--features test-utils` storage run was not repeated in B3. The table lists each verified binary count separately so this provenance is explicit.
-- Unchanged crates were not modified by V1-6 remediation, so their last recorded green runs remain the applicable verification of the same sources. Final B3 reruns cover `gram-cli-v1`, `gram-node-v1`, the invariant gate, and the two changed test/harness files.
+- `gram-storage`: the Round 2 final default-feature run covers `lib` 5 (including the new fast legacy-anchor unit regression) and `v16_high1_asert_metadata` 1. The feature-gated competing-branch ASERT test was rerun with `--features test-utils` and passed. The four older `test-utils` suites were last verified green at the V1-2/V1-5 commits whose test files were not changed; the full combined `--features test-utils` storage run was not repeated. The table lists each verified binary count separately so this provenance is explicit.
+- Unchanged crates were not modified by Round 2 remediation, so their last recorded green runs remain the applicable verification of the same sources. Final Round 2 reruns cover `gram-net`, `gram-storage` default and targeted test-utils metadata, `gram-node-v1` (including `chaos_soak` and `e2e_real_proof`), the CLI release build, and the invariant gate.
 
 ---
 
@@ -88,12 +91,41 @@ Notes:
 | `d65001dd0deb3228df62792aa75461aaca81870c` | MEDIUM-1 Solo skeleton/coinbase/tx-root validation; MEDIUM-2 Stratum inbox/pending bounds + Zeroizing password; HIGH-1 integration tests |
 | `bd1588ca2896e54cd7c08a03a4374eb055c2f1b9` | MEDIUM-3 terminal sanitization + stats cap; MEDIUM-4 anchor binding + raw32 file; LOW-1 bool flags; LOW-2 zeroizing/redacted Debug/0600 pre-create/SECRET_FLAGS/cross-network; LOW-3 `Path` import |
 | `e2a9bc28ab4fffe1b5ff174cf95e3a4d84c2a946` | B3: CI triggers/build-before-chaos/`--verify-repro`; `chaos_soak` truthful comment, remove `explicit_d_fallback`, recipient `90000` verification |
-| final commit on top of `e2a9bc2` | this report (`docs/PHASE_V1_6_REPORT.md`) |
+| `9e2449247af8f0f720b3b3fc36fb227a8645bcb6` | Round 1 final ledger commit (prior baseline for Round 2) |
+| `356820da8bad1e9879bb4b539f0c9626a75e8ff8` | Round 2 initial remediation: R2-HIGH-1/2/3, R2-MEDIUM-1, R2-LOW-1 and regressions |
+| `914ca04790178219579f768987975409f35d4886` | Round 2 audit hardening: bounded streaming/idempotent hydration, carried MTP history, canonical-prefix StoreFull handling, production 2,001-header startup test |
+| final commit on top of `914ca04` | this Round 2 ledger update (`docs/PHASE_V1_6_REPORT.md`) |
 
 ---
 
 ## 5. Reproducibility and residual host action
 
-- The native Windows reproducibility pass (`repro-a` / `repro-b` hashes and `SHA256SUMS`) **must be refreshed by the Windows host on the final commit**. Earlier hashes were recorded against an older commit and are deliberately not claimed here.
+- The native Windows reproducibility pass (`repro-a` / `repro-b` hashes and `SHA256SUMS`) **must be refreshed by the Windows host on the final Round 2 commit**. Earlier hashes were recorded against an older commit and are deliberately not claimed here.
 - `scripts/build_release.sh --verify-repro --locked` is wired into the CI `real-stark-e2e` job (`e2a9bc2`), but was not executed inside the VM or QEMU for this report.
 - The optional GPU miner backend remains an honest unimplemented stub deferred to Phase V1-6b; the CPU-only gate is complete (default builds exclude `wgpu`; `gpu_feature` passes and verifies the unimplemented-feature behavior).
+
+---
+
+## 6. Round 2 remediation ledger (base `9e244924`)
+
+All five Round 2 findings are fixed. The initial remediation was committed as `356820da8bad1e9879bb4b539f0c9626a75e8ff8`; an independent integration audit then found window-saturation edge cases in R2-HIGH-1/R2-HIGH-2, fixed and tested in `914ca04790178219579f768987975409f35d4886`. Round 2 changed only the four authorized frozen files, the two non-frozen test files, `scripts/build_release.sh`, the hash manifest and this report.
+
+| ID | Severity | Remediation | Commit(s) | Verification |
+| :--- | :--- | :--- | :--- | :--- |
+| `[R2-HIGH-1]` | HIGH | Windowed `HeaderChain` now evicts dead side-fork leaves first, then (only for a winning batch) oldest finalized canonical headers below the MTP/fork-point floor; genesis, the last >=11 MTP ancestors, the winning fork point and every pending header are protected. Low-work fork spam returns `StoreFull` without evicting canonical nodes; `with_max_headers` is clamped to at least 12. `headers_for_checked` never returns disconnected post-window headers and signals host fallback. Audit hardening in `914ca04` adds per-node 11-timestamp MTP history so eviction cannot impose a truncated (stricter) median, an O(pending) canonical-extension fast path, sparse child-count deltas, and host-confirmed old canonical prefixes are not penalized as `InvalidHeader`. | `356820da8bad1e9879bb4b539f0c9626a75e8ff8`, `914ca04790178219579f768987975409f35d4886` | `gram-net`: **47 passed** (40 lib + 4 `v16_high1_window_and_era2` + 3 `v1_5`), including full-window reorg, stale-side-fork IBD, low-work spam, contiguous serving, and `mtp_history_survives_window_eviction_for_deep_heavier_forks`. |
+| `[R2-HIGH-2]` | HIGH | Startup hydration uses bounded `Headers`-sized chunks and, in production, streams through `NetHost::canonical_headers_after_locator` instead of replaying an evicted prefix or materializing the whole chain. `NodeV1Backend::canonical_headers_after_locator` reads at most `min(limit, 2000)` persisted canonical headers via height/header rows in Consensus-safe storage and never loads the whole chain. `GetHeaders` uses contiguous in-memory headers when possible and falls back to the bounded host helper below the window floor, with stop-hash truncation. `NodeV1::start`'s second hydration is idempotent at the host tip; old canonical batches rejected by a saturated window are not treated as invalid headers when the host confirms the canonical child. | `356820da8bad1e9879bb4b539f0c9626a75e8ff8`, `914ca04790178219579f768987975409f35d4886` | `gram-net` regressions `startup_hydration_chunks_more_than_one_headers_message`, `rehydration_at_host_tip_is_idempotent_after_window_eviction`, `hydration_extends_a_saturated_window_from_its_best_without_replaying_prefix`, and `windowed_getheaders_genesis_fallback_serves_contiguous_chain_without_invalid_header_penalty` pass. Real `NodeV1` test `nodev1_p2p_start_streams_hydration_beyond_two_thousand_persisted_headers` passes (2,001 persisted headers). |
+| `[R2-HIGH-3]` | HIGH | `derive_legacy_asert_meta` now uses `header.height < ASERT_ERA2_ANCHOR_HEIGHT`, so height `1,051,200` populates `era2_anchor = Some((anchor_parent.timestamp, anchor.target))`; the anchor parent is read directly by `anchor.parent_block_id` instead of a second ancestor walk. | `356820da8bad1e9879bb4b539f0c9626a75e8ff8` | Storage unit regression `legacy_db_without_asert_row_at_anchor_height_derives_height_1051201_target` passes; `expected_target` for height `1,051,201` computes the Era-2 target from the derived anchor without `CorruptState`. `gram-storage` default suite: **6 passed** (5 lib + 1 integration). |
+| `[R2-MEDIUM-1]` | MEDIUM | Cascade success (`Connected` or `Reorged`) immediately calls `forget_orphan_child(parent, child)` and dispatches through the bounded asynchronous relay worker via `spawn_block_relay(child_id, None)`, eliminating the 256-entry orphan-map leak and the synchronous `relay_compact` while gram-net holds its compact lock. | `356820da8bad1e9879bb4b539f0c9626a75e8ff8` | `nodev1_cascade_beyond_cap_frees_orphan_children_and_pending_chain_survives` (285 cascades + 32 pending orphans reaches tip 602) and `nodev1_cascade_relay_is_asynchronous_not_a_synchronous_compact_inside_accept_block` (`sync_relays == 0`, observer receives async relay, `async_enqueues >= 1`) pass. `v1_node`: **14 passed**. |
+| `[R2-LOW-1]` | LOW | `scripts/build_release.sh` appends `$EXE_EXT` to `$bin` in the missing-binary error, verify-repro `cmp`/`sha256sum`/messages/copy, and all staged binary paths. | `356820da8bad1e9879bb4b539f0c9626a75e8ff8` | `bash -n scripts/build_release.sh` exit 0; every executable path site audited to include `$EXE_EXT`; smoke/leak/SHA paths use the extension. |
+
+### Round 2 final verification (executed in this order)
+
+1. `cargo test -j 4 -p gram-storage -p gram-net --release -- --test-threads=1` -> exit 0. Log `/tmp/r2b-storage-net.log`: `gram-net` lib **40**, `v16_high1_window_and_era2` **4**, `v1_5` **3**; `gram-storage` lib **5**, default `v16_high1_asert_metadata` **1**; zero failed, zero ignored, zero crate warnings (only the pre-existing workspace-profile notice).
+2. `cargo test -j 4 -p gram-storage --features test-utils --release --test v16_high1_asert_metadata -- --test-threads=1` -> **1 passed in 3.25 s**, exit 0. Log `/tmp/r2b-asert.log`.
+3. `cargo test -j 4 -p gram-node-v1 --test v1_node --release -- --test-threads=1` -> **14 passed, 0 failed, 0 ignored** in **180.74 s**, exit 0. Log `/tmp/r2b-v1-node.log`. Checkpoint code commit after targeted verification: `914ca04790178219579f768987975409f35d4886`.
+4. `cargo build --release -j 4 -p gram-cli-v1` -> exit 0; `target/release/gram-cli-v1` present (9,172,704 bytes). Log `/tmp/r2b-cli-build.log`.
+5. `cargo test -j 4 -p gram-node-v1 --release -- --test-threads=1` -> exit 0. Log `/tmp/r2b-full-node.log`: `chaos_soak` **1 passed in 303.16 s** (natural P2P cascade, no manual fork injection; recipient/sender wallet and `ERR_PRUNED` assertions unchanged), `e2e_real_proof` **1 passed in 85.01 s**, `v1_node` **14 passed in 180.39 s**; **16 total passed, 0 failed, 0 ignored**; zero crate warnings.
+6. `./scripts/check_invariants.sh` -> **exit 0**, `ALL INVARIANTS PASSED` (log `/tmp/r2b-invariants.log`): 74/74 frozen hashes valid, unsafe-code ban passes all 10 active crates, forbidden dependency gate passes default and `--all-features`.
+7. `bash -n scripts/build_release.sh` -> exit 0. No `scripts/build_release.sh --verify-repro` was run in QEMU; native Windows host refresh remains pending for the final Round 2 commit. No `dist/` artifacts are claimed from QEMU.
+
+Round 2 frozen-hash scope: `356820da8bad1e9879bb4b539f0c9626a75e8ff8` updated only the four authorized entries (`gram-storage/src/lib.rs`, `gram-net/src/chain.rs`, `gram-net/src/node.rs`, `gram-node-v1/src/lib.rs`); `914ca04790178219579f768987975409f35d4886` updated only `gram-net/src/chain.rs` and `gram-net/src/node.rs` after hardening. All other 70 frozen entries remained byte-identical.

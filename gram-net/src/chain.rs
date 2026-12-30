@@ -437,7 +437,10 @@ impl HeaderChain {
             self.protect_ancestors(self.best, &pending, &mut protected);
             self.protect_ancestors(tip_id, &pending, &mut protected);
         }
-        let evictions = if needed == 0 {
+        let pure_canonical_extension = batch_wins
+            && self.nodes.len() == self.active_path.len()
+            && pending.values().any(|node| node.parent == self.best);
+        let evictions = if needed == 0 || pure_canonical_extension {
             Vec::new()
         } else {
             self.select_evictions(
@@ -476,6 +479,12 @@ impl HeaderChain {
         }
         if self.best != old_best {
             self.rebuild_active_path()?;
+        }
+        if pure_canonical_extension {
+            while self.nodes.len() > self.max_headers && self.active_path.len() > 1 {
+                let oldest = self.active_path.remove(1);
+                self.nodes.remove(&oldest);
+            }
         }
         Ok(validated)
     }
@@ -572,11 +581,8 @@ impl HeaderChain {
                 break;
             }
             let parent_id = cursor.parent;
-            cursor = pending
-                .get(&parent_id)
-                .or_else(|| self.nodes.get(&parent_id))
-                .cloned()
-                .ok_or_else(|| HeaderChainError::Arithmetic("dangling ancestor link".into()))?;
+            let Some(parent) = pending.get(&parent_id).or_else(|| self.nodes.get(&parent_id)).cloned() else { break; };
+            cursor = parent;
         }
         Ok(timestamps)
     }
@@ -593,9 +599,15 @@ impl HeaderChain {
             if node.height == 0 {
                 break;
             }
+            if !self.nodes.contains_key(&node.parent) {
+                break;
+            }
             cursor = node.parent;
         }
         reversed.reverse();
+        if reversed.first() != Some(&self.genesis_id) {
+            reversed.insert(0, self.genesis_id);
+        }
         self.active_path = reversed;
         Ok(())
     }

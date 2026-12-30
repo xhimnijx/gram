@@ -11,6 +11,7 @@ pub mod error;
 pub mod genesis;
 pub mod miner;
 pub mod node;
+pub mod public_rpc;
 pub mod rpcclient;
 pub mod secret;
 pub mod tui;
@@ -79,6 +80,8 @@ fn dispatch(raw: &[String]) -> Result<i32, CliError> {
                     "allow-non-loopback-stratum",
                     "rpc-token-stdin",
                     "stratum-token-stdin",
+                    "public-wallet-rpc-token-stdin",
+                    "public-wallet-rpc-trust-forwarded-for",
                 ],
             )?;
             node::run(&args)

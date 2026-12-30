@@ -20,6 +20,7 @@ pub const SECRET_FLAGS: &[&str] = &[
     "bearer-token",
     "rpc-token",
     "rpc-password",
+    "public-wallet-rpc-token",
     "stratum-token",
     "stratum-password",
     "ovk",

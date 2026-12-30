@@ -1144,12 +1144,17 @@ fn ingest_trusted_header_bytes(
 /// re-mines PoW and is idempotent once the in-memory window is at the host tip.
 fn hydrate_chain_from_host(shared: &Arc<Shared>) -> Result<usize, NetError> {
     let host = &shared.host;
-    let (genesis_id, best_id, best_height) = {
+    let (genesis_id, best_id, best_height, initial_locator) = {
         let chain = shared
             .chain
             .lock()
             .map_err(|_| NetError::Unsupported("header chain lock poisoned".into()))?;
-        (chain.genesis_id(), chain.best_tip().0, chain.best_height())
+        (
+            chain.genesis_id(),
+            chain.best_tip().0,
+            chain.best_height(),
+            chain.locator(),
+        )
     };
     // P2pNode::start hydrates once and NodeV1::start calls hydrate_from_host
     // again. Once a large chain has filled the window, replaying the evicted
@@ -1165,8 +1170,11 @@ fn hydrate_chain_from_host(shared: &Arc<Shared>) -> Result<usize, NetError> {
     let mut streamed_batches = 0usize;
     let mut inserted_total = 0usize;
     loop {
-        let batch =
-            host.canonical_headers_after_locator(&[cursor], MAX_HEADERS_PER_MESSAGE);
+        let batch = if streamed_batches == 0 {
+            host.canonical_headers_after_locator(&initial_locator, MAX_HEADERS_PER_MESSAGE)
+        } else {
+            host.canonical_headers_after_locator(&[cursor], MAX_HEADERS_PER_MESSAGE)
+        };
         if batch.is_empty() {
             break;
         }

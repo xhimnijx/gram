@@ -19,6 +19,9 @@ use serde_json::Value;
 use crate::args::Args;
 use crate::error::CliError;
 use crate::genesis::{chain_from_args, decode_digest_hex, decode_hash_hex};
+use crate::public_rpc::{
+    non_loopback_warning, PublicWalletRpcConfig, PublicWalletRpcHandle, PublicWalletRpcToken,
+};
 use crate::rpcclient::parse_rpc_addr;
 use crate::secret::read_secret;
 
@@ -131,6 +134,41 @@ fn token_from_args(args: &Args, prefix: &str) -> Result<Option<Arc<BearerToken>>
     }
 }
 
+fn public_token_from_args(
+    args: &Args,
+) -> Result<Option<Arc<PublicWalletRpcToken>>, CliError> {
+    if args.opt("public-wallet-rpc-token-file").is_some()
+        && args.flag("public-wallet-rpc-token-stdin")
+    {
+        return Err(CliError::usage(
+            "choose only one of --public-wallet-rpc-token-file or --public-wallet-rpc-token-stdin",
+        ));
+    }
+    // The public token is accepted only from a file or stdin. The
+    // `*-source`/`*-env` option names below are not registered in
+    // `ensure_known`, so they can never reach this call.
+    let bytes = read_secret(
+        args,
+        "public-wallet-rpc-token-source",
+        "public-wallet-rpc-token-file",
+        "public-wallet-rpc-token-env",
+        "public-wallet-rpc-token-stdin",
+        "public wallet RPC token",
+        None,
+    )?;
+    match bytes {
+        Some(bytes) => {
+            let token = PublicWalletRpcToken::from_bytes(bytes.as_slice()).map_err(|_| {
+                CliError::usage(
+                    "public wallet RPC token must be 32..=1024 bytes (from --public-wallet-rpc-token-file or --public-wallet-rpc-token-stdin)",
+                )
+            })?;
+            Ok(Some(Arc::new(token)))
+        }
+        None => Ok(None),
+    }
+}
+
 pub fn run(args: &Args) -> Result<i32, CliError> {
     args.ensure_known(&[
         "db",
@@ -145,6 +183,10 @@ pub fn run(args: &Args) -> Result<i32, CliError> {
         "rpc-token-file",
         "rpc-token-env",
         "rpc-token-stdin",
+        "public-wallet-rpc-bind",
+        "public-wallet-rpc-token-file",
+        "public-wallet-rpc-token-stdin",
+        "public-wallet-rpc-trust-forwarded-for",
         "allow-non-loopback-rpc",
         "stratum-bind",
         "stratum-payout",
@@ -190,7 +232,58 @@ pub fn run(args: &Args) -> Result<i32, CliError> {
     };
 
     let rpc_bind = parse_rpc_addr(args.opt("rpc-bind").unwrap_or("127.0.0.1:8545"))?;
-    let rpc_token = token_from_args(args, "rpc-token")?;
+    let public_bind = args
+        .opt("public-wallet-rpc-bind")
+        .map(parse_rpc_addr)
+        .transpose()?;
+    let public_token_file = args.opt("public-wallet-rpc-token-file").is_some();
+    let public_token_stdin = args.flag("public-wallet-rpc-token-stdin");
+    let public_trust_forwarded_for = args.flag("public-wallet-rpc-trust-forwarded-for");
+    if public_bind.is_none() {
+        if public_token_file || public_token_stdin {
+            return Err(CliError::usage(
+                "--public-wallet-rpc-token-file and --public-wallet-rpc-token-stdin require --public-wallet-rpc-bind",
+            ));
+        }
+        if public_trust_forwarded_for {
+            return Err(CliError::usage(
+                "--public-wallet-rpc-trust-forwarded-for requires --public-wallet-rpc-bind",
+            ));
+        }
+    }
+    if public_bind.is_some() && !rpc_bind.ip().is_loopback() {
+        return Err(CliError::usage(
+            "--public-wallet-rpc-bind requires --rpc-bind to be a loopback address (for example 127.0.0.1:8545)",
+        ));
+    }
+    let public_token = if public_bind.is_some() {
+        public_token_from_args(args)?
+    } else {
+        None
+    };
+    let mut rpc_token = token_from_args(args, "rpc-token")?;
+    if public_bind.is_some() && rpc_token.is_none() {
+        // The public gateway needs an authenticated admin RPC. If the operator
+        // did not configure an RPC token, generate one internally for this
+        // process and never print it.
+        let generated = BearerToken::generate()
+            .map_err(|_| CliError::runtime("cannot generate internal RPC bearer token"))?;
+        rpc_token = Some(Arc::new(generated));
+    }
+    let gateway_admin_token = if public_bind.is_some() {
+        Some(rpc_token.clone().ok_or_else(|| {
+            CliError::runtime("public wallet RPC requires an internal RPC bearer token")
+        })?)
+    } else {
+        None
+    };
+    if let (Some(public), Some(admin)) = (public_token.as_ref(), rpc_token.as_ref()) {
+        if public.matches_bearer(admin.as_ref()) {
+            return Err(CliError::usage(
+                "public wallet RPC token must be distinct from the internal RPC admin token",
+            ));
+        }
+    }
     let allow_non_loopback_rpc = args.flag("allow-non-loopback-rpc");
     let mut rpc = RpcConfig::default();
     rpc.bind_addr = rpc_bind;
@@ -305,6 +398,46 @@ pub fn run(args: &Args) -> Result<i32, CliError> {
     if let Some(addr) = node.local_p2p_addr() {
         println!("p2p: {addr}");
     }
+    let mut public_gateway: Option<PublicWalletRpcHandle> = match public_bind {
+        Some(bind_addr) => {
+            let admin_token = match gateway_admin_token {
+                Some(token) => token,
+                None => {
+                    let _ = node.shutdown();
+                    return Err(CliError::runtime(
+                        "public wallet RPC requires an internal RPC bearer token",
+                    ));
+                }
+            };
+            let backend_rpc = match node.local_rpc_addr() {
+                Some(addr) => addr,
+                None => {
+                    let _ = node.shutdown();
+                    return Err(CliError::runtime(
+                        "public wallet RPC requires a listening node RPC server",
+                    ));
+                }
+            };
+            let mut config = PublicWalletRpcConfig::new(bind_addr, backend_rpc, admin_token);
+            config.public_token = public_token;
+            config.trust_forwarded_for = public_trust_forwarded_for;
+            match PublicWalletRpcHandle::start(config) {
+                Ok(handle) => {
+                    let addr = handle.local_addr();
+                    println!("public wallet rpc: http://{addr}");
+                    if let Some(warning) = non_loopback_warning(addr) {
+                        eprintln!("{warning}");
+                    }
+                    Some(handle)
+                }
+                Err(error) => {
+                    let _ = node.shutdown();
+                    return Err(CliError::runtime(format!("public wallet rpc: {error}")));
+                }
+            }
+        }
+        None => None,
+    };
     println!("shutdown: Ctrl+C or SIGTERM");
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -312,6 +445,9 @@ pub fn run(args: &Args) -> Result<i32, CliError> {
     if let Err(error) = ctrlc::set_handler(move || {
         stop_flag.store(true, Ordering::SeqCst);
     }) {
+        if let Some(mut gateway) = public_gateway.take() {
+            gateway.shutdown();
+        }
         let _ = node.shutdown();
         return Err(CliError::runtime(format!(
             "cannot install signal handler: {error}"
@@ -321,6 +457,9 @@ pub fn run(args: &Args) -> Result<i32, CliError> {
         std::thread::sleep(Duration::from_millis(100));
     }
     println!("shutdown signal received; stopping node");
+    if let Some(mut gateway) = public_gateway.take() {
+        gateway.shutdown();
+    }
     node.shutdown()
         .map_err(|error| CliError::runtime(format!("node shutdown: {error}")))?;
     Ok(0)
@@ -335,6 +474,16 @@ fn print_help() {
     println!("  --rpc-token-file PATH            bearer token file (32..=1024 bytes);");
     println!("                                   alternatives: --rpc-token-source file:PATH|env:VAR|prompt|stdin,");
     println!("                                   --rpc-token-env VAR, --rpc-token-stdin");
+    println!("  --public-wallet-rpc-bind ADDR    opt-in read-only public wallet RPC gateway");
+    println!("                                   (requires loopback --rpc-bind; plain HTTP only)");
+    println!("  --public-wallet-rpc-token-file PATH | --public-wallet-rpc-token-stdin");
+    println!("                                   optional independent public bearer token (32..=1024 bytes)");
+    println!("  --public-wallet-rpc-trust-forwarded-for");
+    println!("                                   rate-limit by leftmost X-Forwarded-For (trusted proxy only)");
+    println!("                                   If no RPC token is configured, an internal admin token is");
+    println!("                                   generated automatically and never printed.");
+    println!("                                   Non-loopback public binds: plain HTTP; terminate TLS with");
+    println!("                                   Caddy/Nginx or use Cloudflare Tunnel/Tailscale.");
     println!("  --stratum-bind ADDR              enable Stratum; requires --stratum-payout JSON");
     println!("  --p2p-listen ADDR / --peer ADDR  enable P2P (genesis header derived from storage)");
     println!("  --prune archive|proofs:N|consensus:N");

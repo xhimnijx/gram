@@ -171,6 +171,8 @@ fn bool_stdin_flags_parse_for_node_tui_and_wallet() {
     let cases: &[(&[&str], &str)] = &[
         (&["node", "--rpc-token-stdin", "--help"], "node"),
         (&["node", "--stratum-token-stdin", "--help"], "node"),
+        (&["node", "--public-wallet-rpc-token-stdin", "--help"], "node"),
+        (&["node", "--public-wallet-rpc-trust-forwarded-for", "--help"], "node"),
         (&["tui", "--token-stdin", "--help"], "tui"),
         (&["wallet", "init", "--password-stdin", "--help"], "wallet"),
         (&["wallet", "init", "--passphrase-stdin", "--help"], "wallet"),
@@ -206,6 +208,7 @@ fn new_secret_value_flag_names_are_registered() {
         "rpc-password",
         "ovk",
         "dk",
+        "public-wallet-rpc-token",
     ] {
         assert!(
             gram_cli_v1::args::SECRET_FLAGS.contains(&name),

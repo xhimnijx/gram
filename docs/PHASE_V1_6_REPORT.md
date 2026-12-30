@@ -1,10 +1,11 @@
-# Phase V1-6 remediation report — Round 1 + Round 2 CPU-only verification ledger
+# Phase V1-6 remediation report — Round 1 + Round 2 ledger and final Round 3 sign-off
 
 **Branch:** `pool-v1`.
 **Round 1 audit snapshot:** `014924b9f9fdebcc9ec19686dd82e90829e6feb6` (Antigravity Round 1 report, 1 CRITICAL / 2 HIGH / 5 MEDIUM / 3 LOW).
 **Round 1 remediation code commit (B3 CI + chaos harness):** `e2a9bc28ab4fffe1b5ff174cf95e3a4d84c2a946`; its final ledger commit is `9e2449247af8f0f720b3b3fc36fb227a8645bcb6`.
 **Round 2 base:** `9e2449247af8f0f720b3b3fc36fb227a8645bcb6`. **Round 2 code commits:** `356820da8bad1e9879bb4b539f0c9626a75e8ff8` (five-finding remediation) and `914ca04790178219579f768987975409f35d4886` (audit-driven header-chain hardening). This report commit is on top of `914ca04790178219579f768987975409f35d4886`.
-**Status:** all 11 Round 1 findings and all 5 Round 2 findings are remediated. Final Round 2 VM gates are green: 47 `gram-net` tests, 6 default-feature `gram-storage` tests, the feature-gated competing-branch ASERT test, all 14 `v1_node` tests, the full 16-test `gram-node-v1` suite, and `./scripts/check_invariants.sh` exit 0. Native Windows cross-machine reproducibility hashes remain **pending host refresh on the final commit**; no `--verify-repro` was run inside QEMU, per the task instruction.
+**Round 3 sign-off:** Antigravity Round 3 verdict **GO** on `59d2f26781c2310224322a74cd0334fb66f49e11`: **11/11** Round 1 findings closed, **5/5** Round 2 findings closed, **13/13** red-team suite passing.
+**Status:** all 11 Round 1 findings and all 5 Round 2 findings are remediated and signed off. Final Round 2 VM gates were green: 47 `gram-net` tests, 6 default-feature `gram-storage` tests, the feature-gated competing-branch ASERT test, all 14 `v1_node` tests, the full 16-test `gram-node-v1` suite, and `./scripts/check_invariants.sh` exit 0. Native Windows bit-for-bit reproducibility was completed by the host on `59d2f267` with zero path leaks; hashes are recorded in section 7. `[R3-MEDIUM-1]` is closed in the Phase V1-7a commit containing this report update.
 
 All Round 1 edits were confined to `gram-cli-v1/**`, `.github/workflows/ci.yml`, `gram-node-v1/tests/chaos_soak.rs`, `docs/PHASE_V1_6_REPORT.md`, plus the authorized earlier V1-6 remediation changes in `gram-pow`, `gram-net`, `gram-storage`, `gram-node-v1`, `gram-miner`, `scripts/` and `Cargo.lock`. No frozen file was edited in B3.
 
@@ -100,7 +101,7 @@ Notes:
 
 ## 5. Reproducibility and residual host action
 
-- The native Windows reproducibility pass (`repro-a` / `repro-b` hashes and `SHA256SUMS`) **must be refreshed by the Windows host on the final Round 2 commit**. Earlier hashes were recorded against an older commit and are deliberately not claimed here.
+- The native Windows reproducibility pass (`repro-a` / `repro-b` hashes and `SHA256SUMS`) was completed by the host on `59d2f267`; final hashes and the zero-path-leak result are recorded in section 7.
 - `scripts/build_release.sh --verify-repro --locked` is wired into the CI `real-stark-e2e` job (`e2a9bc2`), but was not executed inside the VM or QEMU for this report.
 - The optional GPU miner backend remains an honest unimplemented stub deferred to Phase V1-6b; the CPU-only gate is complete (default builds exclude `wgpu`; `gpu_feature` passes and verifies the unimplemented-feature behavior).
 
@@ -129,3 +130,31 @@ All five Round 2 findings are fixed. The initial remediation was committed as `3
 7. `bash -n scripts/build_release.sh` -> exit 0. No `scripts/build_release.sh --verify-repro` was run in QEMU; native Windows host refresh remains pending for the final Round 2 commit. No `dist/` artifacts are claimed from QEMU.
 
 Round 2 frozen-hash scope: `356820da8bad1e9879bb4b539f0c9626a75e8ff8` updated only the four authorized entries (`gram-storage/src/lib.rs`, `gram-net/src/chain.rs`, `gram-net/src/node.rs`, `gram-node-v1/src/lib.rs`); `914ca04790178219579f768987975409f35d4886` updated only `gram-net/src/chain.rs` and `gram-net/src/node.rs` after hardening. All other 70 frozen entries remained byte-identical.
+
+---
+
+## 7. Final V1-6 sign-off, Windows reproducibility, and R3-MEDIUM-1 closure
+
+### Antigravity Round 3 verdict
+
+- **Verdict: GO** on Phase V1-6 commit `59d2f26781c2310224322a74cd0334fb66f49e11`.
+- Round 1: **11/11 closed**.
+- Round 2: **5/5 closed**.
+- Red-team suite: **13/13 passing**.
+
+### Native Windows reproducibility on `59d2f267`
+
+The Windows host performed the final native `x86_64-pc-windows-gnu` reproducible build and confirmed **zero path leaks** in the binaries.
+
+| Binary | SHA-256 (native Windows host, `59d2f267`) |
+| :--- | :--- |
+| `gram-miner.exe` | `B416DBBB045EEF183AFECA7CA3E1689DF41F65A41422165C2B8BEFA6EEDB889E` |
+| `gram-cli-v1.exe` | `10A82EF76FED1823C4C23B44697611422C6B786AC4DD7BFE3BA65A2D2BF58A3B` |
+
+No `--verify-repro` was executed inside QEMU; these are host-native results recorded on the final V1-6 commit.
+
+### `[R3-MEDIUM-1]` closure
+
+`[R3-MEDIUM-1]` is closed in the Phase V1-7a commit containing this update. `gram-net/src/node.rs` (`hydrate_chain_from_host`) now captures the in-memory chain's sparse locator at entry and uses that locator for the first bounded `canonical_headers_after_locator` request; only subsequent requests use the advanced cursor. If a local reorg has orphaned the old in-memory best on a saturated window, the first request matches the common canonical ancestor immediately instead of falling through to the full-chain `canonical_headers()` fallback and `StoreFull`.
+
+The focused regression `gram-net/tests/v17_r3_medium1_saturated_reorg.rs::saturated_window_reorg_hydrates_from_initial_locator_without_full_scan` exercises a saturated 250,000-header `P2pNode` window, replaces the host canonical branch with a heavier reorg off a retained common ancestor, and verifies clean hydration, the new best tip, zero full-chain `canonical_headers()` calls, and no `StoreFull`. The frozen manifest is updated only for `gram-net/src/node.rs`.

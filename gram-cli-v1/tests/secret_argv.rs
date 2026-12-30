@@ -26,6 +26,7 @@ fn secret_value_flags_are_rejected_for_every_command() {
         (&["wallet", "init", "--stratum-token"], secret),
         (&["wallet", "init", "--stratum-password"], secret),
         (&["wallet", "init", "--rpc-password"], secret),
+        (&["node", "--public-wallet-rpc-token"], secret),
         (&["wallet", "watch-init", "--ovk"], secret),
         (&["wallet", "watch-init", "--dk"], secret),
     ];

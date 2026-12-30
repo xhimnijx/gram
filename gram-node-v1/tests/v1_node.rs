@@ -142,6 +142,143 @@ fn call_ok(client: &mut RpcClient, method: &str, params: Value) -> Value {
         .unwrap_or_else(|error| panic!("{method} failed: {error}"))
 }
 
+/// Minimal recording NetHost used as an observer/attacker P2P peer in the
+/// compact-relay regression tests. It records every block body and compact
+/// reassembly event delivered by gram-net's real ML-KEM/AES P2P stack.
+#[derive(Default)]
+struct RelaySpyState {
+    blocks: std::collections::HashMap<[u8; 64], Vec<u8>>,
+    accepted_blocks: Vec<[u8; 64]>,
+    accepted_headers: Vec<[u8; 64]>,
+    compact_events: Vec<[u8; 64]>,
+}
+
+#[derive(Default)]
+struct RelaySpyHost {
+    state: std::sync::Mutex<RelaySpyState>,
+}
+
+impl RelaySpyHost {
+    fn state(&self) -> std::sync::MutexGuard<'_, RelaySpyState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn add_block(&self, raw: &[u8]) -> [u8; 64] {
+        let parts = gram_net::decode_block_v1(raw).expect("decode relay-spy block");
+        let id = parts.block_id;
+        self.state().blocks.insert(id, raw.to_vec());
+        id
+    }
+
+    fn reset_observations(&self) {
+        let mut state = self.state();
+        state.accepted_blocks.clear();
+        state.accepted_headers.clear();
+        state.compact_events.clear();
+    }
+
+    fn observation_count(&self) -> usize {
+        let state = self.state();
+        state.accepted_blocks.len() + state.accepted_headers.len() + state.compact_events.len()
+    }
+
+    fn has_accepted_block(&self, id: &[u8; 64]) -> bool {
+        self.state().accepted_blocks.contains(id)
+    }
+
+    fn has_compact_event(&self, id: &[u8; 64]) -> bool {
+        self.state().compact_events.contains(id)
+    }
+
+    fn compact_events(&self) -> Vec<[u8; 64]> {
+        self.state().compact_events.clone()
+    }
+}
+
+impl gram_net::NetHost for RelaySpyHost {
+    fn accept_header(&self, id: &[u8; 64], header: &[u8; 316]) -> Result<(), String> {
+        let decoded = Header::decode(header).map_err(|error| format!("header decode: {error}"))?;
+        if &decoded.block_id() != id {
+            return Err("header id does not match header bytes".into());
+        }
+        self.state().accepted_headers.push(*id);
+        Ok(())
+    }
+
+    fn accept_block(&self, block: &[u8]) -> Result<gram_net::BlockAcceptance, String> {
+        let parts = gram_net::decode_block_v1(block).map_err(|error| error.to_string())?;
+        let mut state = self.state();
+        state.accepted_blocks.push(parts.block_id);
+        state.blocks.insert(parts.block_id, block.to_vec());
+        // Observer never needs to claim Accepted or relay: recording the event
+        // is the assertion surface for "C received no relayed CompactBlock".
+        Ok(gram_net::BlockAcceptance::AlreadyKnown)
+    }
+
+    fn block_by_id(&self, id: &[u8; 64]) -> Option<Vec<u8>> {
+        self.state().blocks.get(id).cloned()
+    }
+
+    fn known_txids(&self) -> Vec<[u8; 64]> {
+        Vec::new()
+    }
+
+    fn transaction_by_id(&self, _txid: &[u8; 64]) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn accept_transaction(&self, _txid: &[u8; 64], _transaction: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn on_event(&self, event: &gram_net::NetEvent) {
+        if let gram_net::NetEvent::CompactBlockReassembled { block_id, .. } = event {
+            self.state().compact_events.push(*block_id);
+        }
+    }
+}
+
+fn wait_for_test(label: &str, timeout: std::time::Duration, mut condition: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if condition() {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("timed out waiting for {label}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn quiet_spy_and_reset(
+    host: &RelaySpyHost,
+    quiet: std::time::Duration,
+    max_wait: std::time::Duration,
+) {
+    // Drain any initial header/full-block sync traffic, then require a full
+    // quiet window with zero new observations and reset the counters. From that
+    // point only a relayed block/compact can produce an observer event.
+    let deadline = std::time::Instant::now() + max_wait;
+    loop {
+        host.reset_observations();
+        let start = std::time::Instant::now();
+        let mut saw_event = false;
+        while start.elapsed() < quiet && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if host.observation_count() != 0 {
+                saw_event = true;
+                break;
+            }
+        }
+        if !saw_event || std::time::Instant::now() >= deadline {
+            return;
+        }
+    }
+}
+
 #[test]
 fn nodev1_config_validation_and_non_strict_guard() {
     let temp = TempNode::new("config");
@@ -636,6 +773,402 @@ fn nodev1_two_nodes_exchange_coinbase_block_over_real_p2p_loopback() {
 
     node_a.shutdown().expect("shutdown node A");
     node_b.shutdown().expect("shutdown node B");
+}
+
+#[test]
+fn nodev1_already_known_compact_replay_relays_nothing_and_leaves_relay_fifo_usable() {
+    use gram_net::P2pConfig;
+    use std::time::Duration;
+
+    let temp_b = TempNode::new("ak-b");
+    let temp_source = TempNode::new("ak-source");
+    let g = test_chain_id(0x82);
+    let clock: Arc<dyn RpcClock> = Arc::new(ManualClock::new(1_900_000_000));
+
+    // X exists in victim B's storage BEFORE B starts: B has never relayed it,
+    // so B's bounded relayed_blocks FIFO is empty (and X is absent from it).
+    let (x_raw, x_id) = build_private_branch(&temp_source.path, g, 1, 0xA100)
+        .into_iter()
+        .next()
+        .expect("source block X");
+    let mut storage_b = open_skip_pow(&temp_b.path, g, PruneMode::Archive);
+    let body_x = gram_storage::BlockBody::decode(&x_raw).expect("decode preloaded X");
+    storage_b.connect_block(&body_x).expect("preload X into victim B");
+    let genesis = storage_b.genesis_header().expect("genesis header").encode();
+    assert_eq!(storage_b.tip().expect("victim tip").block_id, x_id);
+
+    let mut config_b = config_for(&temp_b.path, g);
+    let mut p2p_b = P2pConfig::new(g, genesis.clone());
+    p2p_b.listen = Some("127.1.0.1:0".parse().unwrap());
+    config_b.p2p = Some(p2p_b);
+    let mut node_b = NodeV1::from_storage(config_b, storage_b, clock).expect("node B");
+    node_b.start().expect("start node B");
+    let p2p_b_addr = node_b.local_p2p_addr().expect("node B P2P listener");
+    let mut client_b = RpcClient::new(node_b.local_rpc_addr().expect("node B RPC listener"));
+    assert_eq!(call_ok(&mut client_b, "getblockchaininfo", json!([]))["blocks"], 1);
+
+    // Observer C is a real gram-net P2P peer with a recording host (not a
+    // NodeV1 peer): it can see a wrongly relayed compact without changing the
+    // victim's storage or RPC state. It connects after B already knows X.
+    let host_c = Arc::new(RelaySpyHost::default());
+    let mut p2p_c = P2pConfig::new(g, genesis.clone());
+    p2p_c.listen = Some("127.2.0.1:0".parse().unwrap());
+    let net_clock: Arc<dyn gram_net::Clock> = Arc::new(gram_net::SystemClock);
+    let node_c = gram_net::P2pNode::start(p2p_c, net_clock.clone(), host_c.clone())
+        .expect("start observer C");
+    node_c.connect(p2p_b_addr).expect("observer C dials victim B");
+    wait_for_test(
+        "observer C and victim B peer connection",
+        Duration::from_secs(20),
+        || {
+            !node_c.peers().is_empty()
+                && call_ok(&mut client_b, "getpeerinfo", json!([]))
+                    .as_array()
+                    .map_or(false, |peers| !peers.is_empty())
+        },
+    );
+    // Let any initial header/full-block sync settle, then zero the counters:
+    // from here on ONLY a relayed compact can produce an observer event.
+    quiet_spy_and_reset(&host_c, Duration::from_millis(500), Duration::from_secs(8));
+
+    // Attacker/sender A is a raw gram-net peer that holds X and deliberately
+    // replays a compact announcement for it to B. The header is already known
+    // to B, so real NodeV1 admission must return AlreadyKnown.
+    let host_a = Arc::new(RelaySpyHost::default());
+    let _ = host_a.add_block(&x_raw);
+    let mut p2p_a = P2pConfig::new(g, genesis.clone());
+    p2p_a.listen = Some("127.3.0.1:0".parse().unwrap());
+    let node_a = gram_net::P2pNode::start(p2p_a, net_clock, host_a.clone())
+        .expect("start compact replay sender A");
+    node_a.connect(p2p_b_addr).expect("sender A dials victim B");
+    wait_for_test(
+        "fake sender and observer are both connected to victim B",
+        Duration::from_secs(20),
+        || {
+            !node_a.peers().is_empty()
+                && call_ok(&mut client_b, "getpeerinfo", json!([]))
+                    .as_array()
+                    .map_or(false, |peers| peers.len() >= 2)
+        },
+    );
+    let header_x = Header::decode(&x_raw[..316]).expect("decode X header");
+    let queued = node_a
+        .relay_compact_block(&x_raw, header_x.nonce)
+        .expect("queue compact replay of X");
+    assert!(queued >= 1, "sender must queue the replay compact to victim B");
+    std::thread::sleep(Duration::from_millis(1000));
+
+    // AlreadyKnown must produce ZERO relayed CompactBlock to C and must not
+    // consume/poison the victim's relay FIFO for future accepted blocks.
+    assert_eq!(
+        call_ok(&mut client_b, "getblockchaininfo", json!([]))["blocks"],
+        1,
+        "AlreadyKnown replay must not change victim tip"
+    );
+    assert!(
+        !host_c.has_compact_event(&x_id),
+        "observer C received a relayed CompactBlock for an AlreadyKnown replay of X"
+    );
+    assert!(
+        !host_c.has_accepted_block(&x_id),
+        "observer C received a block body/compact for an AlreadyKnown replay of X"
+    );
+
+    // A real fresh block Y submitted to B must still be compact-relayed to C:
+    // the replay did not poison the relay FIFO/dedup/worker path.
+    let template = call_ok(&mut client_b, "getblocktemplate", json!([[payout(0)]]));
+    let skeleton = gram_rpc::util::decode_hex(
+        template["block_skeleton_hex"]
+            .as_str()
+            .expect("template skeleton"),
+    )
+    .expect("decode template skeleton");
+    let y_raw = patch_block_skeleton(&skeleton, 3, None).expect("patch Y nonce");
+    let submitted = call_ok(
+        &mut client_b,
+        "submitblock",
+        json!([encode_hex(&y_raw)]),
+    );
+    assert_eq!(submitted["accepted"], true);
+    assert_eq!(submitted["status"], "connected");
+    assert_eq!(submitted["compact_relay"], true);
+    let y_id_vec = gram_rpc::util::decode_hex(
+        submitted["block_id"]
+            .as_str()
+            .expect("fresh block id"),
+    )
+    .expect("decode Y id");
+    let y_id: [u8; 64] = y_id_vec.try_into().expect("64-byte Y id");
+    wait_for_test(
+        "observer C receives the compact relay of fresh block Y",
+        Duration::from_secs(20),
+        || host_c.has_compact_event(&y_id),
+    );
+    assert!(!host_c.has_compact_event(&x_id));
+    assert!(!host_c.has_accepted_block(&x_id));
+    assert_eq!(
+        host_c.compact_events().first().copied(),
+        Some(y_id),
+        "the first relayed compact after the replay must be fresh Y, never X"
+    );
+
+    node_a.stop();
+    node_c.stop();
+    node_b.shutdown().expect("shutdown victim B");
+}
+
+#[test]
+fn nodev1_unknown_parent_compact_orphan_relays_nothing_and_leaves_relay_fifo_usable() {
+    use gram_net::P2pConfig;
+    use std::time::Duration;
+
+    let temp_b = TempNode::new("orphan-b");
+    let temp_source = TempNode::new("orphan-source");
+    let g = test_chain_id(0x84);
+    let clock: Arc<dyn RpcClock> = Arc::new(ManualClock::new(1_900_000_000));
+
+    // Block 2 of a private branch: parent block 1 is never given to B, so this
+    // compact is a structurally valid unknown-parent orphan (Queued), not a
+    // malformed/invalid block and not a ban candidate.
+    let (orphan_raw, orphan_id) = build_private_branch(&temp_source.path, g, 2, 0xB200)
+        .into_iter()
+        .nth(1)
+        .expect("orphan-parent block");
+
+    let storage_b = open_skip_pow(&temp_b.path, g, PruneMode::Archive);
+    let genesis = storage_b.genesis_header().expect("genesis header").encode();
+    let mut config_b = config_for(&temp_b.path, g);
+    let mut p2p_b = P2pConfig::new(g, genesis.clone());
+    p2p_b.listen = Some("127.0.0.1:0".parse().unwrap());
+    config_b.p2p = Some(p2p_b);
+    let mut node_b = NodeV1::from_storage(config_b, storage_b, clock).expect("node B");
+    node_b.start().expect("start node B");
+    let p2p_b_addr = node_b.local_p2p_addr().expect("node B P2P listener");
+    let mut client_b = RpcClient::new(node_b.local_rpc_addr().expect("node B RPC listener"));
+    assert_eq!(call_ok(&mut client_b, "getblockchaininfo", json!([]))["blocks"], 0);
+
+    let host_c = Arc::new(RelaySpyHost::default());
+    let mut p2p_c = P2pConfig::new(g, genesis.clone());
+    p2p_c.listen = Some("127.0.0.1:0".parse().unwrap());
+    let net_clock: Arc<dyn gram_net::Clock> = Arc::new(gram_net::SystemClock);
+    let node_c = gram_net::P2pNode::start(p2p_c, net_clock.clone(), host_c.clone())
+        .expect("start observer C");
+    node_c.connect(p2p_b_addr).expect("observer C dials victim B");
+    wait_for_test(
+        "observer C connected to empty victim B",
+        Duration::from_secs(20),
+        || {
+            !node_c.peers().is_empty()
+                && call_ok(&mut client_b, "getpeerinfo", json!([]))
+                    .as_array()
+                    .map_or(false, |peers| !peers.is_empty())
+        },
+    );
+    quiet_spy_and_reset(&host_c, Duration::from_millis(500), Duration::from_secs(8));
+
+    let host_a = Arc::new(RelaySpyHost::default());
+    let _ = host_a.add_block(&orphan_raw);
+    let mut p2p_a = P2pConfig::new(g, genesis.clone());
+    p2p_a.listen = Some("127.0.0.1:0".parse().unwrap());
+    let node_a = gram_net::P2pNode::start(p2p_a, net_clock, host_a.clone())
+        .expect("start compact orphan sender A");
+    node_a.connect(p2p_b_addr).expect("orphan sender A dials victim B");
+    wait_for_test(
+        "orphan sender and observer are both connected to victim B",
+        Duration::from_secs(20),
+        || {
+            !node_a.peers().is_empty()
+                && call_ok(&mut client_b, "getpeerinfo", json!([]))
+                    .as_array()
+                    .map_or(false, |peers| peers.len() >= 2)
+        },
+    );
+    let orphan_header = Header::decode(&orphan_raw[..316]).expect("decode orphan header");
+    let queued = node_a
+        .relay_compact_block(&orphan_raw, orphan_header.nonce)
+        .expect("queue unknown-parent compact");
+    assert!(queued >= 1, "sender must queue the orphan compact to victim B");
+
+    // Wait until B has actually processed the compact and stored the orphan.
+    // The orphan is addressable by hash but is NOT canonical (height remains 0).
+    wait_for_test(
+        "victim B stores the unknown-parent compact as an orphan",
+        Duration::from_secs(20),
+        || {
+            client_b
+                .call("getblock", json!([encode_hex(&orphan_id), 0]))
+                .is_ok()
+        },
+    );
+    assert_eq!(call_ok(&mut client_b, "getblockchaininfo", json!([]))["blocks"], 0);
+    assert!(
+        call_ok(&mut client_b, "getpeerinfo", json!([]))
+            .as_array()
+            .map_or(false, |peers| peers.len() >= 2),
+        "a valid unknown-parent compact orphan must not ban/disconnect its sender"
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !host_c.has_compact_event(&orphan_id),
+        "unknown-parent compact orphan produced a relayed CompactBlock to C"
+    );
+    assert!(
+        !host_c.has_accepted_block(&orphan_id),
+        "unknown-parent compact orphan produced a relayed block/compact body to C"
+    );
+
+    // The orphan must not poison relayed_blocks/FIFO: a fresh canonical block Y
+    // submitted to B still relays compactly to C, and the orphan remains silent.
+    let template = call_ok(&mut client_b, "getblocktemplate", json!([[payout(0)]]));
+    let skeleton = gram_rpc::util::decode_hex(
+        template["block_skeleton_hex"]
+            .as_str()
+            .expect("template skeleton"),
+    )
+    .expect("decode template skeleton");
+    let y_raw = patch_block_skeleton(&skeleton, 3, None).expect("patch Y nonce");
+    let submitted = call_ok(
+        &mut client_b,
+        "submitblock",
+        json!([encode_hex(&y_raw)]),
+    );
+    assert_eq!(submitted["accepted"], true);
+    assert_eq!(submitted["status"], "connected");
+    assert_eq!(submitted["compact_relay"], true);
+    let y_id_vec = gram_rpc::util::decode_hex(
+        submitted["block_id"]
+            .as_str()
+            .expect("fresh block id"),
+    )
+    .expect("decode Y id");
+    let y_id: [u8; 64] = y_id_vec.try_into().expect("64-byte Y id");
+    wait_for_test(
+        "observer C receives compact relay of fresh Y after orphan",
+        Duration::from_secs(20),
+        || host_c.has_compact_event(&y_id),
+    );
+    assert!(!host_c.has_compact_event(&orphan_id));
+    assert!(!host_c.has_accepted_block(&orphan_id));
+    assert_eq!(host_c.compact_events().first().copied(), Some(y_id));
+
+    node_a.stop();
+    node_c.stop();
+    node_b.shutdown().expect("shutdown victim B");
+}
+
+#[test]
+fn nodev1_two_hop_compact_relay_reaches_observer_and_converges_without_direct_sender_link() {
+    use gram_net::P2pConfig;
+    use std::time::Duration;
+
+    let temp_a = TempNode::new("hop-a");
+    let temp_b = TempNode::new("hop-b");
+    let temp_c = TempNode::new("hop-c");
+    let g = test_chain_id(0x85);
+    let clock: Arc<dyn RpcClock> = Arc::new(ManualClock::new(1_900_000_000));
+
+    // Line topology A - B - C only: B dials A, C dials B; C is never seeded
+    // with A and A is never seeded with C.
+    let storage_a = open_skip_pow(&temp_a.path, g, PruneMode::Archive);
+    let genesis = storage_a.genesis_header().expect("genesis header").encode();
+    let mut config_a = config_for(&temp_a.path, g);
+    let mut p2p_a = P2pConfig::new(g, genesis.clone());
+    p2p_a.listen = Some("127.0.0.1:0".parse().unwrap());
+    config_a.p2p = Some(p2p_a);
+    let mut node_a = NodeV1::from_storage(config_a, storage_a, clock.clone()).expect("node A");
+    node_a.start().expect("start node A");
+    let p2p_a_addr = node_a.local_p2p_addr().expect("node A P2P listener");
+
+    let storage_b = open_skip_pow(&temp_b.path, g, PruneMode::Archive);
+    let mut config_b = config_for(&temp_b.path, g);
+    let mut p2p_b = P2pConfig::new(g, genesis.clone());
+    p2p_b.listen = Some("127.0.0.1:0".parse().unwrap());
+    p2p_b.seeds = vec![p2p_a_addr];
+    config_b.p2p = Some(p2p_b);
+    let mut node_b = NodeV1::from_storage(config_b, storage_b, clock.clone()).expect("node B");
+    node_b.start().expect("start node B");
+    let p2p_b_addr = node_b.local_p2p_addr().expect("node B P2P listener");
+
+    let storage_c = open_skip_pow(&temp_c.path, g, PruneMode::Archive);
+    let mut config_c = config_for(&temp_c.path, g);
+    let mut p2p_c = P2pConfig::new(g, genesis);
+    p2p_c.listen = Some("127.0.0.1:0".parse().unwrap());
+    p2p_c.seeds = vec![p2p_b_addr];
+    config_c.p2p = Some(p2p_c);
+    let mut node_c = NodeV1::from_storage(config_c, storage_c, clock).expect("node C");
+    node_c.start().expect("start node C");
+
+    let mut client_a = RpcClient::new(node_a.local_rpc_addr().expect("node A RPC"));
+    let mut client_b = RpcClient::new(node_b.local_rpc_addr().expect("node B RPC"));
+    let mut client_c = RpcClient::new(node_c.local_rpc_addr().expect("node C RPC"));
+
+    wait_for_test(
+        "A-B-C line topology with exactly one A peer and one C peer",
+        Duration::from_secs(20),
+        || {
+            let peers_a = call_ok(&mut client_a, "getpeerinfo", json!([]));
+            let peers_b = call_ok(&mut client_b, "getpeerinfo", json!([]));
+            let peers_c = call_ok(&mut client_c, "getpeerinfo", json!([]));
+            peers_a.as_array().map_or(0, |peers| peers.len()) == 1
+                && peers_b.as_array().map_or(0, |peers| peers.len()) == 2
+                && peers_c.as_array().map_or(0, |peers| peers.len()) == 1
+        },
+    );
+
+    // A mines and submits the only new accepted block. The RPC path compact-
+    // relays to B; B must reassemble it and relay it from on_event to C, which
+    // has no direct route to A and therefore can only learn it via B.
+    let template = call_ok(&mut client_a, "getblocktemplate", json!([[payout(0)]]));
+    let skeleton = gram_rpc::util::decode_hex(
+        template["block_skeleton_hex"]
+            .as_str()
+            .expect("template skeleton"),
+    )
+    .expect("decode template skeleton");
+    let mined = patch_block_skeleton(&skeleton, 3, None).expect("patch block nonce");
+    let submitted = call_ok(
+        &mut client_a,
+        "submitblock",
+        json!([encode_hex(&mined)]),
+    );
+    assert_eq!(submitted["accepted"], true);
+    assert_eq!(submitted["status"], "connected");
+    assert_eq!(submitted["compact_relay"], true);
+    let block_id = submitted["block_id"].clone();
+
+    wait_for_test(
+        "B reassembles the compact and relays it two hops to C",
+        Duration::from_secs(20),
+        || {
+            let info_b = call_ok(&mut client_b, "getblockchaininfo", json!([]));
+            let info_c = call_ok(&mut client_c, "getblockchaininfo", json!([]));
+            info_b["blocks"] == 1
+                && info_c["blocks"] == 1
+                && info_b["tip"]["block_id"] == block_id
+                && info_c["tip"]["block_id"] == block_id
+        },
+    );
+    let info_a = call_ok(&mut client_a, "getblockchaininfo", json!([]));
+    let info_b = call_ok(&mut client_b, "getblockchaininfo", json!([]));
+    let info_c = call_ok(&mut client_c, "getblockchaininfo", json!([]));
+    assert_eq!(info_a["blocks"], 1);
+    assert_eq!(info_a["tip"]["block_id"], block_id);
+    assert_eq!(info_a["tip"], info_b["tip"]);
+    assert_eq!(info_b["tip"], info_c["tip"]);
+
+    // Still a pure line: no peer was added during propagation.
+    for (client, expected) in [
+        (&mut client_a, 1usize),
+        (&mut client_b, 2usize),
+        (&mut client_c, 1usize),
+    ] {
+        let peers = call_ok(&mut *client, "getpeerinfo", json!([]));
+        assert_eq!(peers.as_array().map_or(0, |peers| peers.len()), expected);
+    }
+
+    node_a.shutdown().expect("shutdown node A");
+    node_b.shutdown().expect("shutdown node B");
+    node_c.shutdown().expect("shutdown node C");
 }
 
 #[test]

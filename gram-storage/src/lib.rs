@@ -1064,12 +1064,21 @@ impl Storage {
                 ));
             }
         }
-        let parent_header = if body.header.height > 0 {
-            read_header(&txn, &body.header.parent_block_id)?.ok_or_else(|| StorageError::MissingBlock(body.header.parent_block_id))?
-        } else { body.header.clone() };
-        let meta = child_asert_meta(&txn, &body.header.parent_block_id, &parent_header, &body.header)?;
         tx_put(&txn, TABLE_HEADERS, &block_id, &body.header.encode())?;
-        write_asert_meta(&txn, &block_id, meta)?;
+        // Orphans may be stored before their parent exists. Their metadata is
+        // written later by the connect/reorg path when the parent chain is known.
+        let parent_header = if body.header.height > 0 {
+            read_header(&txn, &body.header.parent_block_id)?
+        } else { Some(body.header.clone()) };
+        if let Some(parent_header) = parent_header {
+            if let Some(parent_meta) = effective_asert_meta(&txn, &body.header.parent_block_id)? {
+                let era = if body.header.height == ASERT_ERA2_ANCHOR_HEIGHT {
+                    Some((parent_header.timestamp, body.header.target))
+                } else { parent_meta.1 };
+                let block1 = if body.header.height == 1 { body.header.timestamp } else { parent_meta.0 };
+                write_asert_meta(&txn, &block_id, (block1, era))?;
+            }
+        }
         tx_put(&txn, TABLE_BLOCKS, &block_id, &encoded)?;
         write_verified_proofs(&txn, body)?;
         txn.commit().map_err(db_error)?;

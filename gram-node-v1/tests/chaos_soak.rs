@@ -1,11 +1,28 @@
-//! Phase V1-6 chaos soak (release, real crypto, real network, real PoW).
+//! Phase V1-6 chaos soak (release, real crypto, real network, real miner PoW).
 //!
 //! Topology: two isolated groups during the partition: ArchiveA + ArchiveB and
 //! ProofsC + ConsensusD. All four are live NodeV1 instances over real
-//! ML-KEM-1024/AES-256-GCM gram-net (loopback). The canonical 0..=106 setup
-//! chain uses SkipPow test storage exactly like the V1-5 E2E (106*Argon2d on a
-//! 7.8 GiB VM would be impractical); every block mined after that uses real
-//! Argon2d CPU work and is connected through strict PoW checks.
+//! ML-KEM-1024/AES-256-GCM gram-net (loopback).
+//!
+//! Storage/PoW model (read carefully):
+//! * All four soak nodes open `gram-storage` with `ValidationMode::SkipPow`
+//!   (`NodeV1` `allow_test_storage = true`), exactly like the V1-5 E2E, so the
+//!   0..=106 setup chain can be built without 106 Argon2d searches on the small
+//!   VM. `SkipPow` disables only `gram-storage`'s header proof-of-work check:
+//!   real STARK proof verification (`RealProofV1Verifier`), coinbase/supply/
+//!   state rules and all other static/contextual checks remain active.
+//! * Blocks 107 and 108 are produced by the real `gram-miner` `SoloMiner` over
+//!   RPC. Its CPU workers compute real Argon2d tags and the engine
+//!   host-cross-checks every candidate against frozen `gram_pow`
+//!   (`crosscheck_failures == 0`).
+//! * Block 109 is produced by the real `gram-miner` `StratumMiner`.
+//!   `gram-rpc`'s `StratumServer` independently recomputes the Argon2d tag and
+//!   checks the submitted nonce against the share target (which equals the
+//!   network target in this soak, multiplier 1) and the network target before
+//!   accepting and connecting the block.
+//! * Because storage is `SkipPow`, the post-106 headers' PoW is enforced by
+//!   `gram-miner` and `StratumServer`; `gram-storage` does not re-check it on
+//!   connect. No block is accepted on a "local Argon2d fallback" path.
 //!
 //! Phases:
 //!  1. Feed canonical chain to both partitions; all four converge at height 106.
@@ -13,7 +30,8 @@
 //!     ArchiveB; ProofsC/ConsensusD stay on the old branch (partition).
 //!  3. Out-of-order orphan: submit 108 to ProofsC first (Orphan), then 107.
 //!     The R2 parent->child cascade must auto-connect stored 108 on C; D then
-//!     converges to the same fork tip.
+//!     converges to the same fork tip purely over P2P relay (no manual RPC
+//!     injection fallback).
 //!  4. Abrupt Proofs restart on the same storage and fixed P2P listener; it
 //!     reconnects to A/B/D and the whole graph heals.
 //!  5. Malicious raw P2P noise is sent to all four listeners.
@@ -23,11 +41,9 @@
 //!  7. Mine the final block 109 via real Stratum mining (CPU) on ArchiveA,
 //!     include the real spend, and require exact convergence of all four.
 //!  8. Restore the wallet again from Proofs at the final height; Consensus
-//!     explicitly refuses the pruned privacy-sync surface (ERR_PRUNED).
-//!
-//! Real gram-miner library integration is added once the concurrently built
-//! crate's API lands; the local Argon2d template/Stratum helpers below are the
-//! fallback and never bypass gram_pow checks.
+//!     explicitly refuses the pruned privacy-sync surface (ERR_PRUNED). Both
+//!     the sender (9000-atom change) and the recipient (90000-atom output) are
+//!     recovered by independent wallet scans/restores against ProofsC.
 
 #![allow(dead_code)]
 
@@ -369,22 +385,15 @@ fn four_node_chaos_soak_partition_orphan_restart_noise_real_pow_and_real_plonky3
     assert_eq!(first["accepted"], true, "first fork block rejected: {first}");
     wait_height(&mut proofs.client, 108, Duration::from_secs(60));
     assert_eq!(tip_id(&mut proofs.client), fork_tip, "C must cascade to stored 108");
-    // D should catch the fork via compact/header relay. If it has not after a
-    // short grace period, submit the two already-public fork bodies to D over
-    // RPC (chaos resilience, not a validity bypass).
+    // D must catch the fork naturally over P2P: NodeV1::cascade_stored_descendants
+    // relays each newly attached tip, so ConsensusD has to converge without any
+    // manual submitblock fallback.
     let d_started = Instant::now();
-    let mut explicit_d_fallback = false;
     while call_ok(&mut consensus.client, "getblockchaininfo", json!([]))["blocks"] != 108 {
         assert!(
             Instant::now() < d_started + Duration::from_secs(90),
-            "ConsensusD did not reach fork height 108"
+            "ConsensusD did not reach fork height 108 via natural P2P cascade relay"
         );
-        if !explicit_d_fallback && d_started.elapsed() > Duration::from_secs(15) {
-            eprintln!("ConsensusD lagging after cascade; submitting public fork bodies via RPC");
-            let _ = consensus.client.call("submitblock", json!([raw107]));
-            let _ = consensus.client.call("submitblock", json!([raw108]));
-            explicit_d_fallback = true;
-        }
         std::thread::sleep(Duration::from_millis(200));
     }
     assert_eq!(tip_id(&mut consensus.client), fork_tip);
@@ -508,10 +517,19 @@ fn four_node_chaos_soak_partition_orphan_restart_noise_real_pow_and_real_plonky3
     let spendable = wallet.spendable_notes();
     assert_eq!(spendable.len(), 1, "wallet note must remain spendable on fork");
     let note_commitment = spendable[0];
-    let recipient_keys = WalletKeys::from_seed(g, &[0xD1u8; 32], 0).expect("recipient keys");
+    // Mnemonic-derived recipient so the final phase can restore and scan the
+    // recipient wallet through the ordinary 25-word wallet path.
+    let recipient_entropy = [0xD1u8; 32];
+    let recipient_phrase =
+        mnemonic_from_entropy_25_v1(&recipient_entropy, 0).expect("recipient 25-word phrase");
+    let recipient_signer = ColdSignerV1::from_mnemonic_25_v1(&recipient_phrase, "", g, 0)
+        .expect("recipient cold signer");
+    let recipient_bundle = recipient_signer
+        .address_bundle_v1(0)
+        .expect("recipient address bundle");
     let outputs = [
         NormalOutputV1 {
-            recipient: recipient_keys.bundle(),
+            recipient: recipient_bundle,
             value: 90_000,
         },
         NormalOutputV1 {
@@ -604,6 +622,37 @@ fn four_node_chaos_soak_partition_orphan_restart_noise_real_pow_and_real_plonky3
     )
     .expect("wallet restore via Proofs stripped range at final 109");
     assert_eq!(wallet_final.tip_height(), Some(109));
+    // Recipient-side verification: independently restore the recipient wallet
+    // from the same ProofsC proof-free stripped chain and require its exact
+    // 90000-atom output. `confirmations = 1` makes the tip-height note
+    // spendable for this assertion.
+    let recipient_wallet = PowWallet::restore_from_mnemonic_blocks(
+        g,
+        &stripped109,
+        &recipient_phrase,
+        "",
+        0,
+        4,
+        None,
+        1,
+    )
+    .expect("recipient wallet restore via Proofs stripped range at final 109");
+    assert_eq!(recipient_wallet.tip_height(), Some(109));
+    let recipient_balances = recipient_wallet.balances();
+    assert_eq!(
+        recipient_balances.spendable, 90_000,
+        "recipient wallet must observe its 90000-atom output as spendable: {recipient_balances:?}"
+    );
+    assert_eq!(
+        recipient_balances.total, 90_000,
+        "recipient wallet must hold exactly the 90000-atom output: {recipient_balances:?}"
+    );
+    assert!(
+        recipient_wallet
+            .notes()
+            .any(|note| note.value == 90_000 && note.created_height == 109),
+        "recipient wallet must have scanned the 90000-atom note created at height 109"
+    );
     // Compiled CLI binary restore check: the node never receives wallet secrets via RPC.
     let cli = std::env::current_exe().expect("test exe").parent().expect("deps dir").parent().expect("release dir")
         .join(format!("gram-cli-v1{}", std::env::consts::EXE_SUFFIX));

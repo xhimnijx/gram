@@ -24,7 +24,9 @@ jobs:
     if: >-
       github.event_name == 'pull_request' ||
       (github.event_name == 'push' &&
-      (github.ref == 'refs/heads/pool-v1' || github.ref == 'refs/heads/main'))
+      (github.ref == 'refs/heads/pool-v1' || github.ref == 'refs/heads/main')) ||
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -105,6 +107,8 @@ jobs:
         run: cargo test -j 4 -p gram-rpc --release
       - name: gram-node-v1 real-proof E2E
         run: cargo test -j 4 -p gram-node-v1 --test e2e_real_proof --release -- --nocapture
+      - name: Build gram-cli-v1 release binary
+        run: cargo build --release -j 4 -p gram-cli-v1
       - name: gram-node-v1 chaos soak
         run: cargo test -j 4 -p gram-node-v1 --test chaos_soak --release -- --nocapture
       - name: gram-miner full release tests
@@ -112,4 +116,4 @@ jobs:
       - name: gram-cli-v1 full release tests
         run: cargo test -j 4 -p gram-cli-v1 --release
       - name: Reproducible release artifacts
-        run: ./scripts/build_release.sh --locked
+        run: ./scripts/build_release.sh --verify-repro --locked

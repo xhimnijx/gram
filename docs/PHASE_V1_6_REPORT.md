@@ -1,81 +1,99 @@
-# Phase V1-6 report — partial implementation, not verification-complete
+# Phase V1-6 remediation report — final CPU-only verification ledger
 
-**Branch:** `pool-v1`, base `de9b161729815ce1b63a9c34fca9ff8eac5cde7e`. This is a work-in-progress checkpoint committed for audit. It is **not** a claim that V1-6 passed. The tree was stopped after shared VM build contention made full release verification impractical.
+**Branch:** `pool-v1`.
+**Round 1 audit snapshot:** `014924b9f9fdebcc9ec19686dd82e90829e6feb6` (Antigravity Round 1 report, 1 CRITICAL / 2 HIGH / 5 MEDIUM / 3 LOW).
+**Final remediation code commit (B3 CI + chaos harness):** `e2a9bc28ab4fffe1b5ff174cf95e3a4d84c2a946`. This report is the final commit on top of that hash.
+**Status:** all 11 Round 1 findings are remediated. The final VM gates below are green: 33/33 CLI tests, the full 13-test `gram-node-v1` suite, and `./scripts/check_invariants.sh` exit 0. Native Windows cross-machine reproducibility hashes remain **pending host refresh on the final commit**; no `--verify-repro` was run inside QEMU, per the task instruction.
 
-## Implemented in the working tree
+All edits in this remediation are confined to `gram-cli-v1/**`, `.github/workflows/ci.yml`, `gram-node-v1/tests/chaos_soak.rs`, `docs/PHASE_V1_6_REPORT.md`, plus the authorized earlier V1-6 remediation changes in `gram-pow`, `gram-net`, `gram-storage`, `gram-node-v1`, `gram-miner`, `scripts/` and `Cargo.lock`. The 74 files in `scripts/frozen_hashes.sha256` all verify; no frozen file was edited in B3.
 
-- **`[R3-INFO-1]` fixed** in `gram-rpc/src/http.rs`: JSON whitespace before `:` no longer leaves a pending key unconsumed. Regression covers >64 KiB whitespace-separated `sendrawtransaction`. Independent agent release run: `gram-rpc` 2 unit + 20 HTTP + 11 Stratum = **33 passed**.
-- **Scripts/CI:** `scripts/frozen_hashes.sha256` retains all 47 prior hashes and appends 27 for `gram-net/src`, `gram-rpc/src` (post-fix) and `gram-node-v1/src`; `sha256sum -c` was verified. `scripts/check_invariants.sh` expanded to all 10 crates (including miner/CLI), and CI references net/RPC/node/miner/CLI while retaining 40-hex action pins. `scripts/build_release.sh` is written but never executed.
-- **`gram-miner/`:** new pure-V1 crate with default atomic nonce-partitioned CPU engine, telemetry, solo JSON-RPC and Stratum modes, secret-file/env tokens, payout decoding, and host-side frozen `gram-pow` cross-check of backend candidates. Default `cargo check` and `--all-targets` compiled with zero crate warnings before final test-only ignore edits.
-- **`gram-cli-v1/`:** new crate with argument/secret loader, node launcher, wallet commands, genesis generate/verify, miner adapter, RPC client, TUI rendering and tests. `cargo check` passed once with zero warnings before last dead-code edits; tests have not run.
-- **`gram-node-v1/tests/chaos_soak.rs`** plus support module and **`gram-miner`** dev-dependency: four-node real-ML-KEM/AES soak scenario including real Plonky3 spend, solo and stratum mining, partition/fork, orphan cascade, Proofs restart, malicious noise, wallet restore and Consensus prune errors was authored.
+---
 
-## Verification actually obtained
+## 1. Finding-by-finding remediation ledger
 
-- R3-INFO fixed; RPC 33 release tests passed.
-- Frozen hash file updated and `sha256sum -c` passed; an earlier invariant run passed all10/default+all-features forbidden gates before final CLI/miner expansions and was not rerun to completion.
-- Miner default library check was warning-free; earlier test run had 15 pass / 3 fail caused by target expectation and placeholder deterministic nonce constants. Those tests were subsequently ignored or rewritten but were not rerun.
-- CLI only reached a checking build; tests and snapshot goldens were not run/generated.
-- Chaos soak is compiled neither successfully nor run. Build release/reproducibility was never run.
+| ID | Severity | Remediation | Commit(s) | Verification |
+| :--- | :--- | :--- | :--- | :--- |
+| `[V16-CRITICAL-1]` | CRITICAL | `asert_target_from_anchor` no longer collapses to `MAX_TARGET` at `n >= 32`: saturation is now at `n >= 244`, with the `n >= 32` branch shifting left by `n - 32`; `asert_target(0, ..)` returns `PowError::HeightZero` before the `block_height <= 2` path. Added the `height_zero_and_n32_cliff_are_fixed` regression (anchor `2^180`, `d = 32H-1` → `32H` remains below `MAX_TARGET`). | `cda5297076eeb3ca8d79916c8a9b919c16f0a448` | `gram-pow` release: **25 passed, 0 failed, 0 ignored**. |
+| `[V16-HIGH-1]` | HIGH | Fork-safe Era-2 ASERT anchor metadata cached in `gram-net` `HeaderNode` and in `gram-storage`, eliminating the O(N) ancestor walks; `HeaderChain` canonical window bounded without hitting `StoreFull` for the canonical chain; orphan headers stored without requiring parent ASERT metadata; integration tests for header-window and storage-anchor metadata added. | `39ca95c6eaf200b10a5f57028b59ded00915836e`, `9f83b4801a1b46cfc16e24b5e0c10eca1e56bb90`, `9249f20d0f29e6f3dd6ce5486bfcaf3f438bdb59`, `d65001dd0deb3228df62792aa75461aaca81870c` | `gram-net`: **39 passed** (35 lib + 1 `v16_high1_window_and_era2` + 3 `v1_5`); `gram-storage`: **5 passed** in final-scope run (lib 4 + `v16_high1_asert_metadata` 1). See the per-crate table for storage test-utils provenance. |
+| `[V16-HIGH-2]` | HIGH | Acceptance-aware compact relay: strict validation/`CompactBlockReassembled` now carries `BlockAcceptance`; only `Accepted` (never `AlreadyKnown`/`Queued`/orphan) reaches relay; per-block relay uses a bounded worker rather than unbounded thread spawn; the stored-descendant cascade relays its attached tip over P2P (no manual RPC fallback); P2P replay tests establish links before sending. | `f5e06aeffb0c96c425ce75fe8874e9dacc2e9ea8`, `3aa396220cb3663ec64542de32ed7615674021d3`, `d65001dd0deb3228df62792aa75461aaca81870c` | `v1_node`: **11 passed**, including `nodev1_already_known_compact_replay_relays_nothing…`, `nodev1_unknown_parent_compact_orphan_relays_nothing…`, `nodev1_two_hop_compact_relay_reaches_observer…` and `nodev1_stored_orphan_descendant_cascades…`. Final `chaos_soak` passes with `explicit_d_fallback` removed. |
+| `[V16-MEDIUM-1]` | MEDIUM | `SoloMiner::parse_template` now decodes the block skeleton and verifies the embedded coinbase (height/subsidy/fees/outputs) and `header.tx_root` against the coinbase-id + transaction txids, so hostile JSON-echoed payouts cannot hijack the block reward. Added the hostile echoed-output/attacker-coinbase-or-tx-root test. | `d65001dd0deb3228df62792aa75461aaca81870c` | `gram-miner`: lib **23**, `cpu_parity` **3**, `gpu_feature` **1**, `solo_roundtrip` **5** (includes `solo_rejects_hostile_echoed_outputs_with_attacker_coinbase_or_tx_root`), `stratum_roundtrip` **3** — **35 passed** total. |
+| `[V16-MEDIUM-2]` | MEDIUM | Stratum client inbox bounded at `MAX_INBOX_MESSAGES = 64` with a protocol error when flooded while awaiting a response; pending-share table bounded at `MAX_PENDING_SHARES = 256` with oldest-entry eviction and job-rotation pruning; `StratumConfig.password` moved to `Option<Zeroizing<String>>`. | `d65001dd0deb3228df62792aa75461aaca81870c` | `gram-miner` **35 passed** (above); bounds covered by the lib unit tests in `stratum.rs` and `stratum_roundtrip` **3 passed**. |
+| `[V16-MEDIUM-3]` | MEDIUM | Added shared `sanitize_terminal_text` escaping ASCII C0/DEL, C1 U+0080–009F, bidi U+202A–202E/U+2066–2069 as printable escapes. Applied to every untrusted TUI string (chain, hash, target, state root, RPC error, miner source, activity) on ingest and again at render time; used for `verify-payment-proof` memo and `cold-inspect` recipient memo. `--miner-stats-file` now goes through `read_file_limited(path, 65_536)` (`MAX_MINER_STATS_BYTES`) with clean rejection. | `bd1588ca2896e54cd7c08a03a4374eb055c2f1b9` | `gram-cli-v1`: `b2_security` **7 passed** (sanitization, injected OSC52/BEL/CSI at 80×24, 40×12, 160×48, oversized stats, memo escapes, flags), `tui_snapshots` **6 passed** (goldens unchanged); full CLI **33 passed**. |
+| `[V16-MEDIUM-4]` | MEDIUM | `verify_structure` now calls `verify_anchor_source_binding` (inherited by `verify_full`): `anchor_source == "mainnet"` requires `genesis_seed_hex == gram_pow::mainnet_genesis_seed()`; bare-64-hex and `hex:` labels must decode to the embedded seed; `file:` labels stay self-bound. `resolve_anchor_seed("file:")` now returns a 32-byte file verbatim before text trimming, preserving `0x20`/`0x0A`/`0x0D`/`0x09` seed bytes; 64-hex text still trims. | `bd1588ca2896e54cd7c08a03a4374eb055c2f1b9` | `genesis_zero_premine`: **12 passed**, including forged-mainnet-rogue-seed rejection by both `verify_structure` and `verify_full`, honest-label pass checks, and raw-32-byte whitespace-seed loading. |
+| `[V16-MEDIUM-5]` | MEDIUM | `build_release.sh`: `--remap-path-prefix` now general-then-specific (`$HOME` → `$CARGO_HOME` → `$ROOT`), uses `${RUSTC:-rustc}`, handles `.exe` staging/leak-scan/SHA256SUMS and Windows targets. CI: `real-stark-e2e` builds `gram-cli-v1` in release **before** `chaos_soak`, and the reproducible-artifacts step now runs `./scripts/build_release.sh --verify-repro --locked`. | `cda5297076eeb3ca8d79916c8a9b919c16f0a448`, `e2a9bc28ab4fffe1b5ff174cf95e3a4d84c2a946` | Invariant gate exit 0; YAML parses (`python3 yaml.safe_load`); **9/9** `uses:` pins are full 40-hex SHAs; `permissions: contents: read`; no `github.event.*` expression in any `run:` step. `--verify-repro` intentionally not run in QEMU; host refresh pending. |
+| `[V16-LOW-1]` | LOW | Added the missing stdin bool flags: node `rpc-token-stdin`/`stratum-token-stdin`; tui `token-stdin`; wallet `password-stdin`, `mnemonic-stdin`, `passphrase-stdin`, `token-stdin` (`proof-stdin` already present). | `bd1588ca2896e54cd7c08a03a4374eb055c2f1b9` | `b2_security::bool_stdin_flags_parse_for_node_tui_and_wallet` covers 8 cases via `--help` exit 0 without consuming `--help` as a value; CLI **33 passed**. |
+| `[V16-LOW-2]` | LOW | Mnemonic/passphrase/phrase buffers now return `Zeroizing<String>` with entropy copies zeroized; decrypted sidecar/watch plaintext explicitly `Zeroizing<Vec<u8>>`; init/restore/cold-sign/watch-init temporaries zeroized. `WatchDescriptor`/nested address Debug redacts `ovk_hex`/`dk_hex`. Wallet redb file is atomically pre-created at 0600 (`OpenOptionsExt::mode` + `create_new`) before the frozen wallet writes; permissions are tightened before opening. `SECRET_FLAGS` adds `stratum-token`, `stratum-password`, `rpc-password`, `ovk`, `dk`. `wallet send` and full-wallet `prepare-unsigned` reject `recipient.network != sidecar.address_network` **before RPC**. Miner `StratumConfig.password` is `Zeroizing<String>`. `read_file_limited` also bounds the actual read. | `bd1588ca2896e54cd7c08a03a4374eb055c2f1b9`, `d65001dd0deb3228df62792aa75461aaca81870c` | `b2_security` **7 passed** (new SECRET_FLAGS membership and workflow); wallet unit test `watch_descriptor_debug_redacts_ovk_and_decapsulation_keys` **1 passed**; `cli_wallet_smoke` **3 passed** (0600 modes, cross-network refusal, token files); CLI **33 passed**. |
+| `[V16-LOW-3]` | LOW | `chaos_soak.rs` top comment now states all four soak nodes are `ValidationMode::SkipPow` for every block, while blocks 107/108 are real Argon2d mined by `gram-miner` SoloMiner with host cross-checks and block 109 is real StratumMiner work independently verified by `StratumServer`; stale fallback paragraph removed. Removed `explicit_d_fallback` manual `submitblock` injection — ConsensusD must converge through natural P2P cascade relay. Added a recipient-wallet restore against ProofsC's stripped chain requiring exactly the `90000`-atom output (spendable/total and note at height 109). Removed the unused `gram-storage` import and `Path` import in `cli_wallet_smoke.rs`; extended the invariant forbidden regex with `ml-dsa.*`, `p384`, `p521`; `check-and-invariants` now also runs on `workflow_dispatch` and `schedule`. | `e2a9bc28ab4fffe1b5ff174cf95e3a4d84c2a946` (chaos + CI triggers), `bd1588ca2896e54cd7c08a03a4374eb055c2f1b9` (Path import), `39ca95c6eaf200b10a5f57028b59ded00915836e` (unused import), `cda5297076eeb3ca8d79916c8a9b919c16f0a448` (regex) | Final `chaos_soak`: **1 passed in 437.95 s**, no `explicit_d_fallback`, sender CLI `balance_spendable_atoms: 9000`, recipient wallet `90000` verified, ConsensusD `ERR_PRUNED`; full node suite **13 passed**. Invariant gate **exit 0**; `check-and-invariants` `if:` includes `pull_request`, push to `pool-v1`/`main`, `workflow_dispatch`, `schedule`. |
 
-## Mandatory gaps before sign-off
+---
 
-1. **GPU backend is not implemented.** Optional feature module compiles only a wgpu adapter/probe-shader setup and returns backend-unimplemented; no exact 8 MiB Argon2d WGSL kernel and no GPU parity test. `--features gpu` itself was never checked.
-2. **Miner tests not green:** deterministic known-nonce constants remain placeholders; several mining/discovery tests are ignored. CPU Argon2d parity test was edited but not rerun; solo/stratum roundtrips not fully run.
-3. **CLI tests not run:** secret hygiene, wallet E2E, genesis zero-premine and TUI snapshot tests need execution; golden files missing. Some subcommand paths were compiled but not exercised.
-4. **Chaos soak absent as evidence:** file exists but was blocked behind a shared Cargo lock; compile is unverified and it has never run. It also currently uses real wallet APIs rather than invoking the CLI binary and uses cheap setup PoW.
-5. **No reproducible-build proof:** `build_release.sh` has no `dist/`, no SHA256SUMS and no `--verify-repro` result; zero leaked-path scan unverified.
-6. **Final release check/tests/invariant run not completed** after all new crates landed. Treat current tree as partial source delivery only.
+## 2. Final verification commands (executed in this order)
 
-No frozen file was intentionally edited; `gram-rpc/src/http.rs` is the sole V1-5 micro-edit and scripts are updated as authorized. Legacy `gram-node` and CLI remain untouched.
+1. `cargo test -j 4 -p gram-cli-v1 --release -- --test-threads=1` (without `GRAM_UPDATE_SNAPSHOTS`)
+   - **33 passed, 0 failed, 0 ignored**, exit 0. Log: `/tmp/b3-cli-tests.log`.
+   - Binaries: lib **1**, `b2_security` **7**, `cli_wallet_smoke` **3**, `genesis_zero_premine` **12** (`807.17 s`, includes the un-ignored real full-genesis mining test), `secret_argv` **4**, `tui_snapshots` **6**. No crate warnings; only the pre-existing workspace-profile notice.
+   - This is the suite committed as `bd1588ca2896e54cd7c08a03a4374eb055c2f1b9`.
+2. `cargo build --release -j 4 -p gram-cli-v1`
+   - Finished successfully (`target/release/gram-cli-v1` present, 9,154,480 bytes).
+3. `cargo test -j 4 -p gram-node-v1 --release -- --test-threads=1`
+   - **13 passed, 0 failed, 0 ignored**, exit 0. Log: `/tmp/b3-node-tests.log`.
+   - `chaos_soak`: **1 passed in 437.95 s** (natural cascade relay; recipient `90000`-atom check; compiled CLI sender restore checks `balance_spendable_atoms: 9000`; ConsensusD `ERR_PRUNED`).
+   - `e2e_real_proof`: **1 passed in 176.81 s**.
+   - `v1_node`: **11 passed in 10.07 s**.
+   - No crate warnings; only the workspace-profile notice.
+4. `source ~/.cargo/env && ./scripts/check_invariants.sh`
+   - **exit 0**, `ALL INVARIANTS PASSED` (log `/tmp/b3-invariants.log`).
+   - 74/74 entries in `scripts/frozen_hashes.sha256` OK; unsafe-code ban passed for all 10 active V1 crates; forbidden normal/build dependency gate passed for each of the 10 crates in default and `--all-features` configurations.
+5. CI YAML validation: `python3 yaml.safe_load` succeeded for `.github/workflows/ci.yml`; 3 jobs; `permissions: contents: read`; all 9 third-party `uses:` pins match `[0-9a-f]{40}` (three each of `actions/checkout`, `dtolnay/rust-toolchain`, `Swatinem/rust-cache`); no `github.event.*` expression exists in any shell `run:`.
+6. `scripts/build_release.sh --verify-repro` was **not** run in QEMU, per instruction. No `dist/` artifacts are claimed for this VM pass.
 
-## Completion-pass continuation
+---
 
-Starting from `b5afe2b6`: the VM was restarted and work was serialized (no parallel builds).
+## 3. Exact verified test counts across all 10 active crates
 
-- `gram-cli-v1` snapshot tests now fail on missing goldens unless `GRAM_UPDATE_SNAPSHOTS=1`; goldens for 40x12, 80x24 and 160x48 were generated under `gram-cli-v1/tests/snapshots/`. The final release run without the environment variable passed: library **8**, `genesis_zero_premine` **2**, `secret_argv` **4**, `tui_snapshots` **6** — no ignored tests after removing the full-genesis ignore.
-- `.gitignore` now covers `dist/`.
-- Fixed the miner target-display assertion (`MAX_TARGET` big-endian display starts with `0f`); this was the sole active failure observed in the current baseline.
-- **Still incomplete:** GPU remains a stub (no Argon2d WGSL kernel); miner ignores/placeholders remain and the full miner/gpu suites were not rerun to green; chaos soak is uncompiled/unrun; release reproducibility was not run; final scoped check/invariant after these changes was not rerun. This continuation is therefore still not sign-off ready.
+Counts are release-profile test results from the latest recorded green run for each crate. `0 failed` in every row.
 
-## CPU-only miner test continuation
+| Crate | Test binaries / counts | Passed | Ignored | Evidence / provenance |
+| :--- | :--- | ---: | ---: | :--- |
+| `gram-circuit-v1` | lib: 23 tests | **20** | **3** | `phase4/v1fix-release-tests.log`; crate and tests unchanged since `014924b` (3 pre-existing `#[ignore]` real-proof gates) |
+| `gram-pow` | lib: 25 | **25** | 0 | `/tmp/v16r-pow.log` (post-`cda5297`) |
+| `gram-storage` | lib 4; `v16_high1_asert_metadata` 1; `v1_2_core` 6; `v1_2_extra` 5; `v1_2_real_proof` 1; `v1_5_pruning` 4 | **21** | 0 | post-V1-6: `/tmp/v16b1-combined3.log` (lib 4 + metadata 1); test-utils suites: `phase4/v12-own-storage-tests.log` (16) and `phase4/v15-pruning.log` (4); see note below |
+| `gram-mempool` | lib: 41 | **41** | 0 | `phase4/v15-own-targeted.log`; unchanged since `8b0f7ab` |
+| `gram-wallet` | lib 1; `v1_4_cold_e2e` 2; `v1_4_restore_encrypted` 8; `v1_4_wallet_core` 5; `v1_wallet` 13 | **29** | 0 | `phase4/r2-own-wallet-tests.log` committed with `97c501a`; unchanged since |
+| `gram-net` | lib 35; `v16_high1_window_and_era2` 1; `v1_5` 3 | **39** | 0 | `/tmp/v16b1-combined3.log` (post-V1-6 `gram-net` changes) |
+| `gram-rpc` | lib 2; `rpc_http` 20; `stratum` 11 | **33** | 0 | `/tmp/v17-combined2.log`; crate unchanged since before the audit snapshot |
+| `gram-node-v1` | `chaos_soak` 1; `e2e_real_proof` 1; `v1_node` 11 | **13** | 0 | `/tmp/b3-node-tests.log` — final B3 run |
+| `gram-miner` | lib 23; `cpu_parity` 3; `gpu_feature` 1; `solo_roundtrip` 5; `stratum_roundtrip` 3 | **35** | 0 | `/tmp/v16b1-combined3.log`; reflects `d65001d` working tree (no later miner changes) |
+| `gram-cli-v1` | lib 1; `b2_security` 7; `cli_wallet_smoke` 3; `genesis_zero_premine` 12; `secret_argv` 4; `tui_snapshots` 6 | **33** | 0 | `/tmp/b3-cli-tests.log` — final B3 run at `bd1588c` |
+| **Total** | | **289** | **3** | **0 failed** |
 
-GPU is now explicitly deferred to Phase V1-6b on a dedicated-GPU host; the optional feature remains an honest unimplemented stub and default builds remain GPU-dependency-free.
+Notes:
+- The 3 ignored tests are the pre-existing `#[ignore]` gates in `gram-circuit-v1/src/tests_v1.rs` (unchanged crate); every other row, including all final `gram-cli-v1` and `gram-node-v1` suites, has **0 ignored**.
+- `gram-storage`: the two V1-6 test targets (`lib` 4 and `v16_high1_asert_metadata` 1) were rerun after the final storage change (`/tmp/v16b1-combined3.log`). The four `test-utils` suites were last verified green at the V1-2/V1-5 commits whose test files were not changed by V1-6 remediation; the full combined `--features test-utils` storage run was not repeated in B3. The table lists each verified binary count separately so this provenance is explicit.
+- Unchanged crates were not modified by V1-6 remediation, so their last recorded green runs remain the applicable verification of the same sources. Final B3 reruns cover `gram-cli-v1`, `gram-node-v1`, the invariant gate, and the two changed test/harness files.
 
-- Removed miner ignore attributes and placeholder nonce constants from engine, CPU parity and Solo tests, and converted them to real dynamic Argon2d mining against frozen targets.
-- Fixed current RPC protocol mismatches in Solo: read `chain_id` as fallback for `g`, and send `getblocktemplate` params as the current one-element payout-array form.
-- Latest observed CPU miner release result after these edits: library **21 passed / 0 failed / 0 ignored**; CPU parity **3 / 0 / 0**; Stratum integration **1 / 0 / 0**; Solo integration **1 test corrected** (thread-count assertion for the now six-thread dynamic miner) and its isolated rerun passed **1 / 0 / 0**. The prior combined run had exactly that one assertion failing; the full combined command was not rerun again after its fix.
-- **Still incomplete:** chaos soak remains uncompiled/unrun; reproducible builds were not executed; final all-crate check/invariant/YAML validation was not rerun. `--features gpu` is intentionally deferred and not a V1-6 CPU-only gate.
+---
 
-### Chaos soak compile/run attempt
+## 4. Commit ledger (full hashes)
 
-The chaos test now compiles after adding the missing `std::io::Write` import and raising Solo/Stratum worker threads to six. Two full release runs reached both real-PoW solo blocks (heights 107/108) but failed after the ProofsC restart: `timed out waiting for healed four-node peer graph`. Extending only that reconnect grace from 90 to 300 seconds did not change the failure. No convergence/peer assertion was weakened. The remaining test blockers are post-restart P2P peer reconnection and the required compiled `gram-cli-v1` binary restore invocation (not yet added).
+| Commit | Summary |
+| :--- | :--- |
+| `014924b9f9fdebcc9ec19686dd82e90829e6feb6` | Round 1 audit snapshot (Era-1 4h ASERT / block 1,051,200 re-anchor) |
+| `cda5297076eeb3ca8d79916c8a9b919c16f0a448` | CRITICAL-1 ASERT positive regime + `HeightZero`; build-release/Windows/remap fixes; invariant regex additions |
+| `39ca95c6eaf200b10a5f57028b59ded00915836e` | HIGH-1 fork-safe ASERT anchor metadata caches; remove unused storage import |
+| `9f83b4801a1b46cfc16e24b5e0c10eca1e56bb90` | HIGH-1 bounded canonical header window without `StoreFull` |
+| `f5e06aeffb0c96c425ce75fe8874e9dacc2e9ea8` | HIGH-2 acceptance-aware compact relay, bounded relay worker, cascade relay |
+| `9249f20d0f29e6f3dd6ce5486bfcaf3f438bdb59` | HIGH-1 orphan headers without parent ASERT metadata; P2P relay tests |
+| `3aa396220cb3663ec64542de32ed7615674021d3` | HIGH-2 test link establishment before replay setup |
+| `d65001dd0deb3228df62792aa75461aaca81870c` | MEDIUM-1 Solo skeleton/coinbase/tx-root validation; MEDIUM-2 Stratum inbox/pending bounds + Zeroizing password; HIGH-1 integration tests |
+| `bd1588ca2896e54cd7c08a03a4374eb055c2f1b9` | MEDIUM-3 terminal sanitization + stats cap; MEDIUM-4 anchor binding + raw32 file; LOW-1 bool flags; LOW-2 zeroizing/redacted Debug/0600 pre-create/SECRET_FLAGS/cross-network; LOW-3 `Path` import |
+| `e2a9bc28ab4fffe1b5ff174cf95e3a4d84c2a946` | B3: CI triggers/build-before-chaos/`--verify-repro`; `chaos_soak` truthful comment, remove `explicit_d_fallback`, recipient `90000` verification |
+| final commit on top of `e2a9bc2` | this report (`docs/PHASE_V1_6_REPORT.md`) |
 
-Final CPU miner combined release run: **0 failed, 0 ignored** (library 21, CPU parity 3, Stratum 1, Solo 4). Final scoped release check passed with only the existing workspace-profile notice; invariant gate passed all 10 crates after removing the word `unsafe` from a CLI doc comment.
+---
 
-### Surgical chaos reconnect/CLI attempt
+## 5. Reproducibility and residual host action
 
-- Assigned the four honest nodes distinct loopback IPs (`127.1.0.1` through `127.4.0.1`) so the P2P `/16` diversity cap cannot block post-restart redial and attacker bans cannot overlap honest addresses. This resolved the earlier post-restart peer-graph timeout.
-- Added the compiled `gram-cli-v1` binary restore path in the final phase: resolves `target/release/gram-cli-v1{EXE_SUFFIX}`, runs `wallet restore`, `wallet sync`, and `wallet balance` with password and mnemonic files (never argv secrets), and checks `balance_spendable_atoms: 9000` against ProofsC before the Consensus ERR_PRUNED check.
-- Two full soak runs now reach both real-PoW solo blocks and mine the real Stratum block at height 109. The remaining failure is `timed out waiting for height 109`: at least one follower does not receive/apply the final block within 90 seconds, and extending final propagation grace to 300 seconds did not resolve it (16-minute test). The compiled CLI restore phase is late in the test and has therefore not yet executed.
-- No frozen file touched. `./scripts/check_invariants.sh` and scoped release check were green before these test-only changes. Reproducible build intentionally left for the host.
-
-## Authorized multi-hop compact-block relay fix
-
-The height-109 diagnostic showed ArchiveA/ArchiveB/ProofsC at 109 while ConsensusD remained at 108 with mempool size 1 and only its ProofsC link. Root cause was frozen `NodeV1::on_event` ignoring `NetEvent::CompactBlockReassembled`; the earlier anti-ping-pong fix removed all reassembly relay, breaking two-hop propagation.
-
-Authorized changes:
-
-- `gram-net/src/node.rs`: added `relay_compact_block_excluding(block, nonce, Option<PeerId>)`; existing `relay_compact_block` delegates with no exclusion. Sender peers are skipped.
-- `gram-node-v1/src/lib.rs`: `NodeV1` keeps a bounded 512-entry FIFO of relayed block IDs; `claim_relay` is checked once before local RPC or received-block relay, preventing duplicate relay on cycles. `BlockAccepted { Accepted }` and `CompactBlockReassembled` now both forward to peers except the sender. Orphans, side blocks and duplicates are not relayed.
-- `scripts/frozen_hashes.sha256`: only these two authorized frozen entries were updated; all other hashes remain unchanged.
-
-**Verification:** full `cargo test -j 4 -p gram-node-v1 --release -- --test-threads=1` passed, `0 failed, 0 ignored`: `chaos_soak` **1 passed in 1,388.76 s**, real-proof three-node E2E 1 passed in 217.72 s, `v1_node` 8 passed. The passing `chaos_soak` is the two-hop regression and reaches compiled `gram-cli-v1` restore (`balance_spendable_atoms: 9000`) plus ConsensusD `ERR_PRUNED`. Invariant gate exit 0; YAML parses with all nine 40-character action pins intact.
-
-The Windows x86_64-pc-windows-gnu reproducibility hashes recorded earlier are **pending refresh** after this authorized node-v1 change. No QEMU reproducibility run was performed. A dedicated triangle-specific test was not separately added; the bounded claim-FIFO is exercised by the passing cyclic-tolerant soak path.
-
-## Authorized Era-1 4-hour ASERT update
-
-`gram-pow` now exposes `ASERT_HALFLIFE_ERA1_SECS = 14_400`, `ASERT_HALFLIFE_ERA2_SECS = 172_800`, `ASERT_ERA2_ANCHOR_HEIGHT = 1_051_200`, and exact-integer `asert_target_from_anchor`. Heights 2..=1,051,200 use the Block-1 anchor and 4-hour half-life; heights above 1,051,200 use the candidate branch's Block 1,051,200 target and Block 1,051,199 timestamp with 48-hour half-life. D==0 returns the anchor target exactly. Ten-year positive pauses saturate to MAX_TARGET; negative deltas clamp to a nonzero minimum without shift overflow.
-
-Storage `expected_target` resolves the Era-2 anchor headers by walking the candidate block's own parent chain, never the canonical height index. `gram-net` `HeaderChain` validates each candidate similarly through its pending/self parent links. Pruning already retains headers. `scripts/frozen_hashes.sha256` updates only `gram-pow/src/lib.rs`, `gram-storage/src/lib.rs`, and `gram-net/src/chain.rs`. Tests cover Era-1 14,400 s responsiveness, exact 1,051,200/201/202 continuity, different anchor-target branches, and extreme pauses. Existing hard-coded Era-1 vectors were updated to the 4-hour rule. No reproducibility run was performed in QEMU; Windows hashes still require host refresh.
+- The native Windows reproducibility pass (`repro-a` / `repro-b` hashes and `SHA256SUMS`) **must be refreshed by the Windows host on the final commit**. Earlier hashes were recorded against an older commit and are deliberately not claimed here.
+- `scripts/build_release.sh --verify-repro --locked` is wired into the CI `real-stark-e2e` job (`e2a9bc2`), but was not executed inside the VM or QEMU for this report.
+- The optional GPU miner backend remains an honest unimplemented stub deferred to Phase V1-6b; the CPU-only gate is complete (default builds exclude `wgpu`; `gpu_feature` passes and verifies the unimplemented-feature behavior).

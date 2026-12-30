@@ -46,20 +46,21 @@ if [[ "$JOBS" != "4" ]]; then
   JOBS=4
 fi
 
-PACKAGES=(-p gram-node-v1 -p gram-miner -p gram-cli-v1)
-BINARIES=(gram-node-v1 gram-miner gram-cli-v1)
+PACKAGES=(-p gram-miner -p gram-cli-v1)
+BINARIES=(gram-miner gram-cli-v1)
 
 # Use rustc's unit-separator encoding so paths containing spaces stay intact.
 # Strip symbols: unstripped symbol-table ordering differed between two builds.
 RUSTFLAG_ARGS=(
-  "--remap-path-prefix=$ROOT=/gram"
-  "--remap-path-prefix=$CARGO_HOME=/cargo"
   "--remap-path-prefix=$HOME=/home"
+  "--remap-path-prefix=$CARGO_HOME=/cargo"
+  "--remap-path-prefix=$ROOT=/gram"
   "-Cstrip=symbols"
 )
-HOST_TRIPLE="$("$CARGO_HOME/bin/rustc" -vV | awk '/^host:/ { print $2 }')"
+HOST_TRIPLE="$("${RUSTC:-rustc}" -vV | awk '/^host:/ { print $2 }')"
+EXE_EXT=""
 case "$HOST_TRIPLE" in
-  *windows*) RUSTFLAG_ARGS+=("-Clink-arg=-Wl,--no-insert-timestamp") ;;
+  *windows*|MINGW*|MSYS*) EXE_EXT=".exe"; RUSTFLAG_ARGS+=("-Clink-arg=-Wl,--no-insert-timestamp") ;;
 esac
 unset RUSTFLAGS
 IFS=$'\x1f'
@@ -78,12 +79,12 @@ stage_binaries() {
   local out_dir="$2"
   mkdir -p "$out_dir"
   for bin in "${BINARIES[@]}"; do
-    if [[ ! -f "$target_dir/release/$bin" ]]; then
+    if [[ ! -f "$target_dir/release/$bin$EXE_EXT" ]]; then
       echo "build_release.sh: missing built binary: $target_dir/release/$bin" >&2
       exit 1
     fi
-    cp -f "$target_dir/release/$bin" "$out_dir/$bin"
-    chmod 0755 "$out_dir/$bin"
+    cp -f "$target_dir/release/$bin$EXE_EXT" "$out_dir/$bin$EXE_EXT"
+    chmod 0755 "$out_dir/$bin$EXE_EXT"
   done
 }
 
@@ -91,7 +92,7 @@ byte_leak_scan() {
   local dir="$1"
   local leak=0
   for bin in "${BINARIES[@]}"; do
-    local file="$dir/$bin"
+    local file="$dir/$bin$EXE_EXT"
     for needle in "$ROOT" "$HOME" "$CARGO_HOME"; do
       [[ -n "$needle" ]] || continue
       if grep -a -F -q -- "$needle" "$file"; then
@@ -111,7 +112,7 @@ write_sha256sums() {
   (
     cd "$dir"
     rm -f SHA256SUMS
-    sha256sum "${BINARIES[@]}" | sort -k2 > SHA256SUMS
+    sha256sum "${BINARIES[@]/%/$EXE_EXT}" | sort -k2 > SHA256SUMS
   )
 }
 

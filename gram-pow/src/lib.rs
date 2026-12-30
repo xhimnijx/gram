@@ -508,6 +508,7 @@ pub fn asert_target(
     parent_timestamp: u64,
     block1_timestamp: u64,
 ) -> Result<U256Bytes, PowError> {
+    if block_height == 0 { return Err(PowError::HeightZero); }
     if block_height <= 2 { return Ok(MAX_TARGET); }
     // Era 1 anchors on Block 1 itself, so elapsed blocks after the anchor is h-2.
     asert_target_from_anchor(block_height, parent_timestamp, 2, block1_timestamp, &MAX_TARGET, ASERT_HALFLIFE_ERA1_SECS)
@@ -548,13 +549,15 @@ pub fn asert_target_from_anchor(
     let p = numerator >> 96u32;
     let anchor_big = big(anchor_target);
     let max = big(&MAX_TARGET);
-    let candidate = if n >= 32 {
+    let candidate = if n >= 244 {
         max.clone()
+    } else if n >= 32 {
+        (anchor_big * p) << u32::try_from(n - 32).map_err(|_| PowError::InvalidBlock1Timestamp)?
     } else if n >= 0 {
         (anchor_big * p) >> u32::try_from(32 - n).map_err(|_| PowError::InvalidBlock1Timestamp)?
     } else {
         let shift = u32::try_from(-n).map_err(|_| PowError::InvalidBlock1Timestamp)?;
-        (anchor_big * p) / (BigUint::from(1u8) << (32u32 + shift))
+        (anchor_big * p) >> (32u32 + shift)
     };
     let candidate = candidate.min(max).max(BigUint::from(1u8));
     Ok(bytes32(candidate))
@@ -2303,6 +2306,21 @@ mod era_asert_tests {
         let t=10_000_000u64;
         assert_ne!(at(101,t+120,100,t,&a,ASERT_HALFLIFE_ERA1_SECS), at(101,t+120,100,t,&b,ASERT_HALFLIFE_ERA1_SECS));
     }
+    #[test]
+    fn height_zero_and_n32_cliff_are_fixed() {
+        assert_eq!(asert_target(0, 0, 0), Err(PowError::HeightZero));
+        let anchor=bytes32(BigUint::from(1u8) << 180u32);
+        let t=10_000_000u64;
+        let d31=32u64*172_800-1;
+        let d32=32u64*172_800;
+        let before=at(101,t+120+d31,100,t,&anchor,ASERT_HALFLIFE_ERA2_SECS);
+        let after=at(101,t+120+d32,100,t,&anchor,ASERT_HALFLIFE_ERA2_SECS);
+        assert!(big(&after) > big(&before));
+        assert!(big(&after) < big(&MAX_TARGET));
+        let far=at(101,t+120+64*172_800,100,t,&anchor,ASERT_HALFLIFE_ERA2_SECS);
+        assert_eq!(far, MAX_TARGET);
+    }
+
     #[test]
     fn extreme_pause_and_negative_delta_saturate_cleanly() {
         let base=half_max(); let t=10_000_000u64;

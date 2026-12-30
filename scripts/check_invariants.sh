@@ -70,7 +70,7 @@ for crate in "${crate_packages[@]}"; do
     cargo tree -p "$crate" -e normal,build $features --prefix none |
       awk '
         BEGIN {
-          bad = "^(risc0.*|libcrux-ml-dsa.*|pqcrypto.*|rsa|k256|p256|ed25519.*|curve25519.*|x25519.*|secp256.*|ecdsa.*|elliptic.*|groth16|ark-.*|halo2.*|openssl.*|ring|rustls.*|tokio-rustls.*|reqwest.*|hyper-tls.*|native-tls.*|schannel.*|security-framework.*)$"
+          bad = "^(risc0.*|libcrux-ml-dsa.*|ml-dsa.*|pqcrypto.*|rsa|k256|p256|p384|p521|ed25519.*|curve25519.*|x25519.*|secp256.*|ecdsa.*|elliptic.*|groth16|ark-.*|halo2.*|openssl.*|ring|rustls.*|tokio-rustls.*|reqwest.*|hyper-tls.*|native-tls.*|schannel.*|security-framework.*)$"
         }
         $1 ~ bad { print "FORBIDDEN CRATE: " $0; failed=1 }
         END { exit failed }

@@ -6,7 +6,7 @@
 //! used by `--once`, `--snapshot WxH` and the snapshot tests.
 
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ratatui::backend::TestBackend;
@@ -20,6 +20,35 @@ use serde_json::Value;
 use crate::args::Args;
 use crate::error::CliError;
 use crate::rpcclient;
+use crate::secret::read_file_limited;
+
+/// Upper bound for the optional miner statistics JSON file. Anything larger
+/// is rejected without being read into memory.
+pub const MAX_MINER_STATS_BYTES: usize = 65_536;
+
+/// Neutralise terminal control sequences and bidirectional text overrides in
+/// untrusted strings before they are displayed. ASCII controls (including
+/// ESC/BEL/CSI/OSC introducers, newlines and DEL), C1 controls U+0080..U+009F
+/// and the Unicode bidi controls U+202A..U+202E / U+2066..U+2069 are rendered
+/// as printable `\xNN` / `\u{NNNN}` escapes. The result contains no character
+/// that can start or steer a terminal escape sequence.
+pub fn sanitize_terminal_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        let code = character as u32;
+        if code < 0x20 || code == 0x7f {
+            out.push_str(&format!("\\x{code:02x}"));
+        } else if (0x80..=0x9f).contains(&code)
+            || (0x202a..=0x202e).contains(&code)
+            || (0x2066..=0x2069).contains(&code)
+        {
+            out.push_str(&format!("\\u{{{code:04x}}}"));
+        } else {
+            out.push(character);
+        }
+    }
+    out
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChainSnapshot {
@@ -77,7 +106,7 @@ impl DashboardSnapshot {
     }
 
     pub fn push_activity(&mut self, entry: impl Into<String>) {
-        let text = entry.into();
+        let text = sanitize_terminal_text(&entry.into());
         if self.activity.last().map(String::as_str) != Some(text.as_str()) {
             self.activity.push(text);
         }
@@ -88,7 +117,7 @@ impl DashboardSnapshot {
     }
 
     fn error(&mut self, message: impl Into<String>) {
-        let text = message.into();
+        let text = sanitize_terminal_text(&message.into());
         self.rpc_error = Some(text.clone());
         self.push_activity(format!("error: {text}"));
     }
@@ -123,6 +152,21 @@ fn parse_miner_stats(text: &str) -> Option<MinerSnapshot> {
     })
 }
 
+/// Read and parse the optional miner statistics JSON file with a hard 64 KiB
+/// cap. Oversized or malformed files return a clean error and are never
+/// partially fed to the dashboard.
+pub fn load_miner_stats(path: &Path) -> Result<MinerSnapshot, CliError> {
+    let bytes = read_file_limited(path, MAX_MINER_STATS_BYTES)
+        .map_err(|error| CliError::runtime(format!("miner stats: {}", error.message)))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| CliError::runtime("miner stats file is not valid UTF-8"))?;
+    parse_miner_stats(&text).ok_or_else(|| {
+        CliError::runtime(
+            "miner stats file is not valid JSON with a non-negative numeric hashrate_hps",
+        )
+    })
+}
+
 /// Refresh `snapshot` from local RPC (and an optional miner statistics file).
 /// Errors are recorded inside the snapshot so the dashboard stays live.
 pub fn refresh_snapshot(
@@ -135,15 +179,15 @@ pub fn refresh_snapshot(
             snapshot.chain.chain = info
                 .get("chain")
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+                .map(sanitize_terminal_text)
+                .unwrap_or_default();
             snapshot.chain.height = info.get("blocks").and_then(Value::as_u64).unwrap_or(0);
             snapshot.chain.headers = info.get("headers").and_then(Value::as_u64).unwrap_or(0);
             snapshot.chain.best_block_hash = info
                 .get("best_block_hash")
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+                .map(sanitize_terminal_text)
+                .unwrap_or_default();
             snapshot.chain.timestamp = info
                 .get("tip")
                 .and_then(|tip| tip.get("timestamp"))
@@ -152,13 +196,13 @@ pub fn refresh_snapshot(
             snapshot.chain.target = info
                 .get("target")
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+                .map(sanitize_terminal_text)
+                .unwrap_or_default();
             snapshot.chain.state_root = info
                 .get("state_root")
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+                .map(sanitize_terminal_text)
+                .unwrap_or_default();
             snapshot.rpc_error = None;
         }
         Err(error) => snapshot.error(error.message),
@@ -189,17 +233,19 @@ pub fn refresh_snapshot(
         Err(error) => snapshot.error(error.message),
     }
     if let Some(path) = miner_stats_path {
-        match std::fs::read_to_string(path) {
-            Ok(text) => match parse_miner_stats(&text) {
-                Some(miner) => snapshot.miner = miner,
-                None => {
-                    snapshot.miner.configured = false;
-                    snapshot.miner.source = format!("unreadable miner stats '{}'", path.display());
-                }
-            },
-            Err(_) => {
-                snapshot.miner.configured = false;
-                snapshot.miner.source = format!("no miner stats at '{}'", path.display());
+        match load_miner_stats(path) {
+            Ok(miner) => snapshot.miner = miner,
+            Err(error) => {
+                let message = format!(
+                    "miner stats rejected: {}",
+                    sanitize_terminal_text(&error.message)
+                );
+                snapshot.miner = MinerSnapshot {
+                    configured: false,
+                    source: message.clone(),
+                    ..MinerSnapshot::default()
+                };
+                snapshot.push_activity(format!("error: {message}"));
             }
         }
     }
@@ -258,19 +304,25 @@ fn panel(title: &str, color: Color, lines: Vec<Line<'static>>) -> Paragraph<'sta
 fn chain_lines(snapshot: &DashboardSnapshot, compact: bool) -> (Vec<Line<'static>>, String) {
     let chain = &snapshot.chain;
     let sync = snapshot.sync_percent();
+    // Sanitize again at render time: callers can construct a DashboardSnapshot
+    // directly, bypassing refresh_snapshot/push_activity.
+    let chain_name = sanitize_terminal_text(&chain.chain);
+    let best_hash = sanitize_terminal_text(&chain.best_block_hash);
+    let target = sanitize_terminal_text(&chain.target);
+    let state_root = sanitize_terminal_text(&chain.state_root);
     let compact_line = format!(
         "height {} | sync {}% | tip {}",
         chain.height,
         sync,
-        short_hash(&chain.best_block_hash, 8)
+        short_hash(&best_hash, 8)
     );
     let lines = vec![
         Line::from(vec![
             Span::styled("chain ", Style::default().fg(Color::DarkGray)),
-            Span::raw(if chain.chain.is_empty() {
+            Span::raw(if chain_name.is_empty() {
                 "-".to_string()
             } else {
-                chain.chain.clone()
+                chain_name.clone()
             }),
             Span::raw("  height "),
             Span::styled(chain.height.to_string(), Style::default().fg(Color::Cyan)),
@@ -281,17 +333,17 @@ fn chain_lines(snapshot: &DashboardSnapshot, compact: bool) -> (Vec<Line<'static
         ]),
         Line::from(format!(
             "tip {}  time {}",
-            if chain.best_block_hash.is_empty() {
+            if best_hash.is_empty() {
                 "-"
             } else {
-                chain.best_block_hash.as_str()
+                best_hash.as_str()
             },
             chain.timestamp
         )),
         Line::from(format!(
             "target {}  state {}",
-            short_hash(&chain.target, if compact { 8 } else { 20 }),
-            short_hash(&chain.state_root, if compact { 8 } else { 20 })
+            short_hash(&target, if compact { 8 } else { 20 }),
+            short_hash(&state_root, if compact { 8 } else { 20 })
         )),
     ];
     (lines, compact_line)
@@ -326,6 +378,7 @@ fn network_lines(snapshot: &DashboardSnapshot) -> (Vec<Line<'static>>, String) {
 
 fn miner_lines(snapshot: &DashboardSnapshot) -> (Vec<Line<'static>>, String) {
     let miner = &snapshot.miner;
+    let source = sanitize_terminal_text(&miner.source);
     let compact_line = if miner.configured {
         format!(
             "{} | shares {} ok / {} rej | blocks {}",
@@ -348,7 +401,7 @@ fn miner_lines(snapshot: &DashboardSnapshot) -> (Vec<Line<'static>>, String) {
                 Span::raw(format!(
                     "  threads {}  source {}",
                     miner.threads,
-                    if miner.source.is_empty() { "-" } else { miner.source.as_str() }
+                    if source.is_empty() { "-" } else { source.as_str() }
                 )),
             ]),
             Line::from(format!(
@@ -359,10 +412,10 @@ fn miner_lines(snapshot: &DashboardSnapshot) -> (Vec<Line<'static>>, String) {
     } else {
         vec![
             Line::from("hashrate 0 H/s  shares 0/0  blocks 0"),
-            Line::from(if miner.source.is_empty() {
+            Line::from(if source.is_empty() {
                 "no miner stats source configured (use --miner-stats-file)".to_string()
             } else {
-                miner.source.clone()
+                source.clone()
             }),
         ]
     };
@@ -370,9 +423,15 @@ fn miner_lines(snapshot: &DashboardSnapshot) -> (Vec<Line<'static>>, String) {
 }
 
 fn activity_lines(snapshot: &DashboardSnapshot) -> (Vec<Line<'static>>, String) {
-    let mut entries: Vec<String> = snapshot.activity.iter().rev().cloned().collect();
+    // Defensive sanitization at render time (activity can be set directly).
+    let mut entries: Vec<String> = snapshot
+        .activity
+        .iter()
+        .rev()
+        .map(|entry| sanitize_terminal_text(entry))
+        .collect();
     if let Some(error) = &snapshot.rpc_error {
-        entries.insert(0, format!("RPC error: {error}"));
+        entries.insert(0, format!("RPC error: {}", sanitize_terminal_text(error)));
     }
     let compact_line = entries
         .first()

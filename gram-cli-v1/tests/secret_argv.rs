@@ -23,6 +23,11 @@ fn secret_value_flags_are_rejected_for_every_command() {
         (&["genesis", "generate", "--sk"], secret),
         (&["token", "check", "--token"], secret),
         (&["tui", "--bearer-token"], secret),
+        (&["wallet", "init", "--stratum-token"], secret),
+        (&["wallet", "init", "--stratum-password"], secret),
+        (&["wallet", "init", "--rpc-password"], secret),
+        (&["wallet", "watch-init", "--ovk"], secret),
+        (&["wallet", "watch-init", "--dk"], secret),
     ];
     for (prefix, value) in cases {
         let mut args = prefix.to_vec();

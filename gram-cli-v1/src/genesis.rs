@@ -77,26 +77,28 @@ pub fn resolve_anchor_seed(anchor_source: &str) -> Result<[u8; 32], CliError> {
     if let Some(path) = anchor_source.strip_prefix("file:") {
         let bytes = read_file_limited(Path::new(path), 4096)
             .map_err(|error| CliError::usage(format!("anchor source: {error}")))?;
-        let trimmed: Vec<u8> = bytes
-            .iter()
-            .copied()
-            .take_while(|byte| !byte.is_ascii_whitespace())
-            .collect();
-        if trimmed.len() == 64 {
-            let decoded = hex::decode(&trimmed)
-                .map_err(|_| CliError::usage("anchor file is neither 64 hex characters nor 32 raw bytes"))?;
+        // Raw 32-byte seed files are loaded verbatim FIRST: whitespace bytes
+        // (0x20, 0x0A, ...) inside a raw seed are seed material, not text
+        // separators. Only files that are not exactly 32 bytes are treated as
+        // trimmed hexadecimal text.
+        if bytes.len() == 32 {
             let mut seed = [0u8; 32];
-            seed.copy_from_slice(&decoded);
+            seed.copy_from_slice(&bytes);
             return Ok(seed);
         }
-        if trimmed.len() == 32 {
-            let mut seed = [0u8; 32];
-            seed.copy_from_slice(&trimmed);
-            return Ok(seed);
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| CliError::usage("anchor file is neither 64 hex characters nor 32 raw bytes"))?
+            .trim();
+        let decoded = hex::decode(text)
+            .map_err(|_| CliError::usage("anchor file is neither 64 hex characters nor 32 raw bytes"))?;
+        if decoded.len() != 32 {
+            return Err(CliError::usage(
+                "anchor file is neither 64 hex characters nor 32 raw bytes",
+            ));
         }
-        return Err(CliError::usage(
-            "anchor file is neither 64 hex characters nor 32 raw bytes",
-        ));
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&decoded);
+        return Ok(seed);
     }
     let text = anchor_source.strip_prefix("hex:").unwrap_or(anchor_source);
     if text.len() == 64 {
@@ -331,6 +333,38 @@ fn fixed<const N: usize>(name: &str, value: &str) -> Result<[u8; N], CliError> {
     Ok(out)
 }
 
+/// Bind the human-readable `anchor_source` label to the embedded seed. The
+/// embedded `genesis_seed_hex` already determines the chain id, so without
+/// this check an attacker could claim `mainnet` (or any anchor label) while
+/// substituting a rogue seed. `file:` anchors are not re-read at verification
+/// time; their seed is still fixed by the embedded canonical chain id.
+fn verify_anchor_source_binding(anchor_source: &str, seed: &[u8; 32]) -> Result<(), CliError> {
+    if anchor_source == "mainnet" {
+        if *seed != gram_pow::mainnet_genesis_seed() {
+            return Err(bad(
+                "anchor_source 'mainnet' requires genesis_seed_hex to equal gram_pow::mainnet_genesis_seed()",
+            ));
+        }
+        return Ok(());
+    }
+    if anchor_source.starts_with("file:") {
+        return Ok(());
+    }
+    let text = anchor_source.strip_prefix("hex:").unwrap_or(anchor_source);
+    if text.len() == 64 {
+        let decoded = hex::decode(text).map_err(|_| bad("anchor_source is not a valid 64-hex seed"))?;
+        if decoded.len() != 32 || decoded.as_slice() != seed.as_slice() {
+            return Err(bad(
+                "anchor_source seed does not equal the embedded genesis_seed_hex",
+            ));
+        }
+        return Ok(());
+    }
+    Err(bad(
+        "anchor_source must be 'mainnet', a 64-hex seed, hex:<64 hex>, or file:<path>",
+    ))
+}
+
 /// Fast structural verification: every canonical field, the premine rules,
 /// the header shape, the block id and the sha256 commitment are checked. PoW
 /// is checked once for the stated nonce; determinism of the *least* nonce is
@@ -365,6 +399,11 @@ pub fn verify_structure(artifact: &GenesisArtifact) -> Result<(), CliError> {
     if config.g_pool1_hex != hex::encode(expected_g_bytes) {
         return Err(bad("g_pool1 does not equal hash_pool_v1(chain_id)"));
     }
+    // The advertised anchor label must agree with the embedded seed. This is
+    // checked after the chain-id/g_pool1 binding so a rogue embedded seed is
+    // caught as a chain-id mismatch first, and a consistent rogue seed that
+    // merely claims `mainnet` is caught here.
+    verify_anchor_source_binding(&config.anchor_source, &seed)?;
     // Fair launch: no premine, no allocations, no coinbase outputs.
     if !config.premine.is_empty() || config.premine_atoms != 0 {
         return Err(bad(

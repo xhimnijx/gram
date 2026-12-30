@@ -274,6 +274,34 @@ pub fn write_file_0600(path: &Path, bytes: &[u8], force: bool) -> Result<(), Cli
     Ok(())
 }
 
+/// Atomically create an empty file whose Unix mode is 0600 from the very
+/// creation syscall (`O_CREAT|O_EXCL` + mode 0600 via `OpenOptionsExt::mode`).
+/// Used to pre-create the redb wallet file before the frozen wallet opens it,
+/// so no group/world-readable window exists while it is written. Fails if the
+/// path already exists (including a dangling symlink).
+pub fn create_private_file(path: &Path) -> Result<(), CliError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            CliError::runtime(format!(
+                "refusing to overwrite existing file '{}' (pass --force to replace)",
+                path.display()
+            ))
+        } else {
+            CliError::runtime(format!("cannot create '{}': {error}", path.display()))
+        }
+    })?;
+    file.sync_all()
+        .map_err(|error| CliError::runtime(format!("cannot sync '{}': {error}", path.display())))?;
+    Ok(())
+}
+
 pub fn set_private_permissions(path: &Path) -> Result<(), CliError> {
     #[cfg(unix)]
     {
@@ -325,9 +353,22 @@ pub fn read_file_limited(path: &Path, limit: usize) -> Result<Vec<u8>, CliError>
             path.display()
         )));
     }
-    std::fs::read(path).map_err(|error| {
-        CliError::runtime(format!("cannot read '{}': {error}", path.display()))
-    })
+    // Re-check during the read as well: a file that grows between stat and
+    // read must not exceed the limit. Take one extra byte so an oversized
+    // stream is detected even when the metadata lied.
+    let file = std::fs::File::open(path)
+        .map_err(|error| CliError::runtime(format!("cannot read '{}': {error}", path.display())))?;
+    let mut buffer = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut buffer)
+        .map_err(|error| CliError::runtime(format!("cannot read '{}': {error}", path.display())))?;
+    if buffer.len() > limit {
+        return Err(CliError::runtime(format!(
+            "file '{}' is larger than the {limit} byte limit",
+            path.display()
+        )));
+    }
+    Ok(buffer)
 }
 
 /// Read stdin fully up to `limit` bytes (public artifact input).

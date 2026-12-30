@@ -17,9 +17,8 @@ fn seed() -> [u8; 32] {
 
 /// Build the deterministic non-PoW parts of an artifact so tests can reach the
 /// zero-premine / mismatch checks without running thousands of Argon2d calls.
-fn base_artifact() -> GenesisArtifact {
-    let seed = seed();
-    let chain_id = gram_pow::derive_chain_id(NETWORK, TIMESTAMP, &seed).unwrap();
+fn artifact_for(seed: [u8; 32], network: &str, anchor_source: &str) -> GenesisArtifact {
+    let chain_id = gram_pow::derive_chain_id(network, TIMESTAMP, &seed).unwrap();
     let g_pool1 = gram_pow::hash_pool_v1(&chain_id);
     let g_pool1_bytes = gram_pow::encode_digest_v1(&g_pool1).unwrap();
     let state_root = gram_storage::empty_state_root(&chain_id);
@@ -40,9 +39,9 @@ fn base_artifact() -> GenesisArtifact {
     let config = GenesisConfig {
         format: GENESIS_CONFIG_FORMAT.into(),
         version: 1,
-        network: NETWORK.into(),
+        network: network.into(),
         timestamp: TIMESTAMP,
-        anchor_source: "hex:unit-test-anchor".into(),
+        anchor_source: anchor_source.into(),
         genesis_seed_hex: hex::encode(seed),
         chain_id_hex: hex::encode(chain_id),
         g_pool1_hex: hex::encode(g_pool1_bytes),
@@ -80,6 +79,12 @@ fn base_artifact() -> GenesisArtifact {
     };
     artifact.sha256 = commitment_sha256(&artifact).unwrap();
     artifact
+}
+
+fn base_artifact() -> GenesisArtifact {
+    let seed = seed();
+    let anchor_source = format!("hex:{}", hex::encode(seed));
+    artifact_for(seed, NETWORK, &anchor_source)
 }
 
 fn expect_structure_error(artifact: &GenesisArtifact, needle: &str) {
@@ -256,4 +261,101 @@ fn full_generate_is_deterministic_and_verifies() {
     let mut tampered = first.clone();
     tampered.config.network = "tampered".into();
     assert!(verify_structure(&tampered).is_err());
+}
+
+fn assert_not_anchor_binding_error(result: Result<(), gram_cli_v1::error::CliError>) {
+    if let Err(error) = result {
+        assert!(
+            !error.message.contains("anchor_source") && !error.message.contains("mainnet_genesis_seed"),
+            "honest anchor label was rejected by the anchor binding: {}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn forged_mainnet_anchor_with_rogue_seed_is_rejected_by_structure_and_full() {
+    // A fully chain-id-consistent artifact whose embedded seed is rogue, but
+    // whose anchor_source claims `mainnet` on a gram-mainnet network name.
+    let rogue = [0x77u8; 32];
+    let forged = artifact_for(rogue, "gram-mainnet-v0", "mainnet");
+    let structure = verify_structure(&forged).expect_err("forged mainnet anchor must fail structure");
+    assert!(
+        structure.message.contains("anchor_source") || structure.message.contains("mainnet_genesis_seed"),
+        "unexpected structure error: {}",
+        structure.message
+    );
+    let full = verify_full(&forged).expect_err("forged mainnet anchor must fail verify_full");
+    assert!(
+        full.message.contains("anchor_source") || full.message.contains("mainnet_genesis_seed"),
+        "unexpected full error: {}",
+        full.message
+    );
+
+    // A 64-hex anchor label must decode to exactly the embedded seed.
+    let forged_hex = artifact_for(seed(), NETWORK, &hex::encode(rogue));
+    let error = verify_structure(&forged_hex).expect_err("hex anchor mismatch must fail");
+    assert!(error.message.contains("anchor_source"), "{}", error.message);
+
+    let forged_hex_prefixed = artifact_for(seed(), NETWORK, &format!("hex:{}", hex::encode(rogue)));
+    let error = verify_structure(&forged_hex_prefixed).expect_err("hex: anchor mismatch must fail");
+    assert!(error.message.contains("anchor_source"), "{}", error.message);
+}
+
+#[test]
+fn honest_mainnet_bare_hex_and_hex_anchor_labels_pass_the_binding_check() {
+    let mainnet = artifact_for(
+        gram_pow::mainnet_genesis_seed(),
+        "gram-mainnet-v0",
+        "mainnet",
+    );
+    assert_not_anchor_binding_error(verify_structure(&mainnet));
+
+    let bare = artifact_for(seed(), NETWORK, &hex::encode(seed()));
+    assert_not_anchor_binding_error(verify_structure(&bare));
+
+    let hex_prefixed = artifact_for(seed(), NETWORK, &format!("hex:{}", hex::encode(seed())));
+    assert_not_anchor_binding_error(verify_structure(&hex_prefixed));
+
+    let base = base_artifact();
+    assert_not_anchor_binding_error(verify_structure(&base));
+
+    // A file anchor is accepted without re-reading the file at verify time.
+    let file_label = artifact_for(seed(), NETWORK, "file:/nonexistent/anchor.seed");
+    assert_not_anchor_binding_error(verify_structure(&file_label));
+}
+
+#[test]
+fn raw32_anchor_file_with_whitespace_bytes_is_loaded_intact() {
+    let directory = std::env::temp_dir().join(format!(
+        "gram-cli-v1-anchor-raw32-test-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut raw = [0xabu8; 32];
+    raw[0] = 0x20; // space
+    raw[1] = 0x0a; // newline
+    raw[2] = 0x0d; // carriage return
+    raw[3] = 0x09; // tab
+    raw[10] = 0x20;
+    raw[31] = 0x0a;
+    let raw_path = directory.join("raw32.seed");
+    std::fs::write(&raw_path, raw).unwrap();
+    let resolved = gram_cli_v1::genesis::resolve_anchor_seed(&format!("file:{}", raw_path.display()))
+        .expect("raw 32-byte anchor file must load");
+    assert_eq!(resolved, raw, "whitespace bytes in a raw 32-byte seed must survive");
+
+    // Hex text files still work, with surrounding whitespace trimmed.
+    let hex_path = directory.join("hex.seed");
+    std::fs::write(&hex_path, format!("  {}\n", hex::encode(seed()))).unwrap();
+    let resolved = gram_cli_v1::genesis::resolve_anchor_seed(&format!("file:{}", hex_path.display()))
+        .expect("hex anchor file must load");
+    assert_eq!(resolved, seed());
+
+    // A 33-byte file is neither raw32 nor 64-hex text.
+    let bad_path = directory.join("bad.seed");
+    std::fs::write(&bad_path, [0x61u8; 33]).unwrap();
+    assert!(gram_cli_v1::genesis::resolve_anchor_seed(&format!("file:{}", bad_path.display())).is_err());
+
+    let _ = std::fs::remove_dir_all(&directory);
 }

@@ -43,6 +43,7 @@ use crate::secret::{
     random_array, read_file_limited, read_secret, set_private_permissions, write_file_0600,
     write_json_0600,
 };
+use crate::tui::sanitize_terminal_text;
 
 const SIDECAR_FORMAT: &str = "gram-cli-v1-wallet-keys/1";
 const WATCH_FORMAT: &str = "gram-cli-v1-watch-view/1";
@@ -113,7 +114,7 @@ fn read_wallet_password(args: &Args) -> Result<Zeroizing<Vec<u8>>, CliError> {
     crate::secret::SecretSource::Prompt.read("wallet password")
 }
 
-fn read_optional_passphrase(args: &Args) -> Result<String, CliError> {
+fn read_optional_passphrase(args: &Args) -> Result<Zeroizing<String>, CliError> {
     let value = read_secret(
         args,
         "passphrase-source",
@@ -125,12 +126,13 @@ fn read_optional_passphrase(args: &Args) -> Result<String, CliError> {
     )?;
     match value {
         Some(bytes) => String::from_utf8(bytes.to_vec())
+            .map(Zeroizing::new)
             .map_err(|_| CliError::runtime("mnemonic passphrase must be valid UTF-8")),
-        None => Ok(String::new()),
+        None => Ok(Zeroizing::new(String::new())),
     }
 }
 
-fn read_mnemonic(args: &Args) -> Result<String, CliError> {
+fn read_mnemonic(args: &Args) -> Result<Zeroizing<String>, CliError> {
     let bytes = read_secret(
         args,
         "mnemonic-source",
@@ -143,7 +145,7 @@ fn read_mnemonic(args: &Args) -> Result<String, CliError> {
     .ok_or_else(|| CliError::usage("missing mnemonic source"))?;
     let text = String::from_utf8(bytes.to_vec())
         .map_err(|_| CliError::runtime("mnemonic must be valid UTF-8"))?;
-    Ok(text.trim().to_string())
+    Ok(Zeroizing::new(text.trim().to_string()))
 }
 
 fn network_id_from_name(name: &str) -> Result<NetworkId, CliError> {
@@ -163,21 +165,29 @@ fn decode_hash(text: &str) -> Result<[u8; 64], CliError> {
 
 /// Convert a 24- or 25-word phrase to the equivalent 25-word phrase with the
 /// birthday week embedded. The master key is unchanged.
-fn canonical_25_word(phrase: &str, birthday_height: Option<u64>) -> Result<String, CliError> {
+fn canonical_25_word(
+    phrase: &str,
+    birthday_height: Option<u64>,
+) -> Result<Zeroizing<String>, CliError> {
     match phrase.split_whitespace().count() {
         25 => {
-            parse_mnemonic_25_v1(phrase)
+            let mut parsed = parse_mnemonic_25_v1(phrase)
                 .map_err(|error| CliError::runtime(format!("invalid mnemonic: {error}")))?;
-            Ok(phrase.split_whitespace().collect::<Vec<_>>().join(" "))
+            let normalized = Zeroizing::new(phrase.split_whitespace().collect::<Vec<_>>().join(" "));
+            parsed.entropy.zeroize();
+            Ok(normalized)
         }
         24 => {
             let height = birthday_height.ok_or_else(|| {
                 CliError::usage("a 24-word mnemonic requires an explicit --birthday HEIGHT")
             })?;
-            let parsed = parse_mnemonic_24_v1(phrase, height)
+            let mut parsed = parse_mnemonic_24_v1(phrase, height)
                 .map_err(|error| CliError::runtime(format!("invalid mnemonic: {error}")))?;
-            mnemonic_from_entropy_25_v1(&parsed.entropy, parsed.birthday_week)
-                .map_err(|error| CliError::runtime(format!("invalid mnemonic: {error}")))
+            let result = mnemonic_from_entropy_25_v1(&parsed.entropy, parsed.birthday_week)
+                .map(Zeroizing::new)
+                .map_err(|error| CliError::runtime(format!("invalid mnemonic: {error}")));
+            parsed.entropy.zeroize();
+            result
         }
         count => Err(CliError::usage(format!(
             "mnemonic must have 24 or 25 words, got {count}"
@@ -226,7 +236,7 @@ fn load_sidecar(path: &Path, password: &[u8]) -> Result<WalletSidecar, CliError>
             path.display()
         ))
     })?;
-    let plaintext = open_encrypted_snapshot_v1(password, &bytes).map_err(|_| {
+    let plaintext: Zeroizing<Vec<u8>> = open_encrypted_snapshot_v1(password, &bytes).map_err(|_| {
         CliError::runtime("wallet password is wrong or the encrypted key/bundle file is corrupt")
     })?;
     let sidecar: WalletSidecar = serde_json::from_slice(&plaintext)
@@ -276,6 +286,8 @@ fn open_wallet(args: &Args, password: &[u8]) -> Result<OpenedWallet, CliError> {
         sidecar.account,
         sidecar.gap.max(1),
     )?;
+    // Tighten an existing wallet file to 0600 before opening it.
+    set_private_permissions(&wallet_path)?;
     let wallet = PowWallet::open_encrypted_with_confirmations(
         &wallet_path,
         password,
@@ -619,7 +631,7 @@ fn bundle_input_from_witness(
 // Watch-only descriptor and local commitment tree
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WatchAddressJson {
     idx: u32,
@@ -628,7 +640,18 @@ struct WatchAddressJson {
     dk_hex: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+impl std::fmt::Debug for WatchAddressJson {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WatchAddressJson")
+            .field("idx", &self.idx)
+            .field("pk_hex", &self.pk_hex)
+            .field("ek_hex", &self.ek_hex)
+            .field("dk_hex", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WatchDescriptor {
     format: String,
@@ -641,6 +664,25 @@ struct WatchDescriptor {
     account: u32,
     gap: u32,
     addresses: Vec<WatchAddressJson>,
+}
+
+/// Manual redacted Debug: the outgoing-view key and every ML-KEM
+/// decapsulation key are secret viewing material and must never be formatted.
+impl std::fmt::Debug for WatchDescriptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WatchDescriptor")
+            .field("format", &self.format)
+            .field("version", &self.version)
+            .field("g_chain_hex", &self.g_chain_hex)
+            .field("g_pool1_hex", &self.g_pool1_hex)
+            .field("ovk_hex", &"<redacted>")
+            .field("birthday_week", &self.birthday_week)
+            .field("birthday_height", &self.birthday_height)
+            .field("account", &self.account)
+            .field("gap", &self.gap)
+            .field("addresses", &self.addresses)
+            .finish()
+    }
 }
 
 impl Drop for WatchDescriptor {
@@ -734,7 +776,7 @@ fn save_watch_descriptor(
 
 fn load_watch_descriptor(path: &Path, password: &[u8]) -> Result<WatchDescriptor, CliError> {
     let bytes = read_file_limited(path, MAX_SECRET_FILE)?;
-    let plaintext = open_encrypted_snapshot_v1(password, &bytes)
+    let plaintext: Zeroizing<Vec<u8>> = open_encrypted_snapshot_v1(password, &bytes)
         .map_err(|_| CliError::runtime("watch password is wrong or the descriptor is corrupt"))?;
     let descriptor: WatchDescriptor = serde_json::from_slice(&plaintext)
         .map_err(|_| CliError::runtime("watch descriptor is not valid JSON"))?;
@@ -1000,17 +1042,29 @@ fn wallet_init(args: &Args) -> Result<i32, CliError> {
     let address_network = args.opt("address-network").unwrap_or("mainnet").to_string();
     network_id_from_name(&address_network)?;
     let entropy = Zeroizing::new(random_array::<32>()?);
-    let mnemonic = mnemonic_from_entropy_25_v1(&entropy, week)
-        .map_err(|error| CliError::runtime(format!("mnemonic generation: {error}")))?;
-    let keys = derive_keys(&mnemonic, &passphrase, &chain.chain_id, account, gap)?;
-    let _wallet = PowWallet::open_encrypted_with_subaddress_keys(
+    let mnemonic = Zeroizing::new(
+        mnemonic_from_entropy_25_v1(&entropy, week)
+            .map_err(|error| CliError::runtime(format!("mnemonic generation: {error}")))?,
+    );
+    let keys = derive_keys(mnemonic.as_str(), passphrase.as_str(), &chain.chain_id, account, gap)?;
+    // Create the redb wallet file with mode 0600 atomically (O_CREAT|O_EXCL +
+    // OpenOptionsExt::mode) before the frozen wallet opens and writes it.
+    crate::secret::create_private_file(&wallet_path)?;
+    let _wallet = match PowWallet::open_encrypted_with_subaddress_keys(
         &wallet_path,
         &password,
         chain.chain_id,
         keys.clone(),
         confirmations,
-    )
-    .map_err(|error| CliError::runtime(format!("cannot create encrypted wallet: {error}")))?;
+    ) {
+        Ok(wallet) => wallet,
+        Err(error) => {
+            let _ = std::fs::remove_file(&wallet_path);
+            return Err(CliError::runtime(format!(
+                "cannot create encrypted wallet: {error}"
+            )));
+        }
+    };
     set_private_permissions(&wallet_path)?;
     let g_pool1 = gram_pow::encode_digest_v1(&chain.g_pool1)
         .map_err(|error| CliError::runtime(format!("g_pool1: {error}")))?;
@@ -1019,8 +1073,8 @@ fn wallet_init(args: &Args) -> Result<i32, CliError> {
         version: 1,
         g_chain_hex: hex::encode(chain.chain_id),
         g_pool1_hex: hex::encode(g_pool1),
-        mnemonic: mnemonic.clone(),
-        passphrase,
+        mnemonic: mnemonic.to_string(),
+        passphrase: passphrase.to_string(),
         account,
         gap,
         confirmations,
@@ -1038,7 +1092,7 @@ fn wallet_init(args: &Args) -> Result<i32, CliError> {
     eprintln!(
         "WARNING: write down the mnemonic shown below. It is displayed exactly once and is the only backup of your spending keys; anyone who reads it can spend your funds."
     );
-    println!("{mnemonic}");
+    println!("{}", mnemonic.as_str());
     println!("address: {address}");
     println!("wallet: {}", wallet_path.display());
     println!("keys_file: {}", keys_path.display());
@@ -1094,7 +1148,7 @@ fn wallet_restore(args: &Args) -> Result<i32, CliError> {
     let passphrase = read_optional_passphrase(args)?;
     let original = read_mnemonic(args)?;
     let birthday = args.opt_u64("birthday")?;
-    let mnemonic = canonical_25_word(&original, birthday)?;
+    let mnemonic = canonical_25_word(original.as_str(), birthday)?;
     let account = args.opt_u32("account")?.unwrap_or(0);
     let gap = args.opt_u32("gap")?.unwrap_or(1);
     if gap == 0 || gap > 64 {
@@ -1109,19 +1163,27 @@ fn wallet_restore(args: &Args) -> Result<i32, CliError> {
     let info = rpcclient::blockchain_info(&mut client)?;
     let tip = rpcclient::field_u64(&info, "blocks")?;
     let blocks = fetch_all_blocks(&mut client, &chain.chain_id, tip)?;
-    let wallet = PowWallet::restore_from_mnemonic_blocks_encrypted(
+    // Pre-create the redb file atomically at 0600 before the frozen restore
+    // opens and persists into it.
+    crate::secret::create_private_file(&wallet_path)?;
+    let wallet = match PowWallet::restore_from_mnemonic_blocks_encrypted(
         &wallet_path,
         &password,
         chain.chain_id,
         &blocks,
-        &mnemonic,
-        &passphrase,
+        mnemonic.as_str(),
+        passphrase.as_str(),
         account,
         gap,
         None,
         confirmations,
-    )
-    .map_err(|error| CliError::runtime(format!("wallet restore failed: {error}")))?;
+    ) {
+        Ok(wallet) => wallet,
+        Err(error) => {
+            let _ = std::fs::remove_file(&wallet_path);
+            return Err(CliError::runtime(format!("wallet restore failed: {error}")));
+        }
+    };
     set_private_permissions(&wallet_path)?;
     let g_pool1 = gram_pow::encode_digest_v1(&chain.g_pool1)
         .map_err(|error| CliError::runtime(format!("g_pool1: {error}")))?;
@@ -1130,8 +1192,8 @@ fn wallet_restore(args: &Args) -> Result<i32, CliError> {
         version: 1,
         g_chain_hex: hex::encode(chain.chain_id),
         g_pool1_hex: hex::encode(g_pool1),
-        mnemonic: mnemonic.clone(),
-        passphrase,
+        mnemonic: mnemonic.to_string(),
+        passphrase: passphrase.to_string(),
         account,
         gap,
         confirmations,
@@ -1327,12 +1389,18 @@ fn wallet_send_cmd(args: &Args) -> Result<i32, CliError> {
     args.ensure_no_positionals()?;
     let password = read_wallet_password(args)?;
     let mut opened = open_wallet(args, &password)?;
-    let chain_id = opened.wallet.chain_id();
-    let (mut client, _addr) = rpcclient::connect_from_args(args)?;
-    let (_, _) = sync_wallet(&mut opened.wallet, &mut client, &chain_id)?;
     let to = args.req("to")?;
     let recipient = decode_address_v1(to)
         .map_err(|error| CliError::usage(format!("invalid recipient address: {error}")))?;
+    // Network binding is a local wallet property: reject cross-network
+    // recipients before touching RPC or selecting notes.
+    let wallet_network = network_id_from_name(&opened.sidecar.address_network)?;
+    if recipient.network != wallet_network {
+        return Err(CliError::runtime(format!(
+            "recipient address network ({:?}) does not match wallet address network ({:?}); cross-network sends are refused",
+            recipient.network, wallet_network
+        )));
+    }
     let amount = args.req_u64("amount")?;
     if amount == 0 {
         return Err(CliError::usage("--amount must be at least 1 atom"));
@@ -1348,6 +1416,9 @@ fn wallet_send_cmd(args: &Args) -> Result<i32, CliError> {
         ));
     }
     let change_subaddr = args.opt_u32("change-subaddr")?.unwrap_or(0);
+    let chain_id = opened.wallet.chain_id();
+    let (mut client, _addr) = rpcclient::connect_from_args(args)?;
+    let (_, _) = sync_wallet(&mut opened.wallet, &mut client, &chain_id)?;
     let mut candidates: Vec<(DigestV1, u64)> = opened
         .wallet
         .spendable_notes()
@@ -1557,6 +1628,12 @@ fn wallet_export_proof_cmd(args: &Args) -> Result<i32, CliError> {
     Ok(0)
 }
 
+/// Format an untrusted verified payment memo for terminal output. Chain data
+/// is never written raw: terminal controls and bidi overrides are escaped.
+pub fn display_payment_memo(memo: &[u8]) -> String {
+    sanitize_terminal_text(&String::from_utf8_lossy(memo))
+}
+
 fn wallet_verify_proof_cmd(args: &Args) -> Result<i32, CliError> {
     args.ensure_known(&[
         "proof",
@@ -1628,7 +1705,7 @@ fn wallet_verify_proof_cmd(args: &Args) -> Result<i32, CliError> {
     println!("valid: true");
     println!("txid: {txid_hex}");
     println!("value_atoms: {}", verified.value);
-    println!("memo: {}", String::from_utf8_lossy(&verified.memo));
+    println!("memo: {}", display_payment_memo(&verified.memo));
     Ok(0)
 }
 
@@ -1668,7 +1745,7 @@ fn wallet_watch_init_cmd(args: &Args) -> Result<i32, CliError> {
     let password = read_wallet_password(args)?;
     let passphrase = read_optional_passphrase(args)?;
     let original = read_mnemonic(args)?;
-    let mnemonic = canonical_25_word(&original, args.opt_u64("birthday")?)?;
+    let mnemonic = canonical_25_word(original.as_str(), args.opt_u64("birthday")?)?;
     let account = args.opt_u32("account")?.unwrap_or(0);
     let gap = args.opt_u32("gap")?.unwrap_or(1);
     if gap == 0 || gap > 64 {
@@ -1677,8 +1754,8 @@ fn wallet_watch_init_cmd(args: &Args) -> Result<i32, CliError> {
     let address_network = args.opt("address-network").unwrap_or("mainnet").to_string();
     network_id_from_name(&address_network)?;
     let view = gram_wallet::mnemonic::full_view_key_from_mnemonic_v1(
-        &mnemonic,
-        &passphrase,
+        mnemonic.as_str(),
+        passphrase.as_str(),
         None,
         &chain.g_pool1,
         account,
@@ -1876,6 +1953,13 @@ fn wallet_prepare_unsigned_cmd(args: &Args) -> Result<i32, CliError> {
         (g_pool1, root, height, inputs, selected.change)
     } else if args.opt("wallet").is_some() {
         let mut opened = open_wallet(args, &password)?;
+        let wallet_network = network_id_from_name(&opened.sidecar.address_network)?;
+        if recipient.network != wallet_network {
+            return Err(CliError::runtime(format!(
+                "recipient address network ({:?}) does not match wallet address network ({:?}); cross-network sends are refused",
+                recipient.network, wallet_network
+            )));
+        }
         let chain_id = opened.wallet.chain_id();
         let (_, _) = sync_wallet(&mut opened.wallet, &mut client, &chain_id)?;
         let candidates: Vec<(DigestV1, u64)> = opened
@@ -1986,7 +2070,7 @@ fn wallet_cold_inspect_cmd(args: &Args) -> Result<i32, CliError> {
     println!("input_total_atoms: {input_total}");
     println!("recipient_pk_hex: {}", digest_hex(&bundle.recipient.pk)?);
     println!("recipient_value_atoms: {}", bundle.recipient.value);
-    println!("recipient_memo: {}", bundle.recipient.memo);
+    println!("recipient_memo: {}", sanitize_terminal_text(&bundle.recipient.memo));
     println!("recipient_ek_fingerprint_hex: {}", hex::encode(&recipient_fp[..32]));
     println!("change_subaddr: {}", bundle.change.subaddr);
     println!("change_value_atoms: {}", bundle.change.value);
@@ -2022,10 +2106,11 @@ fn wallet_cold_sign_cmd(args: &Args) -> Result<i32, CliError> {
         .map_err(|error| CliError::runtime(format!("unsigned bundle decode: {error}")))?;
     let chain = chain_from_args(args)?;
     let original = read_mnemonic(args)?;
-    let phrase = canonical_25_word(&original, None)?;
+    let phrase = canonical_25_word(original.as_str(), None)?;
     let passphrase = read_optional_passphrase(args)?;
     let account = args.opt_u32("account")?.unwrap_or(0);
-    let signer = ColdSignerV1::from_mnemonic_25_v1(&phrase, &passphrase, chain.chain_id, account)
+    let signer =
+        ColdSignerV1::from_mnemonic_25_v1(phrase.as_str(), passphrase.as_str(), chain.chain_id, account)
         .map_err(|error| CliError::runtime(format!("cannot create cold signer: {error}")))?;
     eprintln!("signing bundle with the frozen real prover (this may take a while)...");
     let signed = signer
@@ -2139,7 +2224,18 @@ pub fn run(raw: &[String]) -> Result<i32, CliError> {
         wallet_help();
         return Ok(0);
     }
-    let args = Args::parse(&rest, &["help", "force", "proof-stdin"])?;
+    let args = Args::parse(
+        &rest,
+        &[
+            "help",
+            "force",
+            "proof-stdin",
+            "password-stdin",
+            "mnemonic-stdin",
+            "passphrase-stdin",
+            "token-stdin",
+        ],
+    )?;
     if args.flag("help") {
         wallet_help();
         return Ok(0);
@@ -2163,5 +2259,48 @@ pub fn run(raw: &[String]) -> Result<i32, CliError> {
         other => Err(CliError::usage(format!(
             "unknown wallet command '{other}' (try: gram-cli-v1 wallet --help)"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod b2_watch_debug_tests {
+    use super::*;
+
+    fn sample_descriptor(ovk_hex: &str, dk_hex: &str) -> WatchDescriptor {
+        WatchDescriptor {
+            format: WATCH_FORMAT.into(),
+            version: 1,
+            g_chain_hex: "11".repeat(64),
+            g_pool1_hex: "22".repeat(48),
+            ovk_hex: ovk_hex.into(),
+            birthday_week: 0,
+            birthday_height: 0,
+            account: 0,
+            gap: 1,
+            addresses: vec![WatchAddressJson {
+                idx: 0,
+                pk_hex: "33".repeat(48),
+                ek_hex: "44".repeat(16),
+                dk_hex: dk_hex.into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn watch_descriptor_debug_redacts_ovk_and_decapsulation_keys() {
+        let ovk_secret = "OVK_SECRET_MARKER_should_never_be_formatted";
+        let dk_secret = "DK_SECRET_MARKER_should_never_be_formatted";
+        let descriptor = sample_descriptor(ovk_secret, dk_secret);
+        let rendered = format!("{descriptor:?}");
+        assert!(!rendered.contains(ovk_secret), "ovk leaked: {rendered}");
+        assert!(!rendered.contains(dk_secret), "dk leaked: {rendered}");
+        assert!(rendered.contains("<redacted>"), "expected redaction: {rendered}");
+        assert!(rendered.contains("WatchDescriptor"));
+        // The public framing fields remain inspectable for diagnostics.
+        assert!(rendered.contains("birthday_week"));
+        // Nested address Debug is redacted as well.
+        let address_debug = format!("{:?}", descriptor.addresses[0]);
+        assert!(!address_debug.contains(dk_secret));
+        assert!(address_debug.contains("<redacted>"));
     }
 }

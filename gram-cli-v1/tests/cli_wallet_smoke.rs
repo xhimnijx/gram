@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use gram_cli_v1::genesis::decode_digest_hex;
@@ -53,7 +53,7 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn mode(path: &Path) -> u32 {
+fn mode(path: &std::path::Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
@@ -148,6 +148,21 @@ fn encrypted_wallet_init_address_balance_and_secret_file_hygiene() {
     #[cfg(unix)]
     assert_eq!(mode(&watch), 0o600);
     assert!(!watch_out.contains(&mnemonic));
+    // watch-init defaults to a mainnet address; the wallet was created with
+    // --address-network regtest. A cross-network send must be refused locally
+    // (before any RPC connection is attempted).
+    let mainnet_address = value_for(&watch_out, "address");
+    assert!(mainnet_address.starts_with("gram1"), "watch address: {mainnet_address}");
+    let cross = run(&[
+        s("wallet"), s("send"), s("--wallet"), wallet.display().to_string(),
+        s("--password-file"), password_file.display().to_string(),
+        s("--to"), mainnet_address.clone(), s("--amount"), s("1"), s("--fee"), s("1"),
+    ]);
+    assert_ne!(cross.status.code(), Some(0), "{}", text(&cross));
+    let cross_stderr = String::from_utf8_lossy(&cross.stderr);
+    assert!(cross_stderr.contains("network"), "stderr: {cross_stderr}");
+    assert!(cross_stderr.contains("cross-network"), "stderr: {cross_stderr}");
+    assert!(!cross_stderr.contains("RPC"), "must fail before RPC: {cross_stderr}");
 
     // Library-side bundle fixture for cold-inspect (no mnemonic needed).
     let chain_bytes: [u8; 64] = {
@@ -240,5 +255,66 @@ fn token_files_are_0600_and_values_are_never_printed() {
     // Refuses to overwrite without --force.
     let again = run(&[s("token"), s("generate"), s("--out"), token_file.display().to_string()]);
     assert_ne!(again.status.code(), Some(0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cold_inspect_neutralizes_terminal_escapes_in_recipient_memo() {
+    let dir = temp_dir("cold-inspect-escape");
+    let chain_id = "33".repeat(64);
+    let chain_bytes: [u8; 64] = {
+        let bytes = hex::decode(&chain_id).unwrap();
+        let mut out = [0u8; 64];
+        out.copy_from_slice(&bytes);
+        out
+    };
+    let g_pool1 = gram_pow::hash_pool_v1(&chain_bytes);
+    let embedded_memo = "memo\u{1b}]52;c;QQ==\u{7}\u{1b}[31m\u{9b}31m\u{202e}evil";
+    let bundle = UnsignedSpendBundleV1 {
+        g_pool1,
+        anchor_root: gram_storage::commitment_empty_roots(&g_pool1)[32],
+        height: 0,
+        fee: 1,
+        inputs: vec![BundleInputV1 {
+            is_dummy: false,
+            subaddr: 0,
+            value: 2,
+            rho: [1, 2, 3, 4],
+            rcm: [5, 6, 7, 8],
+            pos_bits: [false; 32],
+            siblings: [[0u32; 12]; 32],
+        }],
+        recipient: BundleRecipientV1 {
+            pk: [1u32; 12],
+            ek_kem: [0u8; 1568],
+            value: 1,
+            rho: [9, 10, 11, 12],
+            rcm: [13, 14, 15, 16],
+            memo: embedded_memo.into(),
+        },
+        change: BundleChangeV1 {
+            is_self: true,
+            subaddr: 0,
+            value: 0,
+            rho: [17, 18, 19, 20],
+            rcm: [21, 22, 23, 24],
+        },
+        exit_openings: None,
+    };
+    let path = dir.join("escape.gramusb");
+    std::fs::write(&path, bundle.encode().unwrap()).unwrap();
+    let stdout = assert_ok(&run(&[
+        s("wallet"), s("cold-inspect"), s("--bundle"), path.display().to_string(),
+    ]));
+    for forbidden in ['\u{1b}', '\u{7}', '\u{9b}', '\u{202e}'] {
+        assert!(
+            !stdout.contains(forbidden),
+            "raw terminal/bidi control survived cold-inspect: {stdout:?}"
+        );
+    }
+    assert!(
+        stdout.contains("recipient_memo: memo\\x1b]52;c;QQ==\\x07\\x1b[31m\\u{009b}31m\\u{202e}evil"),
+        "escaped memo missing: {stdout}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

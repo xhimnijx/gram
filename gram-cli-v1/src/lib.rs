@@ -77,6 +77,8 @@ fn dispatch(raw: &[String]) -> Result<i32, CliError> {
                     "help",
                     "allow-non-loopback-rpc",
                     "allow-non-loopback-stratum",
+                    "rpc-token-stdin",
+                    "stratum-token-stdin",
                 ],
             )?;
             node::run(&args)
@@ -85,7 +87,7 @@ fn dispatch(raw: &[String]) -> Result<i32, CliError> {
         "miner" => miner::run(rest),
         "genesis" => run_genesis(rest),
         "tui" => {
-            let args = Args::parse(rest, &["help", "once"])?;
+            let args = Args::parse(rest, &["help", "once", "token-stdin"])?;
             if args.flag("help") {
                 tui_help()
             } else {

@@ -31,12 +31,68 @@ use gram_circuit_v1::{verify_spend_v1, ProofV1, MAX_PROOF_V1_BYTES};
 use gram_pow::{
     add_work, asert_target_from_anchor, block_work, hash_pool_v1, subsidy_atoms, target_is_valid,
     validate_mtp, CoinbaseV1, DigestV1, Header, HEADER_VERSION, MAX_BLOCK_BYTES,
-    MAX_REGULAR_TXS, MAX_TARGET, ASERT_ERA2_ANCHOR_HEIGHT, ASERT_HALFLIFE_ERA1_SECS,
+    MAX_REGULAR_TXS, MAX_TARGET, ASERT_ERA2_ANCHOR_HEIGHT,
     ASERT_HALFLIFE_ERA2_SECS,
 };
 use gram_types::Hash;
-use redb::{Database, Durability, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata, WriteTransaction};
+use redb::{Database, Durability, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction};
 use sha2::{Digest, Sha512};
+/// Per-header ASERT metadata (V1-6 additive table):
+/// block1_timestamp u64 LE || has_era2 u8 || era2_parent_timestamp u64 LE || era2_target[32].
+const TABLE_HEADER_ASERT: TableDefinition<&'static [u8], &'static [u8]> =
+    TableDefinition::new("gram/v2/header_asert");
+type AsertMeta = (u64, Option<(u64, U256Bytes)>);
+
+fn encode_asert_meta(meta: AsertMeta) -> [u8; 49] {
+    let mut out = [0u8; 49];
+    out[..8].copy_from_slice(&meta.0.to_le_bytes());
+    if let Some((parent_time, target)) = meta.1 {
+        out[8] = 1;
+        out[9..17].copy_from_slice(&parent_time.to_le_bytes());
+        out[17..49].copy_from_slice(&target);
+    }
+    out
+}
+fn decode_asert_meta(bytes: &[u8]) -> Result<AsertMeta, StorageError> {
+    if bytes.len() != 49 { return Err(StorageError::CorruptState("ASERT metadata is not 49 bytes".into())); }
+    let block1 = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    match bytes[8] {
+        0 => Ok((block1, None)),
+        1 => {
+            let t = u64::from_le_bytes(bytes[9..17].try_into().unwrap());
+            let mut target = [0u8; 32]; target.copy_from_slice(&bytes[17..49]);
+            Ok((block1, Some((t, target))))
+        }
+        _ => Err(StorageError::CorruptState("invalid ASERT metadata tag".into())),
+    }
+}
+fn read_asert_meta<R: KvRead + ?Sized>(r: &R, block_id: &Hash) -> Result<Option<AsertMeta>, StorageError> {
+    r.get_row(TABLE_HEADER_ASERT, block_id)?.map(|b| decode_asert_meta(&b)).transpose()
+}
+fn derive_legacy_asert_meta<R: KvRead + ?Sized>(r: &R, block_id: &Hash) -> Result<Option<AsertMeta>, StorageError> {
+    let Some(header) = read_header(r, block_id)? else { return Ok(None); };
+    if header.height == 0 { return Ok(Some((0, None))); }
+    if header.height == 1 { return Ok(Some((header.timestamp, None))); }
+    let Some(block1) = candidate_ancestor_header(r, block_id, 1)? else { return Ok(None); };
+    if header.height <= ASERT_ERA2_ANCHOR_HEIGHT { return Ok(Some((block1.timestamp, None))); }
+    let Some(anchor) = candidate_ancestor_header(r, block_id, ASERT_ERA2_ANCHOR_HEIGHT)? else { return Ok(None); };
+    let Some(anchor_parent) = candidate_ancestor_header(r, block_id, ASERT_ERA2_ANCHOR_HEIGHT - 1)? else { return Ok(None); };
+    Ok(Some((block1.timestamp, Some((anchor_parent.timestamp, anchor.target)))))
+}
+fn effective_asert_meta<R: KvRead + ?Sized>(r: &R, block_id: &Hash) -> Result<Option<AsertMeta>, StorageError> {
+    match read_asert_meta(r, block_id)? { Some(meta) => Ok(Some(meta)), None => derive_legacy_asert_meta(r, block_id) }
+}
+fn child_asert_meta<R: KvRead + ?Sized>(r: &R, parent_id: &Hash, parent_header: &Header, child: &Header) -> Result<AsertMeta, StorageError> {
+    if child.height == 0 { return Ok((0, None)); }
+    if child.height == 1 { return Ok((child.timestamp, None)); }
+    let parent = effective_asert_meta(r, parent_id)?.ok_or_else(|| StorageError::CorruptState("parent ASERT metadata missing".into()))?;
+    let era = if child.height == ASERT_ERA2_ANCHOR_HEIGHT { Some((parent_header.timestamp, child.target)) } else { parent.1 };
+    Ok((parent.0, era))
+}
+fn write_asert_meta(txn: &WriteTransaction, id: &Hash, meta: AsertMeta) -> Result<(), StorageError> {
+    tx_put(txn, TABLE_HEADER_ASERT, id, &encode_asert_meta(meta))
+}
+
 
 use crate::schema::*;
 use crate::trees::{
@@ -832,6 +888,7 @@ impl Storage {
             return Err(StorageError::AlreadyInitialized);
         }
         tx_put(&txn, TABLE_HEADERS, &block_id, &header.encode())?;
+        write_asert_meta(&txn, &block_id, (0, None))?;
         // V1-5 canonical height index includes the genesis header id.
         tx_put(
             &txn,
@@ -1007,7 +1064,12 @@ impl Storage {
                 ));
             }
         }
+        let parent_header = if body.header.height > 0 {
+            read_header(&txn, &body.header.parent_block_id)?.ok_or_else(|| StorageError::MissingBlock(body.header.parent_block_id))?
+        } else { body.header.clone() };
+        let meta = child_asert_meta(&txn, &body.header.parent_block_id, &parent_header, &body.header)?;
         tx_put(&txn, TABLE_HEADERS, &block_id, &body.header.encode())?;
+        write_asert_meta(&txn, &block_id, meta)?;
         tx_put(&txn, TABLE_BLOCKS, &block_id, &encoded)?;
         write_verified_proofs(&txn, body)?;
         txn.commit().map_err(db_error)?;
@@ -2819,11 +2881,9 @@ fn expected_target<R: KvRead + ?Sized>(
     let target = if height <= ASERT_ERA2_ANCHOR_HEIGHT {
         gram_pow::asert_target(height, parent_timestamp, block1_timestamp)
     } else {
-        let anchor = candidate_ancestor_header(r, parent_id, ASERT_ERA2_ANCHOR_HEIGHT)?
-            .ok_or_else(|| StorageError::CorruptState("Era-2 anchor header missing on candidate branch".into()))?;
-        let anchor_parent = candidate_ancestor_header(r, parent_id, ASERT_ERA2_ANCHOR_HEIGHT - 1)?
-            .ok_or_else(|| StorageError::CorruptState("Era-2 anchor-parent header missing on candidate branch".into()))?;
-        asert_target_from_anchor(height, parent_timestamp, ASERT_ERA2_ANCHOR_HEIGHT, anchor_parent.timestamp, &anchor.target, ASERT_HALFLIFE_ERA2_SECS)
+        let meta = effective_asert_meta(r, parent_id)?.ok_or_else(|| StorageError::CorruptState("candidate parent ASERT metadata missing".into()))?;
+        let (anchor_time, anchor_target) = meta.1.ok_or_else(|| StorageError::CorruptState("candidate parent Era-2 anchor missing".into()))?;
+        asert_target_from_anchor(height, parent_timestamp, ASERT_ERA2_ANCHOR_HEIGHT, anchor_time, &anchor_target, ASERT_HALFLIFE_ERA2_SECS)
     };
     target.map_err(|error| StorageError::InvalidBlock(format!("ASERT target: {error}")))
 }
@@ -3331,7 +3391,10 @@ fn apply_execution(
     };
     let block_id = body.header.block_id();
     tx_put(txn, TABLE_UNDO, &block_id, &undo.encode_checked())?;
+    let parent_header = read_header(txn, &body.header.parent_block_id)?.ok_or_else(|| StorageError::MissingBlock(body.header.parent_block_id))?;
+    let meta = child_asert_meta(txn, &body.header.parent_block_id, &parent_header, &body.header)?;
     tx_put(txn, TABLE_HEADERS, &block_id, &body.header.encode())?;
+    write_asert_meta(txn, &block_id, meta)?;
     let encoded = body.encode()?;
     tx_put(txn, TABLE_BLOCKS, &block_id, &encoded)?;
     tx_put(txn, TABLE_WORK, &block_id, &execution.new_work)?;

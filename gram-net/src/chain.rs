@@ -75,6 +75,7 @@ struct HeaderNode {
     timestamp: u64,
     parent: Hash,
     block1_timestamp: Option<u64>,
+    era2_anchor: Option<(u64, [u8; 32])>,
     chain_work: [u8; 32],
     children: u32,
 }
@@ -173,6 +174,7 @@ impl HeaderChain {
             timestamp,
             parent: [0u8; 64],
             block1_timestamp: None,
+            era2_anchor: None,
             chain_work: work,
             children: 0,
         };
@@ -336,18 +338,9 @@ impl HeaderChain {
                         gram_pow::asert_target(header.height, parent.timestamp, timestamp1)
                             .map_err(|error| HeaderChainError::Arithmetic(error.to_string()))?
                     } else {
-                        let mut cursor = parent.id;
-                        let anchor = loop {
-                            let node = pending.get(&cursor).or_else(|| self.nodes.get(&cursor))
-                                .ok_or_else(|| HeaderChainError::Arithmetic("candidate Era-2 anchor missing".into()))?;
-                            if node.height == ASERT_ERA2_ANCHOR_HEIGHT { break node.header.clone(); }
-                            if node.height < ASERT_ERA2_ANCHOR_HEIGHT { return Err(HeaderChainError::Arithmetic("candidate branch shorter than Era-2 anchor".into())); }
-                            cursor = node.parent;
-                        };
-                        cursor = anchor.parent_block_id;
-                        let anchor_parent = pending.get(&cursor).or_else(|| self.nodes.get(&cursor))
-                            .ok_or_else(|| HeaderChainError::Arithmetic("candidate Era-2 anchor parent missing".into()))?;
-                        asert_target_from_anchor(header.height, parent.timestamp, ASERT_ERA2_ANCHOR_HEIGHT, anchor_parent.timestamp, &anchor.target, ASERT_HALFLIFE_ERA2_SECS)
+                        let (anchor_time, anchor_target) = parent.era2_anchor
+                            .ok_or_else(|| HeaderChainError::Arithmetic("candidate Era-2 anchor missing".into()))?;
+                        asert_target_from_anchor(header.height, parent.timestamp, ASERT_ERA2_ANCHOR_HEIGHT, anchor_time, &anchor_target, ASERT_HALFLIFE_ERA2_SECS)
                             .map_err(|error| HeaderChainError::Arithmetic(error.to_string()))?
                     };
                     (Some(timestamp1), target)
@@ -378,6 +371,11 @@ impl HeaderChain {
                 let chain_work = add_work(&parent.chain_work, &work);
 
                 let timestamp = header.timestamp;
+                let era2_anchor = if expected_height == ASERT_ERA2_ANCHOR_HEIGHT {
+                    Some((parent.header.timestamp, header.target))
+                } else if expected_height > ASERT_ERA2_ANCHOR_HEIGHT {
+                    parent.era2_anchor
+                } else { None };
                 let node = HeaderNode {
                     header,
                     bytes: *raw,
@@ -386,6 +384,7 @@ impl HeaderChain {
                     timestamp,
                     parent: parent_id,
                     block1_timestamp,
+                    era2_anchor,
                     chain_work,
                     children: 0,
                 };

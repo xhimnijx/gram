@@ -15,7 +15,7 @@ use crate::block::{
     StrictBlockValidator,
 };
 use crate::peer::PruneMode;
-use crate::{Hash, NetError, MAX_GETBLOCKTXN_INDICES, MAX_REGULAR_TXS};
+use crate::{BlockAcceptance,Hash, NetError, MAX_GETBLOCKTXN_INDICES, MAX_REGULAR_TXS};
 
 pub const MAX_PENDING_COMPACT: usize = 16;
 
@@ -38,7 +38,7 @@ pub enum CompactFallback {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CompactDecision {
-    Reassembled { block_id: Hash, block: Vec<u8> },
+    Reassembled { block_id: Hash, block: Vec<u8>, acceptance: BlockAcceptance },
     NeedTransactions { block_id: Hash, indices: Vec<u16> },
     FallbackGetBlock { block_id: Hash, reason: CompactFallback },
     Ignored { block_id: Hash },
@@ -155,7 +155,7 @@ impl CompactBlockManager {
         provided: &HashMap<u16, Vec<u8>>,
         lookup: &dyn TxLookup,
         validator: &dyn StrictBlockValidator,
-    ) -> Result<Vec<u8>, CompactFallback> {
+    ) -> Result<(Vec<u8>, BlockAcceptance), CompactFallback> {
         if compact.short_ids.len() > MAX_REGULAR_TXS {
             return Err(CompactFallback::Malformed(
                 "compact block has too many short IDs".into(),
@@ -198,10 +198,10 @@ impl CompactBlockManager {
             .map_err(|error| CompactFallback::Malformed(format!("reassembly: {error}")))?;
         // The host must run its full ValidationMode::Strict / state / proof
         // transition here, not merely our structural decode.
-        validator
+        let acceptance = validator
             .validate_strict(&block)
             .map_err(CompactFallback::StrictValidationFailed)?;
-        Ok(block)
+        Ok((block, acceptance))
     }
 
     /// Process a compact announcement. `hasher` is the production
@@ -229,7 +229,7 @@ impl CompactBlockManager {
         };
         if missing.is_empty() {
             return match Self::assemble(&compact, block_id, &matched, &HashMap::new(), lookup, validator) {
-                Ok(block) => Ok(CompactDecision::Reassembled { block_id, block }),
+                Ok((block, acceptance)) => Ok(CompactDecision::Reassembled { block_id, block, acceptance }),
                 Err(reason) => Ok(CompactDecision::FallbackGetBlock { block_id, reason }),
             };
         }
@@ -317,7 +317,7 @@ impl CompactBlockManager {
             lookup,
             validator,
         ) {
-            Ok(block) => Ok(CompactDecision::Reassembled { block_id, block }),
+            Ok((block, acceptance)) => Ok(CompactDecision::Reassembled { block_id, block, acceptance }),
             Err(reason) => Ok(CompactDecision::FallbackGetBlock { block_id, reason }),
         }
     }

@@ -88,7 +88,7 @@ pub enum NetEvent {
         block_id: Hash,
         acceptance: BlockAcceptance,
     },
-    CompactBlockReassembled { peer: PeerId, block_id: Hash },
+    CompactBlockReassembled { peer: PeerId, block_id: Hash, acceptance: BlockAcceptance },
     TransactionAccepted { peer: PeerId, txid: Hash },
 }
 
@@ -1480,8 +1480,8 @@ struct HostStrictValidator {
 }
 
 impl StrictBlockValidator for HostStrictValidator {
-    fn validate_strict(&self, block: &[u8]) -> Result<(), String> {
-        self.host.accept_block(block).map(|_| ()).map_err(|error| error)
+    fn validate_strict(&self, block: &[u8]) -> Result<BlockAcceptance, String> {
+        self.host.accept_block(block)
     }
 }
 
@@ -1529,7 +1529,7 @@ fn handle_compact_decision(
     decision: CompactDecision,
 ) {
     match decision {
-        CompactDecision::Reassembled { block_id, block } => {
+        CompactDecision::Reassembled { block_id, block, acceptance } => {
             if let Ok(mut inflight) = shared.inflight_blocks.lock() {
                 inflight.remove(&block_id);
             }
@@ -1542,6 +1542,7 @@ fn handle_compact_decision(
             let _ = shared.host.on_event(&NetEvent::CompactBlockReassembled {
                 peer: peer_id,
                 block_id,
+                acceptance,
             });
         }
         CompactDecision::NeedTransactions { block_id, indices } => {

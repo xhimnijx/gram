@@ -341,6 +341,11 @@ impl Drop for ProofPermit<'_> {
     }
 }
 
+struct RelayJob {
+    block_id: [u8; 64],
+    exclude_peer: Option<u64>,
+}
+
 struct NodeInner {
     clock: Arc<dyn RpcClock>,
     storage: Mutex<Storage>,
@@ -351,6 +356,7 @@ struct NodeInner {
     /// once per block across RPC submission, full-block acceptance and compact
     /// reassembly, so cyclic peer graphs cannot echo/relay the same block twice.
     relayed_blocks: Mutex<VecDeque<[u8; 64]>>,
+    relay_tx: Mutex<Option<std::sync::mpsc::SyncSender<RelayJob>>>,
     /// Bounded parent -> stored child IDs for unknown-parent blocks. When a
     /// parent becomes connected (or a side block is stored with a full chain
     /// to genesis), stored descendants are re-evaluated in height order.
@@ -1028,6 +1034,9 @@ impl NodeV1Backend {
             };
             match self.attach_stored_block_inner(&body, &raw, false) {
                 Ok(result) => match result.status {
+                    SubmitBlockStatus::Connected | SubmitBlockStatus::Reorged => {
+                        let _ = self.relay_compact(&raw, body.header.nonce);
+                    }
                     // Parent still unknown: keep the link for a later connect.
                     SubmitBlockStatus::Orphan => {}
                     _ => self
@@ -1046,34 +1055,16 @@ impl NodeV1Backend {
     /// Spawn a short-lived thread that relays an already-connected block. Used
     /// only from `NetHost::on_event`, never synchronously inside a host callback.
     fn spawn_block_relay(&self, block_id: [u8; 64], exclude_peer: Option<u64>) {
+        // Claim only for an accepted block, then enqueue to one bounded worker.
         if !self.inner.claim_relay(block_id) {
             return;
         }
-        let inner = self.inner.clone();
-        let _ = std::thread::Builder::new()
-            .name("gram-v1-relay".into())
-            .spawn(move || {
-                let raw = {
-                    let storage = lock(&inner.storage);
-                    storage
-                        .load_full_block(&block_id)
-                        .ok()
-                        .and_then(|body| body.encode().ok())
-                };
-                let Some(raw) = raw else {
-                    return;
-                };
-                if raw.len() < 316 {
-                    return;
-                }
-                let mut nonce_bytes = [0u8; 8];
-                nonce_bytes.copy_from_slice(&raw[180..188]);
-                let nonce = u64::from_le_bytes(nonce_bytes);
-                let handle = lock(&inner.p2p);
-                if let Some(handle) = handle.as_ref() {
-                    let _ = handle.relay_compact_block_excluding(&raw, nonce, exclude_peer);
-                }
-            });
+        let sender = lock(&self.inner.relay_tx).clone();
+        if let Some(sender) = sender {
+            if sender.try_send(RelayJob { block_id, exclude_peer }).is_err() {
+                eprintln!("gram-node-v1: relay queue full; dropped compact announcement");
+            }
+        }
     }
 
     fn locator(&self) -> Vec<[u8; 64]> {
@@ -1650,7 +1641,7 @@ impl NetHost for NodeV1Backend {
             NetEvent::BlockAccepted { peer, block_id, acceptance: BlockAcceptance::Accepted } => {
                 self.spawn_block_relay(*block_id, Some(*peer));
             }
-            NetEvent::CompactBlockReassembled { peer, block_id } => {
+            NetEvent::CompactBlockReassembled { peer, block_id, acceptance: BlockAcceptance::Accepted } => {
                 self.spawn_block_relay(*block_id, Some(*peer));
             }
             _ => {}
@@ -1664,6 +1655,7 @@ pub struct NodeV1 {
     config: NodeV1Config,
     rpc_handle: Option<RpcServerHandle>,
     stratum_handle: Option<StratumServerHandle>,
+    relay_worker: Option<std::thread::JoinHandle<()>>,
     started: bool,
 }
 
@@ -1757,16 +1749,41 @@ impl NodeV1 {
             p2p: Mutex::new(None),
             seen_txids: Mutex::new(VecDeque::new()),
             relayed_blocks: Mutex::new(VecDeque::new()),
+            relay_tx: Mutex::new(None),
             orphan_children: Mutex::new(HashMap::new()),
             chain_name: config.chain_name.clone(),
             admission_queue: Mutex::new(()),
             proof_gate: ProofGate::new(),
         });
+        let (relay_tx, relay_rx) = std::sync::mpsc::sync_channel::<RelayJob>(64);
+        *lock(&inner.relay_tx) = Some(relay_tx);
+        let worker_inner = inner.clone();
+        let relay_worker = std::thread::Builder::new()
+            .name("gram-v1-relay".into())
+            .spawn(move || {
+                while let Ok(job) = relay_rx.recv() {
+                    let raw = {
+                        let storage = lock(&worker_inner.storage);
+                        storage.load_full_block(&job.block_id).ok().and_then(|body| body.encode().ok())
+                    };
+                    let Some(raw) = raw else { continue; };
+                    if raw.len() < 316 { continue; }
+                    let mut nonce_bytes = [0u8; 8];
+                    nonce_bytes.copy_from_slice(&raw[180..188]);
+                    let nonce = u64::from_le_bytes(nonce_bytes);
+                    let handle = lock(&worker_inner.p2p);
+                    if let Some(handle) = handle.as_ref() {
+                        let _ = handle.relay_compact_block_excluding(&raw, nonce, job.exclude_peer);
+                    }
+                }
+            })
+            .ok();
         Ok(Self {
             backend: Arc::new(NodeV1Backend { inner }),
             config,
             rpc_handle: None,
             stratum_handle: None,
+            relay_worker,
             started: false,
         })
     }
@@ -1881,6 +1898,13 @@ impl NodeV1 {
         self.backend.inner.stop_p2p();
     }
 
+    fn stop_relay_worker(&mut self) {
+        lock(&self.backend.inner.relay_tx).take();
+        if let Some(handle) = self.relay_worker.take() {
+            let _ = handle.join();
+        }
+    }
+
     /// Graceful shutdown: stop Stratum, RPC and P2P (joining threads), then
     /// apply the configured prune policy idempotently and return any error.
     pub fn shutdown(mut self) -> Result<(), NodeV1Error> {
@@ -1890,6 +1914,7 @@ impl NodeV1 {
         if let Some(handle) = self.rpc_handle.take() {
             let _ = handle.shutdown();
         }
+        self.stop_relay_worker();
         self.backend.inner.stop_p2p();
         self.started = false;
         let result = {
@@ -1908,6 +1933,7 @@ impl Drop for NodeV1 {
         if let Some(handle) = self.rpc_handle.take() {
             let _ = handle.shutdown();
         }
+        self.stop_relay_worker();
         self.backend.inner.stop_p2p();
     }
 }

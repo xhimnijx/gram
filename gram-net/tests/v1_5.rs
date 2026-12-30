@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use gram_net::{
-    compact_block_for, decode_block_v1, encode_block_v1, txid_from_record, BlockParts,
+    compact_block_for, decode_block_v1, BlockAcceptance, encode_block_v1, txid_from_record, BlockParts,
     CompactBlock, CompactBlockManager, CompactDecision, CompactFallback, Hash, HighSipHasher,
     ShortIdHasher, SipHash24ShortId, StrictBlockValidator, TxLookup,
 };
@@ -30,14 +30,14 @@ impl TxLookup for MapLookup {
 
 struct StrictOk;
 impl StrictBlockValidator for StrictOk {
-    fn validate_strict(&self, block: &[u8]) -> Result<(), String> {
-        decode_block_v1(block).map(|_| ()).map_err(|error| error.to_string())
+    fn validate_strict(&self, block: &[u8]) -> Result<BlockAcceptance, String> {
+        decode_block_v1(block).map(|_| BlockAcceptance::Accepted).map_err(|error| error.to_string())
     }
 }
 
 struct StrictReject;
 impl StrictBlockValidator for StrictReject {
-    fn validate_strict(&self, _block: &[u8]) -> Result<(), String> {
+    fn validate_strict(&self, _block: &[u8]) -> Result<BlockAcceptance, String> {
         Err("test STARK/state rejection".into())
     }
 }
@@ -136,7 +136,8 @@ fn compact_block_normal_mempool_reassembly_and_missing_only_fetch() {
         decision,
         CompactDecision::Reassembled {
             block_id: parts.block_id,
-            block: block.clone()
+            block: block.clone(),
+            acceptance: BlockAcceptance::Accepted
         }
     );
 
@@ -168,7 +169,8 @@ fn compact_block_normal_mempool_reassembly_and_missing_only_fetch() {
         decision,
         CompactDecision::Reassembled {
             block_id: parts.block_id,
-            block
+            block,
+            acceptance: BlockAcceptance::Accepted
         }
     );
     assert_eq!(manager.pending_len(), 0);

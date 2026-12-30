@@ -16,7 +16,7 @@ use gram_pow::{
 };
 
 use crate::{
-    HeaderBytes, Hash, NetError, DOMAIN_TXID_V1, MAX_BLOCK_BYTES, MAX_COINBASE_BYTES,
+    BlockAcceptance, HeaderBytes, Hash, NetError, DOMAIN_TXID_V1, MAX_BLOCK_BYTES, MAX_COINBASE_BYTES,
     MAX_P2P_FRAME_BYTES, MAX_SHORT_IDS,
 };
 
@@ -106,7 +106,7 @@ impl CompactBlock {
 /// Expensive strict proof/state validation is delegated to the node. Gram-net
 /// guarantees canonical block/coinbase/record/Merkle reconstruction first.
 pub trait StrictBlockValidator: Send + Sync {
-    fn validate_strict(&self, block: &[u8]) -> Result<(), String>;
+    fn validate_strict(&self, block: &[u8]) -> Result<BlockAcceptance, String>;
 }
 
 /// Default deterministic test hasher: SipHash-2-4 keyed by the first 16 bytes

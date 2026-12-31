@@ -26,3 +26,7 @@ Thumbs.db
 *.iso
 *.pid
 dist/
+installer/windows/vendor/
+installer/windows/output/
+minisign.key
+minisign2.key

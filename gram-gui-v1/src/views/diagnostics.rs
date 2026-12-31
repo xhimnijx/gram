@@ -26,6 +26,18 @@ pub fn view(app: &GramApp) -> Element<'_, Message> {
     } else {
         app.backend.ecosystem().installed_components.join(", ")
     };
+    let eco_release_tag = app
+        .backend
+        .ecosystem()
+        .installed_version
+        .as_deref()
+        .unwrap_or("(untracked)");
+    let eco_pubkey_fp = app
+        .backend
+        .ecosystem()
+        .release_pubkey_fingerprint
+        .as_deref()
+        .unwrap_or("(none)");
 
     let info_card = container(
         column![
@@ -50,6 +62,8 @@ pub fn view(app: &GramApp) -> Element<'_, Message> {
             detail_row("Data Directory", &data_dir),
             detail_row("GUI Config", &cfg_path),
             detail_row("Ecosystem Handoff", &eco_source),
+            detail_row("Installed Release", eco_release_tag),
+            detail_row("Release Key FP", eco_pubkey_fp),
             detail_row("Installed Suite", &eco_components),
             row![
                 space().width(Length::Fill),

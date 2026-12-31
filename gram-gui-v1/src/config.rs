@@ -228,6 +228,12 @@ impl fmt::Display for RemoteNodePreset {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EcosystemConfig {
     #[serde(default)]
+    pub installed_version: Option<String>,
+    #[serde(default)]
+    pub install_dir: Option<String>,
+    #[serde(default)]
+    pub release_pubkey_fingerprint: Option<String>,
+    #[serde(default)]
     pub default_network: Option<NetworkKind>,
     #[serde(default)]
     pub default_connection_mode: Option<ConnectionMode>,
@@ -248,6 +254,18 @@ impl EcosystemConfig {
 
     pub fn sanitized(self) -> Self {
         Self {
+            installed_version: self
+                .installed_version
+                .map(|v| sanitize_bounded(&v, 64))
+                .filter(|v| !v.is_empty()),
+            install_dir: self
+                .install_dir
+                .map(|v| sanitize_bounded(&v, 260))
+                .filter(|v| !v.is_empty()),
+            release_pubkey_fingerprint: self
+                .release_pubkey_fingerprint
+                .map(|v| sanitize_bounded(&v, 128))
+                .filter(|v| !v.is_empty()),
             default_network: self.default_network,
             default_connection_mode: self.default_connection_mode,
             bootstrap_peers: self
@@ -296,6 +314,15 @@ impl EcosystemConfig {
             }
         }
         if let Ok(Some(overlay)) = Self::load_if_exists(data_ecosystem) {
+            if overlay.installed_version.is_some() {
+                merged.installed_version = overlay.installed_version;
+            }
+            if overlay.install_dir.is_some() {
+                merged.install_dir = overlay.install_dir;
+            }
+            if overlay.release_pubkey_fingerprint.is_some() {
+                merged.release_pubkey_fingerprint = overlay.release_pubkey_fingerprint;
+            }
             if overlay.default_network.is_some() {
                 merged.default_network = overlay.default_network;
             }

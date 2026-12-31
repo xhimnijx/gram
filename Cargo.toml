@@ -28,6 +28,7 @@ members = [
     "gram-rpc",
     "gram-miner",
     "gram-cli-v1",
+    "gram-mobile-ffi",
     "spec/vector-generator",
 ]
 

@@ -11,9 +11,15 @@
 //!   HTTP 403 and JSON-RPC `-32601` *before* the backend is contacted;
 //! * `POST` only, on `/` or `/rpc`, one JSON-RPC 2.0 request object only
 //!   (batch arrays are rejected with HTTP 400);
-//! * request bodies are capped at 512 KiB (`413`), headers and request lines
-//!   are bounded (`431`), and accepted sockets get a 10 second total
-//!   header+body read deadline plus a 10 second write timeout;
+//! * request bodies are capped at 512 KiB (`413`) for every method except
+//!   `sendrawtransaction`, whose real proof-carrying raw transactions exceed
+//!   that size once hex-encoded in JSON; that one method may use up to the
+//!   bounded [`PUBLIC_MAX_SENDRAWTRANSACTION_BODY_BYTES`] hard ceiling. Above
+//!   the regular cap the gateway reads at most a bounded JSON prefix to
+//!   identify the method and rejects every other or undetermined method
+//!   promptly with `413`, all within the same total read deadline. Headers
+//!   and request lines are bounded (`431`), and accepted sockets get a 10
+//!   second total header+body read deadline plus a 10 second write timeout;
 //! * a bounded pool of workers (default 32) with a bounded accept queue;
 //! * per-IP token buckets: reads burst 60 / refill 20 per second and
 //!   `sendrawtransaction` burst 5 / refill 1 per second, tracked separately.
@@ -53,6 +59,7 @@ use gram_rpc::error::{
     ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE_ERROR,
     ERR_RATE_LIMITED, ERR_UNAUTHORIZED, ERR_UNAVAILABLE,
 };
+use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -83,8 +90,22 @@ pub const PUBLIC_MAX_WORKERS: usize = 256;
 pub const PUBLIC_DEFAULT_QUEUE: usize = 256;
 /// Hard upper bound on the accepted-connection queue.
 pub const PUBLIC_MAX_QUEUE: usize = 4096;
-/// Maximum request body accepted by the gateway (512 KiB).
+/// Maximum request body accepted by the gateway for regular methods (512 KiB).
 pub const PUBLIC_MAX_BODY_BYTES: usize = 512 * 1024;
+/// Bounded hard ceiling for `sendrawtransaction` request bodies: 2 MiB plus a
+/// 64 KiB margin for JSON-RPC framing. The node's maximum raw transaction
+/// record is about 1 MiB, so its hex encoding plus the JSON envelope is about
+/// 2 MiB; a real Plonky3 proof is ~322 KiB, and still needs ~650 KiB of JSON.
+/// This ceiling covers the full wire maximum without allowing unbounded
+/// uploads.
+pub const PUBLIC_MAX_SENDRAWTRANSACTION_BODY_BYTES: usize = 2 * 1024 * 1024 + 64 * 1024;
+/// Maximum number of initial body bytes inspected to identify an oversized
+/// request's JSON-RPC `method` (the method normally precedes `params`).
+pub const PUBLIC_BODY_SNIFF_PREFIX_BYTES: usize = 8 * 1024;
+/// Maximum time an oversized request gets to deliver the identifying prefix
+/// before the gateway rejects it as undetermined with `413`. The total request
+/// read deadline still applies if it is earlier.
+pub const PUBLIC_BODY_SNIFF_GRACE: Duration = Duration::from_millis(500);
 /// Default maximum header block size.
 pub const PUBLIC_MAX_HEADER_BYTES: usize = 16 * 1024;
 /// Maximum header fields accepted in one request.
@@ -228,7 +249,9 @@ pub struct PublicWalletRpcConfig {
     pub max_workers: usize,
     /// Bound on accepted connections waiting for a worker.
     pub max_queue: usize,
-    /// Maximum request body bytes (cannot exceed [`PUBLIC_MAX_BODY_BYTES`]).
+    /// Maximum request body bytes for regular methods (cannot exceed
+    /// [`PUBLIC_MAX_BODY_BYTES`]). `sendrawtransaction` may use up to the
+    /// fixed [`PUBLIC_MAX_SENDRAWTRANSACTION_BODY_BYTES`] ceiling.
     pub max_body_bytes: usize,
     /// Maximum header block bytes (cannot exceed [`PUBLIC_MAX_HEADER_BYTES`]).
     pub max_header_bytes: usize,
@@ -1126,6 +1149,53 @@ fn send_timeout_setup_failure(stream: &mut TcpStream) {
     );
 }
 
+/// Inspect a bounded initial JSON-RPC body prefix for a top-level string
+/// `method`. The normal client serializes `method` before `params`, so this
+/// succeeds long before an oversized `sendrawtransaction` body is complete.
+/// Returns `None` unless the prefix contains a complete top-level string
+/// `method` value; the rest of the object need not be present. The caller
+/// treats an undetermined method as oversized and rejects it. A successfully
+/// sniffed method never replaces the full parsed body check in
+/// `handle_json_request`.
+fn sniff_method_prefix(prefix: &[u8]) -> Option<String> {
+    struct MethodSniffer<'a> {
+        found: &'a std::cell::RefCell<Option<String>>,
+    }
+
+    impl<'de> Visitor<'de> for MethodSniffer<'_> {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a JSON-RPC request object")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "method" {
+                    let method = map.next_value::<String>()?;
+                    *self.found.borrow_mut() = Some(method);
+                    // Stop here instead of requiring the closing brace: the
+                    // body prefix is deliberately truncated. Return an error
+                    // so serde_json does not perform its trailing-input
+                    // check; the captured value is all this hint needs. The
+                    // full request is parsed and validated again later.
+                    return Err(serde::de::Error::custom("method prefix identified"));
+                }
+                map.next_value::<IgnoredAny>()?;
+            }
+            Ok(())
+        }
+    }
+
+    let found = std::cell::RefCell::new(None);
+    let mut deserializer = serde_json::Deserializer::from_slice(prefix);
+    let _ = serde::Deserializer::deserialize_map(&mut deserializer, MethodSniffer { found: &found });
+    found.into_inner()
+}
+
 fn serve_connection(state: &GatewayState, stream: &mut TcpStream, peer_ip: IpAddr) {
     if stream
         .set_write_timeout(Some(state.config.write_timeout))
@@ -1248,7 +1318,10 @@ fn serve_connection(state: &GatewayState, stream: &mut TcpStream, peer_ip: IpAdd
         );
         return;
     };
-    if content_length > state.config.max_body_bytes as u64 {
+    // Only the bounded hard ceiling applies at header time. A body above the
+    // regular cap is inspected by method below; everything above the hard
+    // ceiling is rejected here, before any body byte is consumed.
+    if content_length > PUBLIC_MAX_SENDRAWTRANSACTION_BODY_BYTES as u64 {
         let _ = send_error(
             stream,
             413,
@@ -1295,8 +1368,61 @@ fn serve_connection(state: &GatewayState, stream: &mut TcpStream, peer_ip: IpAdd
         let take = leftover.len().min(content_length as usize);
         body.extend_from_slice(&leftover[..take]);
     }
-    while body.len() < content_length as usize {
-        let remaining = content_length as usize - body.len();
+    let body_len = content_length as usize;
+    if body_len > state.config.max_body_bytes {
+        // A body above the regular cap is allowed only for
+        // `sendrawtransaction`. Identify the method from a bounded prefix
+        // before downloading the rest: non-send and undetermined requests are
+        // rejected with 413 promptly. The prefix grace is min'd with the total
+        // read deadline, and an accepted large body is read under that same
+        // original deadline.
+        let prefix_cap = PUBLIC_BODY_SNIFF_PREFIX_BYTES.min(body_len);
+        let sniff_deadline = read_deadline.min(Instant::now() + PUBLIC_BODY_SNIFF_GRACE);
+        let sniffed = loop {
+            if body.len() >= prefix_cap {
+                break sniff_method_prefix(&body[..prefix_cap]);
+            }
+            if let Some(method) = sniff_method_prefix(&body) {
+                break Some(method);
+            }
+            let want = (prefix_cap - body.len()).min(chunk.len());
+            match read_with_deadline(stream, &mut chunk[..want], sniff_deadline) {
+                DeadlineRead::Data(read) => body.extend_from_slice(&chunk[..read]),
+                DeadlineRead::Eof => {
+                    let _ = send_error(
+                        stream,
+                        400,
+                        Value::Null,
+                        ERR_INVALID_REQUEST,
+                        "incomplete request body",
+                        None,
+                        &[],
+                    );
+                    return;
+                }
+                DeadlineRead::Timeout => break sniff_method_prefix(&body),
+                DeadlineRead::TimeoutSetupFailed => {
+                    send_timeout_setup_failure(stream);
+                    return;
+                }
+                DeadlineRead::Failed => return,
+            }
+        };
+        if sniffed.as_deref() != Some("sendrawtransaction") {
+            let _ = send_error(
+                stream,
+                413,
+                Value::Null,
+                ERR_UNAVAILABLE,
+                "request body exceeds the gateway limit",
+                None,
+                &[],
+            );
+            return;
+        }
+    }
+    while body.len() < body_len {
+        let remaining = body_len - body.len();
         let want = remaining.min(chunk.len());
         match read_with_deadline(stream, &mut chunk[..want], read_deadline) {
             DeadlineRead::Data(read) => body.extend_from_slice(&chunk[..read]),
@@ -1603,6 +1729,24 @@ fn handle_json_request(
             return;
         }
     };
+
+    // Defense in depth for the method-aware body cap: the prefix sniff is
+    // only an early-rejection optimization. Re-check the fully parsed body
+    // and its final (last-wins for duplicate keys) method before the allowlist
+    // or backend. This catches duplicate `method` keys that hid a non-send
+    // method after a sniffed `sendrawtransaction`.
+    if body.len() > state.config.max_body_bytes && method != "sendrawtransaction" {
+        let _ = send_error(
+            stream,
+            413,
+            id,
+            ERR_UNAVAILABLE,
+            "request body exceeds the gateway limit",
+            None,
+            &[],
+        );
+        return;
+    }
 
     // The hard allowlist is checked before authentication and before any
     // parameter handling or backend access.

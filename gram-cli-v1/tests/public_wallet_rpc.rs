@@ -13,11 +13,11 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gram_cli_v1::public_rpc::{
     PublicWalletRpcConfig, PublicWalletRpcHandle, PublicWalletRpcToken, PUBLIC_BACKEND_RESPONSE_BYTES,
-    PUBLIC_MAX_BODY_BYTES, PUBLIC_MAX_HEADER_BYTES,
+    PUBLIC_MAX_BODY_BYTES, PUBLIC_MAX_HEADER_BYTES, PUBLIC_MAX_SENDRAWTRANSACTION_BODY_BYTES,
 };
 use gram_node_v1::{NodeV1, NodeV1Config};
 use gram_pow::{subsidy_atoms, tx_merkle_root, CoinbaseOutputV1, CoinbaseV1, Header, MAX_TARGET};
@@ -735,8 +735,9 @@ fn public_wallet_rpc_gateway_enforces_http_body_batch_header_and_scan_limits() {
     .expect("start gateway");
     let addr = gateway.local_addr();
 
-    // Body cap: a declared length above 512 KiB is rejected from headers alone
-    // (no body bytes need to be sent or read).
+    // Body cap: a declared length above 512 KiB, but at/below the
+    // sendrawtransaction hard ceiling, is rejected promptly as undetermined
+    // when no method prefix arrives (no body bytes need to be sent).
     let oversized_head = format!(
         "POST /rpc HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         PUBLIC_MAX_BODY_BYTES + 1
@@ -875,6 +876,118 @@ fn public_wallet_rpc_gateway_enforces_http_body_batch_header_and_scan_limits() {
 
     // GET/path/header framing failures do not reach the backend either.
     assert_eq!(spy.calls(), 6);
+
+    gateway.shutdown();
+    drop(spy);
+}
+
+#[test]
+fn public_wallet_rpc_gateway_allows_only_large_sendrawtransaction_bodies() {
+    let admin = Arc::new(BearerToken::generate().expect("admin token"));
+    let spy = SpyBackend::start(admin.clone());
+    let mut gateway = PublicWalletRpcHandle::start(PublicWalletRpcConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        spy.addr,
+        admin,
+    ))
+    .expect("start gateway");
+    let addr = gateway.local_addr();
+
+    // A regular method with an actual body above 512 KiB is rejected from the
+    // bounded prefix; the backend must never see it.
+    let large_read = rpc_body(
+        json!("large-read"),
+        "getblockchaininfo",
+        Some(json!(["p".repeat(PUBLIC_MAX_BODY_BYTES + 64 * 1024)])),
+    );
+    assert!(large_read.len() > PUBLIC_MAX_BODY_BYTES);
+    let response = send_raw(addr, &build_post(addr, "/rpc", &[], &large_read, None));
+    let body = assert_rpc_error(&response, 413, -32013);
+    assert_eq!(body["id"], Value::Null);
+    assert_eq!(spy.calls(), 0, "oversized read reached the backend");
+
+    // sendrawtransaction above 512 KiB is forwarded up to the bounded hard
+    // ceiling. A real Plonky3 proof needs ~650 KiB of JSON, so this must work.
+    let large_send = rpc_body(
+        json!("large-send"),
+        "sendrawtransaction",
+        Some(json!(["aa".repeat(300_000)])),
+    );
+    assert!(large_send.len() > PUBLIC_MAX_BODY_BYTES);
+    assert!(large_send.len() <= PUBLIC_MAX_SENDRAWTRANSACTION_BODY_BYTES);
+    let response = send_raw(addr, &build_post(addr, "/rpc", &[], &large_send, None));
+    assert_eq!(
+        response.status,
+        200,
+        "large send rejected: {}",
+        String::from_utf8_lossy(&response.body)
+    );
+    let body = response.json();
+    assert_eq!(body["id"], "large-send");
+    assert!(
+        body["result"]["txid"].as_str().is_some(),
+        "large send result: {body}"
+    );
+    assert_eq!(spy.calls(), 1);
+
+    // The method must be identifiable within the bounded prefix. A method
+    // that only appears after >512 KiB of parameters is undetermined and
+    // rejected without reading the rest of the body.
+    let late_method = format!(
+        r#"{{"jsonrpc":"2.0","id":"late-method","params":["{}"],"method":"sendrawtransaction"}}"#,
+        "aa".repeat(300_000)
+    );
+    assert!(late_method.len() > PUBLIC_MAX_BODY_BYTES);
+    let response = send_raw(
+        addr,
+        &build_post(addr, "/rpc", &[], late_method.as_bytes(), None),
+    );
+    assert_rpc_error(&response, 413, -32013);
+    assert_eq!(spy.calls(), 1, "late-method request reached the backend");
+
+    // Duplicate keys: the prefix says sendrawtransaction but the fully parsed
+    // (last-wins) method is getpeerinfo. The post-parse defense rejects it.
+    let duplicate_method = format!(
+        r#"{{"jsonrpc":"2.0","id":"duplicate-method","method":"sendrawtransaction","params":["{}"],"method":"getpeerinfo"}}"#,
+        "aa".repeat(300_000)
+    );
+    assert!(duplicate_method.len() > PUBLIC_MAX_BODY_BYTES);
+    let response = send_raw(
+        addr,
+        &build_post(addr, "/rpc", &[], duplicate_method.as_bytes(), None),
+    );
+    let body = assert_rpc_error(&response, 413, -32013);
+    assert_eq!(body["id"], "duplicate-method");
+    assert_eq!(
+        spy.calls(),
+        1,
+        "duplicate-method request reached the backend"
+    );
+
+    // Header-only oversized requests: one just above the regular cap must be
+    // rejected promptly by the sniff grace (not wait for the 10 s total
+    // deadline); one above the hard ceiling is rejected from headers alone.
+    let started = Instant::now();
+    let header_only = format!(
+        "POST /rpc HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        PUBLIC_MAX_BODY_BYTES + 1
+    );
+    let response = send_raw(addr, header_only.as_bytes());
+    assert_rpc_error(&response, 413, -32013);
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "header-only oversized request waited too long: {:?}",
+        started.elapsed()
+    );
+
+    let over_hard_ceiling = format!(
+        "POST /rpc HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        PUBLIC_MAX_SENDRAWTRANSACTION_BODY_BYTES + 1
+    );
+    let response = send_raw(addr, over_hard_ceiling.as_bytes());
+    let body = assert_rpc_error(&response, 413, -32013);
+    assert_eq!(body["id"], Value::Null);
+    assert_eq!(spy.calls(), 1);
 
     gateway.shutdown();
     drop(spy);

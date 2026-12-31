@@ -7,7 +7,7 @@ cd "$ROOT"
 echo "== Frozen SHA-256 lock =="
 sha256sum -c scripts/frozen_hashes.sha256
 
-echo "== Unsafe-code ban (all 10 active V1 crates) =="
+echo "== Unsafe-code ban (all 11 active V1 crates) =="
 # Path roots for the ten active V1 crates. gram-node (legacy BFT) is excluded
 # deliberately; gram-miner and gram-cli-v1 are first-class active crates.
 crate_paths=(
@@ -21,6 +21,7 @@ crate_paths=(
   gram-node-v1
   gram-miner
   gram-cli-v1
+  gram-gui-v1
 )
 for crate in "${crate_paths[@]}"; do
   if [[ ! -d "$crate/src" ]]; then
@@ -46,9 +47,9 @@ for crate in "${crate_paths[@]}"; do
     exit 1
   fi
 done
-echo "forbid(unsafe_code) and token scan passed for 10 crates"
+echo "forbid(unsafe_code) and token scan passed for 11 crates"
 
-echo "== Forbidden normal/build dependencies (all 10 active V1 crates) =="
+echo "== Forbidden normal/build dependencies (all 11 active V1 crates) =="
 crate_packages=(
   gram-circuit-v1
   gram-pow
@@ -60,6 +61,7 @@ crate_packages=(
   gram-node-v1
   gram-miner
   gram-cli-v1
+  gram-gui-v1
 )
 for crate in "${crate_packages[@]}"; do
   for features in "" "--all-features"; do
@@ -76,6 +78,19 @@ for crate in "${crate_packages[@]}"; do
         END { exit failed }
       '
   done
+done
+
+echo "== Zero GPU crates in gram-gui-v1 (pure-CPU tiny-skia) =="
+for features in "" "--all-features"; do
+  echo "--- gram-gui-v1 ${features:-default} (no GPU) ---"
+  cargo tree -p gram-gui-v1 -e normal,build $features --prefix none |
+    awk '
+      BEGIN {
+        gpu = "^(wgpu.*|naga.*|ash|khronos-egl|glow|metal|d3d12|vulkan.*|gpu-alloc.*|gpu-descriptor.*)$"
+      }
+      $1 ~ gpu { print "FORBIDDEN GPU CRATE: " $0; failed=1 }
+      END { exit failed }
+    '
 done
 
 echo "ALL INVARIANTS PASSED"

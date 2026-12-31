@@ -29,6 +29,7 @@ members = [
     "gram-miner",
     "gram-cli-v1",
     "gram-mobile-ffi",
+    "gram-gui-v1",
     "spec/vector-generator",
 ]
 

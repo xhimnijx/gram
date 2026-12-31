@@ -1,0 +1,38 @@
+[package]
+name = "gram-gui-v1"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Pure-CPU iced desktop wallet, node, gateway, and miner application for Gram pool_v1"
+license = "MIT"
+
+[lib]
+name = "gram_gui_v1"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gram-gui-v1"
+path = "src/main.rs"
+
+[dependencies]
+gram-circuit-v1 = { path = "../gram-circuit-v1" }
+gram-cli-v1 = { path = "../gram-cli-v1" }
+gram-crypto = { path = "../core/gram-crypto", default-features = false, features = ["wallet"] }
+gram-miner = { path = "../gram-miner", default-features = false }
+gram-net = { path = "../gram-net" }
+gram-node-v1 = { path = "../gram-node-v1" }
+gram-pow = { path = "../gram-pow" }
+gram-rpc = { path = "../gram-rpc" }
+gram-storage = { path = "../gram-storage" }
+gram-wallet = { path = "../core/gram-wallet" }
+iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "qr_code", "crisp", "fira-sans", "tokio", "x11", "wayland"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+hex = "=0.4.3"
+zeroize = { version = "=1.9.2", features = ["derive"] }
+getrandom = "=0.3.4"
+subtle = "=2.6.1"
+
+[dev-dependencies]
+gram-storage = { path = "../gram-storage", features = ["test-utils"] }

@@ -174,15 +174,15 @@ def render_html(entries: list[dict[str, str]], pubkey: str, is_placeholder: bool
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Signed Announcements Archive — Gram</title>
   <meta name="description" content="Canonical archive of SLH-DSA (Minisign 2) signed plain-text announcements for Gram at gram.maximgil.com/announcements/.">
-  <link rel="icon" type="image/png" href="../favicon.png">
   <link rel="icon" type="image/svg+xml" href="../favicon.svg">
+  <link rel="icon" type="image/png" href="../favicon.png">
   <link rel="stylesheet" href="../assets/style.css">
 </head>
 <body>
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="../index.html">
-        <img src="../assets/gram-logo.png" alt="Gram logo" width="34" height="34">
+        <img src="../assets/gram-mark.svg" alt="Gram logo" width="34" height="34">
         <span>GRAM</span>
         <span class="brand-tag">pool_v1</span>
       </a>

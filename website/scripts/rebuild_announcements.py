@@ -183,8 +183,7 @@ def render_html(entries: list[dict[str, str]], pubkey: str, is_placeholder: bool
             verify_cmd = (
                 f"curl -fsSLO https://gram.maximgil.com/announcements/{fname}\n"
                 f"curl -fsSLO https://gram.maximgil.com/announcements/{sname}\n"
-                f'minisign -Vm {fname} -x {sname} \\\n'
-                f'  -P "<!-- GRAM_RELEASE_PUBKEY_START -->{esc_pub}<!-- GRAM_RELEASE_PUBKEY_END -->"'
+                f'minisign -Vm {fname} -x {sname} -P "<!-- GRAM_RELEASE_PUBKEY_START -->{esc_pub}<!-- GRAM_RELEASE_PUBKEY_END -->"'
             )
             adv_rows.append(
                 f"""            <article class="announcement-row">
@@ -347,8 +346,7 @@ def render_html(entries: list[dict[str, str]], pubkey: str, is_placeholder: bool
               </div>
               <pre><code>curl -fsSLO https://gram.maximgil.com/announcements/2027-01-01-identity.txt
 curl -fsSLO https://gram.maximgil.com/announcements/2027-01-01-identity.txt.minisig2
-minisign -Vm 2027-01-01-identity.txt -x 2027-01-01-identity.txt.minisig2 \\
-  -P "<!-- GRAM_RELEASE_PUBKEY_START -->{esc_pub}<!-- GRAM_RELEASE_PUBKEY_END -->"</code></pre>
+minisign -Vm 2027-01-01-identity.txt -x 2027-01-01-identity.txt.minisig2 -P "<!-- GRAM_RELEASE_PUBKEY_START -->{esc_pub}<!-- GRAM_RELEASE_PUBKEY_END -->"</code></pre>
             </div>
           </div>
         </div>

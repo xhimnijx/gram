@@ -230,8 +230,7 @@
                     <span>bash</span>
                     <button type="button" class="copy-btn">Copy</button>
                   </div>
-                  <pre><code>minisign -Vm SHA256SUMS -x SHA256SUMS.minisig2 \
-  -P "<!-- GRAM_RELEASE_PUBKEY_START -->U0wo7pUMkYJt5HGxFUPDgS/ASQUHGduCbNvkqJjVGRFb9LQWI5Zu4Qxh<!-- GRAM_RELEASE_PUBKEY_END -->"
+                  <pre><code>minisign -Vm SHA256SUMS -x SHA256SUMS.minisig2 -P "<!-- GRAM_RELEASE_PUBKEY_START -->U0wo7pUMkYJt5HGxFUPDgS/ASQUHGduCbNvkqJjVGRFb9LQWI5Zu4Qxh<!-- GRAM_RELEASE_PUBKEY_END -->"
 
 sha256sum -c SHA256SUMS</code></pre>
                 </div>
@@ -244,8 +243,7 @@ sha256sum -c SHA256SUMS</code></pre>
                     <span>powershell</span>
                     <button type="button" class="copy-btn">Copy</button>
                   </div>
-                  <pre><code>minisign.exe -Vm SHA256SUMS -x SHA256SUMS.minisig2 `
-  -P "<!-- GRAM_RELEASE_PUBKEY_START -->U0wo7pUMkYJt5HGxFUPDgS/ASQUHGduCbNvkqJjVGRFb9LQWI5Zu4Qxh<!-- GRAM_RELEASE_PUBKEY_END -->"
+                  <pre><code>minisign.exe -Vm SHA256SUMS -x SHA256SUMS.minisig2 -P "<!-- GRAM_RELEASE_PUBKEY_START -->U0wo7pUMkYJt5HGxFUPDgS/ASQUHGduCbNvkqJjVGRFb9LQWI5Zu4Qxh<!-- GRAM_RELEASE_PUBKEY_END -->"
 
 Get-FileHash .\gram-gui-v1.exe, .\gram-cli-v1.exe, .\gram-miner.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS</code></pre>

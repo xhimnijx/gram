@@ -3,19 +3,22 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Gram — Post-Quantum Privacy Proof-of-Work Cryptocurrency</title>
-  <meta name="description" content="Gram is a fair-launch, privacy-preserving, post-quantum Proof-of-Work cryptocurrency built from scratch in pure Rust (#![forbid(unsafe_code)]).">
-  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <title>Gram — Post-Quantum Shielded Proof-of-Work Currency</title>
+  <meta name="description" content="Gram is a fair-launch, shielded, post-quantum Proof-of-Work cryptocurrency written in pure Rust with #![forbid(unsafe_code)] and zero classical elliptic-curve or pairing dependencies.">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg?v=2">
   <link rel="icon" type="image/png" href="favicon.png">
-  <link rel="stylesheet" href="assets/style.css">
+  <link rel="stylesheet" href="assets/style.css?v=2">
 </head>
 <body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
   <header class="site-header">
-    <div class="container header-inner">
+    <div class="shell header-inner">
       <a class="brand" href="index.html">
-        <img src="assets/gram-mark.svg" alt="Gram logo" width="34" height="34">
-        <span>GRAM</span>
-        <span class="brand-tag">pool_v1</span>
+        <img src="assets/gram-mark.svg" alt="Gram logo" width="28" height="28">
+        <span class="brand-name">Gram</span>
+        <span class="brand-sep">/</span>
+        <span class="brand-rev">pool_v1</span>
       </a>
       <nav class="site-nav" aria-label="Primary navigation">
         <a href="index.html" aria-current="page">Overview</a>
@@ -27,182 +30,288 @@
     </div>
   </header>
 
-  <main>
+  <div class="ledger-strip" role="region" aria-label="Network status">
+    <div class="shell ledger-strip-inner">
+      <div class="ledger-item is-caution"><span>Status</span><strong>Pre-Launch</strong></div>
+      <div class="ledger-item"><span>Target</span><strong>2027-01-16</strong></div>
+      <div class="ledger-item"><span>Fair Launch</span><strong>0% Premine &middot; 0% ICO &middot; 0% Dev Tax</strong></div>
+      <div class="ledger-item is-emerald"><span>Safety</span><strong>11/11 Crates forbid(unsafe_code)</strong></div>
+    </div>
+  </div>
+
+  <main id="main">
     <section class="hero">
-      <div class="container">
-        <div class="hero-top">
-          <div class="hero-copy">
-            <div class="status-badge">
-              <span class="status-dot" aria-hidden="true"></span>
-              <span>Pre-Launch &middot; Mainnet Target: January 16, 2027 (0% Premine &middot; 0% ICO &middot; 0% Dev Tax)</span>
+      <div class="shell hero-layout">
+        <div class="hero-copy">
+          <h1>Shielded Proof-of-Work Cash, Built Without Classical Curves.</h1>
+          <p class="lead">
+            Gram is a fair-launch, privacy-preserving cryptocurrency written from scratch in pure Rust.
+            Every spend is proved with a transparent hash-based Plonky3 STARK, encrypted with ML-KEM-1024, mined with memory-hard Argon2d, and distributed under offline SLH-DSA signatures.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="downloads.html">Download &amp; Verify</a>
+            <a class="btn" href="spec.html">Read Specification</a>
+          </div>
+          <div class="hero-sublinks">
+            <a class="text-link" href="announcements/index.html">Signed announcements &rarr;</a>
+            <a class="text-link" href="security.html">SLH-DSA trust anchor &rarr;</a>
+            <a class="text-link" href="https://github.com/xhimnijx/gram" rel="noopener noreferrer">Source on GitHub &rarr;</a>
+          </div>
+        </div>
+
+        <aside class="hero-specimen" aria-label="Protocol reference parameters">
+          <div class="specimen-mark">
+            <img src="assets/gram-mark.svg" alt="Gram calibration weight under bell jar" width="92" height="92">
+            <div class="specimen-caption">
+              <strong>REFERENCE STANDARD</strong>
+              pool_v1 / schema v2<br>
+              74 frozen core files
             </div>
-            <h1>Post-Quantum Privacy Cash,<br>Engineered From Block Zero.</h1>
-            <p class="lead">
-              <strong>Gram</strong> is a fair-launch, shielded, post-quantum Proof-of-Work cryptocurrency written from scratch in pure Rust with
-              <code>#![forbid(unsafe_code)]</code> enforced across all 11 active crates and zero classical elliptic-curve, RSA, or pairing dependencies in the protocol.
-            </p>
-            <div class="cta-row">
-              <a class="btn btn-primary" href="downloads.html">Download &amp; Verify</a>
-              <a class="btn" href="announcements/index.html">Signed Announcements</a>
-              <a class="btn" href="spec.html">Architecture &amp; Spec</a>
-              <a class="btn" href="security.html">Security &amp; Trust Anchor</a>
-            </div>
           </div>
-          <div class="hero-emblem" aria-hidden="true">
-            <img src="assets/gram-mark.svg" alt="" width="144" height="144">
-          </div>
-        </div>
-
-        <div class="grid-4 mt-lg">
-          <div class="card">
-            <div class="stat-label">Proof-of-Work</div>
-            <div class="stat-value">Argon2d v1.3</div>
-            <p>8 MiB memory-hard PoW (<code>m=8192 KiB, t=1, p=1</code>), 120s target block time, exact-integer ASERT.</p>
-          </div>
-          <div class="card">
-            <div class="stat-label">Shielded Proofs</div>
-            <div class="stat-value">Plonky3 STARK</div>
-            <p>Transparent hash-based zero-knowledge spend proofs over KoalaBear, Poseidon1, and SHA-512.</p>
-          </div>
-          <div class="card">
-            <div class="stat-label">Note &amp; P2P Crypto</div>
-            <div class="stat-value">ML-KEM-1024</div>
-            <p>NIST FIPS 203 post-quantum KEM + AES-256-GCM for shielded note encryption and mutual P2P handshakes.</p>
-          </div>
-          <div class="card">
-            <div class="stat-label">Release Trust Anchor</div>
-            <div class="stat-value">SLH-DSA (FIPS 205)</div>
-            <p>Stateless hash-based Minisign 2 signatures verified before installing binaries or trusting announcements.</p>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section class="section">
-      <div class="container">
-        <div class="section-kicker">Post-Quantum From Block Zero</div>
-        <h2>Zero Legacy Classical Public-Key Families in Consensus</h2>
-        <p>
-          Legacy cryptocurrencies rely on discrete-logarithm or pairing assumptions (secp256k1, Ed25519, BLS12-381, BN254) that break under Shor's algorithm and cannot be retroactively shielded once public keys hit the chain. Gram's <code>scripts/check_invariants.sh</code> gate enforces that none of those classical or pairing crates enter any active crate's dependency graph.
-        </p>
-
-        <div class="table-wrap mt-md">
-          <table>
-            <thead>
-              <tr>
-                <th>Protocol Layer</th>
-                <th>Legacy Classical Approach</th>
-                <th>Gram (<code>pool_v1</code>) Primitive</th>
-                <th>Quantum Assumption</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td><strong>Spend Authorization &amp; Privacy</strong></td>
-                <td>ECDSA / Schnorr (secp256k1), RingCT (Ed25519), Groth16 / Halo2 pairings</td>
-                <td><strong>Plonky3 Hiding FRI STARK</strong> (KoalaBear field, Poseidon1 native sponge, SHA-512 outer FRI Merkle trees)</td>
-                <td>Hash-only transparency; zero trusted setup, zero elliptic curves or pairings</td>
-              </tr>
-              <tr>
-                <td><strong>Shielded Addresses &amp; Note Encryption</strong></td>
-                <td>ECDH / X25519 stealth keys</td>
-                <td><strong>ML-KEM-1024 (FIPS 203)</strong> + <strong>AES-256-GCM</strong> + 1-byte view tag (<code>gram1...</code>, 1,852-byte ciphertext)</td>
-                <td>Module-LWE KEM + 256-bit symmetric AEAD</td>
-              </tr>
-              <tr>
-                <td><strong>P2P Transport Encryption</strong></td>
-                <td>Plaintext TCP, TLS/ECDH, or Noise XX (X25519)</td>
-                <td><strong>Mutual ephemeral ML-KEM-1024 (<code>GRAMNET1</code>)</strong> + transcript-bound SHA-512 keys + AES-256-GCM + Dandelion++</td>
-                <td>Module-LWE ephemeral key exchange; optional SOCKS5h remote DNS</td>
-              </tr>
-              <tr>
-                <td><strong>Consensus Sybil Resistance</strong></td>
-                <td>SHA-256 ASICs or validator-keyed PoS</td>
-                <td><strong>Argon2d v1.3</strong> (8,192 KiB, 1 pass, 1 lane) over canonical 316-byte headers</td>
-                <td>Memory-hard symmetric hashing (no validator keys in chain ID or consensus)</td>
-              </tr>
-              <tr>
-                <td><strong>Release &amp; Announcement Signing</strong></td>
-                <td>PGP RSA / Ed25519 (Minisign 1 <code>RW...</code>)</td>
-                <td><strong>Minisign 2 SLH-DSA (FIPS 205)</strong> (<code>U0...</code> public keys; classical <code>RW...</code> keys rejected by tooling)</td>
-                <td>Stateless hash-based signatures</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-
-        <div class="callout callout-warn mt-md">
-          <h3>Honest Trade-Offs &amp; Current Limitations</h3>
-          <ul class="clean-list">
-            <li><strong>Pre-launch &amp; independent solo project:</strong> Gram has no live mainnet, no exchange listings, and no independent third-party human security audit yet (see <a href="security.html">Security &amp; Audit Ledger</a>). Do not custody real funds until mainnet launch and verification.</li>
-            <li><strong>Larger post-quantum proofs (~322&ndash;329 KiB):</strong> Hash-based STARK spend proofs are far larger than elliptic-curve SNARKs (hard wire cap 512 KiB; up to 16 regular transactions per 8 MiB block). Gram's default <code>Proofs</code> prune mode strips historical STARK proofs older than 2,000 blocks while keeping headers, 345-byte statements, and 1,852-byte ciphertexts&mdash;reducing historical storage by ~98% while preserving full wallet sync from genesis.</li>
-            <li><strong>Local CPU proving latency:</strong> Generating a real Plonky3 spend proof on CPU takes seconds per spend (all proving runs off the UI thread in <code>gram-gui-v1</code>; keys never leave your device).</li>
-            <li><strong>CPU-first mining at launch:</strong> <code>gram-miner</code> ships with audited solo and Stratum CPU mining; the optional GPU backend is intentionally unimplemented and scheduled for Phase <code>V1-6b</code>.</li>
-            <li><strong>External platform boundaries:</strong> Web transport (HTTPS TLS to browsers) and Android APK signing (<code>apksigner</code> RSA-4096 keystore) are governed by OS/browser platforms outside Gram's Rust consensus layer; every release and APK checksum is additionally signed with Minisign 2 SLH-DSA.</li>
+          <ul class="specimen-list">
+            <li>
+              <span class="specimen-key">PoW</span>
+              <span class="specimen-val">Argon2d v1.3 (8,192 KiB, t=1, p=1)</span>
+            </li>
+            <li>
+              <span class="specimen-key">Proofs</span>
+              <span class="specimen-val">Plonky3 Hiding STARK / SHA-512 FRI</span>
+            </li>
+            <li>
+              <span class="specimen-key">Notes &amp; P2P</span>
+              <span class="specimen-val">ML-KEM-1024 (FIPS 203) + AES-256-GCM</span>
+            </li>
+            <li>
+              <span class="specimen-key">Releases</span>
+              <span class="specimen-val">Minisign 2 SLH-DSA (FIPS 205, U0)</span>
+            </li>
+            <li>
+              <span class="specimen-key">Cadence</span>
+              <span class="specimen-val">120s blocks / Era-1 4h integer ASERT</span>
+            </li>
           </ul>
+        </aside>
+      </div>
+    </section>
+
+    <section class="band">
+      <div class="shell section-grid">
+        <div class="section-rail">
+          <span class="section-num">&sect; 01</span>
+          <div class="section-label">Post-Quantum<br>From Block Zero</div>
+        </div>
+        <div class="section-body">
+          <h2>Zero Classical Public-Key Families in Consensus</h2>
+          <p>
+            Existing cryptocurrencies depend on elliptic curves, discrete logarithms, or pairings (secp256k1, Ed25519, BLS12-381, BN254) that break under Shor's algorithm and cannot be retroactively hidden once keys appear on-chain.
+            Gram's automated <code>scripts/check_invariants.sh</code> gate enforces that no classical curve, RSA, pairing, or legacy-TLS crate enters any active crate's dependency tree.
+          </p>
+
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Layer</th>
+                  <th>Classical Default</th>
+                  <th>Gram (<code>pool_v1</code>)</th>
+                  <th>Assumption</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Spend Privacy</strong></td>
+                  <td>secp256k1 ECDSA, Ed25519 RingCT, Groth16 / Halo2 pairings</td>
+                  <td><strong>Plonky3 Hiding FRI STARK</strong> (KoalaBear, Poseidon1, SHA-512)</td>
+                  <td>Hash-only transparency; no trusted setup, no curves</td>
+                </tr>
+                <tr>
+                  <td><strong>Addresses &amp; Notes</strong></td>
+                  <td>ECDH / X25519 stealth keys</td>
+                  <td><strong>ML-KEM-1024 (FIPS 203)</strong> + AES-256-GCM (<code>gram1...</code>, 1,852 B)</td>
+                  <td>Module-LWE KEM + 256-bit AEAD</td>
+                </tr>
+                <tr>
+                  <td><strong>P2P Transport</strong></td>
+                  <td>Plaintext TCP, TLS/ECDH, Noise XX</td>
+                  <td><strong>Mutual ephemeral ML-KEM-1024 (<code>GRAMNET1</code>)</strong> + AES-256-GCM + Dandelion++</td>
+                  <td>Ephemeral Module-LWE; optional SOCKS5h Tor DNS</td>
+                </tr>
+                <tr>
+                  <td><strong>Consensus PoW</strong></td>
+                  <td>SHA-256 ASICs or validator-keyed PoS</td>
+                  <td><strong>Argon2d v1.3</strong> (8 MiB, 1 pass, 1 lane) over 316-byte headers</td>
+                  <td>Memory-hard symmetric hashing; zero validator keys</td>
+                </tr>
+                <tr>
+                  <td><strong>Release Signing</strong></td>
+                  <td>PGP RSA or Ed25519 (Minisign 1 <code>RW...</code>)</td>
+                  <td><strong>Minisign 2 SLH-DSA (FIPS 205)</strong> (<code>U0...</code>; <code>RW</code> refused)</td>
+                  <td>Stateless hash-based signatures</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
     </section>
 
-    <section class="section">
-      <div class="container">
-        <div class="section-kicker">Fair Launch &amp; Genesis Anchor</div>
-        <h2>0% Premine, 0% ICO, 0% Dev Tax</h2>
-        <div class="grid-2 mt-md">
-          <div class="card">
-            <h3>Verifiable No-Pre-Mine Launch Procedure</h3>
-            <p>
-              Genesis block 0 has <strong>0 subsidy</strong> (<code>subsidy_atoms(0) == 0</code>). The 64-byte chain ID is derived strictly via SHA-512 from the network name, genesis timestamp, and a 32-byte genesis seed&mdash;with validator keys deliberately absent.
-            </p>
-            <p>
-              Ahead of the <strong>January 16, 2027</strong> mainnet target, the exact future Bitcoin block height used as the unpredictable mainnet genesis seed anchor will be published in a SLH-DSA signed announcement at <a href="announcements/index.html">/announcements/</a>. Because nobody&mdash;including the creator&mdash;can know that future Bitcoin block hash in advance, nobody can pre-mine block 1.
-            </p>
-          </div>
-          <div class="card">
-            <h3>Transparent Emission &amp; Maturity Rules</h3>
-            <ul class="clean-list">
-              <li><strong>Initial block reward:</strong> <code>50 GRAM</code> (<code>5,000,000,000</code> atoms) starting at block 1.</li>
-              <li><strong>Halving cadence:</strong> Every <code>1,051,200</code> blocks (~4 years at 120s/block) across 6 halvings (<code>103,477,500 GRAM</code> pre-tail across blocks 1&ndash;6,307,200).</li>
-              <li><strong>Perpetual tail emission:</strong> <code>0.78125 GRAM</code> (<code>78,125,000</code> atoms) per block from height <code>6,307,201+</code> onward to sustain long-term PoW security.</li>
-              <li><strong>Coinbase maturity:</strong> Activates into the shielded tree at <code>H + 100</code>; spendable by wallets at <code>H + 105</code> (106 total confirmations).</li>
-            </ul>
+    <section class="band">
+      <div class="shell section-grid">
+        <div class="section-rail">
+          <span class="section-num">&sect; 02</span>
+          <div class="section-label">Engineering<br>Trade-Offs</div>
+        </div>
+        <div class="section-body">
+          <h2>Honest Constraints &amp; Current Limitations</h2>
+          <p>
+            Post-quantum security carries concrete engineering costs. None of them are hidden behind marketing claims.
+          </p>
+
+          <div class="ruled-list">
+            <div class="ruled-row">
+              <div class="ruled-term">
+                Pre-Launch Status
+                <span class="sub is-caution">No live mainnet</span>
+              </div>
+              <div class="ruled-desc">
+                Independent solo fair-launch project. There is no mainnet, no exchange listing, and no independent third-party human security audit yet (see <a href="security.html">Security &amp; Audit Ledger</a>). Do not custody real funds prior to launch.
+              </div>
+            </div>
+            <div class="ruled-row">
+              <div class="ruled-term">
+                Proof Size (~322&ndash;329 KiB)
+                <span class="sub">Mitigated by Proofs pruning</span>
+              </div>
+              <div class="ruled-desc">
+                Hash-based STARK spend proofs are much larger than curve SNARKs (512 KiB wire cap; 16 regular transactions per 8 MiB block). Default <code>Proofs</code> pruning strips proofs older than 2,000 blocks while retaining 345-byte statements and 1,852-byte ciphertexts, cutting historical disk usage by ~98% without breaking full genesis wallet sync.
+              </div>
+            </div>
+            <div class="ruled-row">
+              <div class="ruled-term">
+                Local Proving Latency
+                <span class="sub">Off-thread CPU prover</span>
+              </div>
+              <div class="ruled-desc">
+                Generating a real Plonky3 STARK proof on CPU takes seconds per spend. Proving runs off the UI thread in <code>gram-gui-v1</code>; spend keys never leave the local machine.
+              </div>
+            </div>
+            <div class="ruled-row">
+              <div class="ruled-term">
+                CPU-First Mining
+                <span class="sub">GPU scheduled in V1-6b</span>
+              </div>
+              <div class="ruled-desc">
+                <code>gram-miner</code> ships with tested solo and Stratum Argon2d CPU mining. The optional GPU backend remains an explicit unimplemented stub scheduled for Phase <code>V1-6b</code>.
+              </div>
+            </div>
+            <div class="ruled-row">
+              <div class="ruled-term">
+                External Platform Boundaries
+                <span class="sub">Browser TLS &amp; Android APK</span>
+              </div>
+              <div class="ruled-desc">
+                Web transport (HTTPS TLS) and Android OS package signing (<code>apksigner</code> RSA-4096) are constrained by browser and OS platforms outside Gram's consensus layer. Every binary and APK checksum is additionally signed offline with Minisign 2 SLH-DSA.
+              </div>
+            </div>
           </div>
         </div>
       </div>
     </section>
 
-    <section class="section">
-      <div class="container">
-        <div class="section-kicker">Desktop, CLI &amp; Ecosystem</div>
-        <h2>Software Built in the Repository</h2>
-        <div class="grid-4 mt-md">
-          <div class="card">
-            <span class="pill pill-emerald mb-sm">Desktop App</span>
-            <h3><code>gram-gui-v1</code></h3>
-            <p>
-              Pure-CPU <code>iced</code> desktop wallet &amp; node (<code>tiny-skia</code>, zero GPU crates) with embedded <code>Proofs</code>-mode <code>NodeV1</code>, Wallet-Only Remote Mode, Cake Wallet&ndash;style transaction inspector, integrated CPU miner, and one-click V1-7a mobile/remote gateway with pairing QR.
-            </p>
+    <section class="band">
+      <div class="shell section-grid">
+        <div class="section-rail">
+          <span class="section-num">&sect; 03</span>
+          <div class="section-label">Fair Launch &amp;<br>Monetary Policy</div>
+        </div>
+        <div class="section-body">
+          <h2>Unpredictable Genesis Anchor &amp; Fixed Schedule</h2>
+          <p>
+            Genesis block 0 creates <strong>0 GRAM</strong> (<code>subsidy_atoms(0) == 0</code>). The 64-byte chain ID is hashed via SHA-512 from the network name, genesis timestamp, and a 32-byte genesis seed.
+            Prior to <strong>January 16, 2027</strong>, an upcoming Bitcoin block height will be named in a SLH-DSA signed bulletin at <a href="announcements/index.html">/announcements/</a> as the mainnet genesis seed anchor, preventing anyone, including the author, from pre-mining block 1.
+          </p>
+
+          <div class="milestone-ruler" aria-label="Emission and maturity milestones">
+            <div class="milestone">
+              <div class="milestone-height">HEIGHT 0</div>
+              <div class="milestone-val">0 GRAM</div>
+              <div class="milestone-note">Genesis block. Zero premine, zero dev tax.</div>
+            </div>
+            <div class="milestone">
+              <div class="milestone-height">HEIGHT 1</div>
+              <div class="milestone-val">50 GRAM</div>
+              <div class="milestone-note">5,000,000,000 atoms initial block reward.</div>
+            </div>
+            <div class="milestone">
+              <div class="milestone-height">H+100 / H+105</div>
+              <div class="milestone-val">Maturity</div>
+              <div class="milestone-note">Activates at H+100; wallet-spendable at H+105.</div>
+            </div>
+            <div class="milestone">
+              <div class="milestone-height">1,051,200</div>
+              <div class="milestone-val">25 GRAM</div>
+              <div class="milestone-note">Halving 1; ASERT shifts 4h &rarr; 48h.</div>
+            </div>
+            <div class="milestone">
+              <div class="milestone-height">6,307,201+</div>
+              <div class="milestone-val">0.78125 GRAM</div>
+              <div class="milestone-note">Perpetual tail after 103,477,500 GRAM pre-tail.</div>
+            </div>
           </div>
-          <div class="card">
-            <span class="pill pill-cyan mb-sm">CLI &amp; Node</span>
-            <h3><code>gram-cli-v1</code> &amp; <code>gram-miner</code></h3>
-            <p>
-              Full command-line wallet, TUI dashboard, cold offline signing, payment proofs, genesis verification, V1-7a public wallet RPC gateway, and standalone solo/Stratum Argon2d CPU miner sharing 100% wallet format parity (<code>wallet.redb</code> + <code>wallet.redb.keys</code>).
-            </p>
-          </div>
-          <div class="card">
-            <span class="pill pill-emerald mb-sm">Windows Installer</span>
-            <h3><code>Gram-Setup.exe</code></h3>
-            <p>
-              Inno Setup bootstrapper embedding hash-pinned x86_64 Minisign 2.0.1 and the hardcoded SLH-DSA public key. Verifies <code>SHA256SUMS.minisig2</code> before downloading or installing any binary, or builds reproducibly from source.
-            </p>
-          </div>
-          <div class="card">
-            <span class="pill pill-gold mb-sm">In Progress &middot; V1-7c</span>
-            <h3>Android Wallet</h3>
-            <p>
-              Backed by the completed <code>gram-mobile-ffi</code> UniFFI Rust&ndash;Kotlin bridge (<code>V1-7b</code>) pairing directly with your own desktop node's V1-7a public wallet RPC gateway while keeping all keys and Plonky3 STARK proofs 100% local.
-            </p>
+
+          <p>
+            See <a href="spec.html#monetary">the full monetary and consensus specification</a> for exact atom counts, halving eras, and ASERT arithmetic.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section class="band">
+      <div class="shell section-grid">
+        <div class="section-rail">
+          <span class="section-num">&sect; 04</span>
+          <div class="section-label">Software<br>Surface</div>
+        </div>
+        <div class="section-body">
+          <h2>Binaries &amp; Tooling in the Repository</h2>
+
+          <div class="ruled-list">
+            <div class="ruled-row">
+              <div class="ruled-term">
+                <code>gram-gui-v1</code>
+                <span class="sub is-emerald">Desktop &middot; Pure-CPU iced</span>
+              </div>
+              <div class="ruled-desc">
+                Cross-platform desktop wallet and node rendered with pure-CPU <code>tiny-skia</code> (zero GPU crates). Runs an embedded <code>Proofs</code>-mode <code>NodeV1</code> or Wallet-Only Remote Mode, includes a full transaction inspector with coinbase maturity tracking, integrated CPU mining, and a one-click V1-7a mobile/remote wallet gateway with pairing QR.
+              </div>
+            </div>
+            <div class="ruled-row">
+              <div class="ruled-term">
+                <code>gram-cli-v1</code> &amp; <code>gram-miner</code>
+                <span class="sub is-emerald">CLI, TUI &amp; Solo/Stratum Miner</span>
+              </div>
+              <div class="ruled-desc">
+                Headless node, encrypted wallet CLI, terminal dashboard, cold offline signing, selective-disclosure payment proofs, genesis verification, V1-7a public wallet RPC edge, and standalone Argon2d CPU miner sharing identical <code>wallet.redb</code> + <code>wallet.redb.keys</code> storage parity with the GUI.
+              </div>
+            </div>
+            <div class="ruled-row">
+              <div class="ruled-term">
+                <code>Gram-Setup.exe</code>
+                <span class="sub is-emerald">Windows Installer &middot; SLH-DSA Verified</span>
+              </div>
+              <div class="ruled-desc">
+                Inno Setup bootstrapper embedding hash-pinned x86_64 Minisign 2.0.1 and the hardcoded SLH-DSA release public key. Verifies <code>SHA256SUMS.minisig2</code> before fetching or installing any binary, supports local reproducible source builds, and preserves <code>%APPDATA%\Gram\</code> wallets on uninstall.
+              </div>
+            </div>
+            <div class="ruled-row">
+              <div class="ruled-term">
+                Android Wallet
+                <span class="sub is-caution">Scheduled &middot; Phase V1-7c</span>
+              </div>
+              <div class="ruled-desc">
+                Backed by the completed <code>gram-mobile-ffi</code> UniFFI Rust&ndash;Kotlin bridge (<code>V1-7b</code>). Pairs with your desktop node's V1-7a gateway while keeping all keys and Plonky3 proving local on-device.
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -210,11 +319,8 @@
   </main>
 
   <footer class="site-footer">
-    <div class="container footer-inner">
-      <div>
-        <strong>Gram Project</strong> &middot; <code>gram.maximgil.com</code><br>
-        Pure static HTML/CSS &middot; Zero trackers, zero cookies, zero third-party requests.
-      </div>
+    <div class="shell footer-inner">
+      <div>gram.maximgil.com &middot; Static HTML/CSS &middot; Zero trackers, zero cookies, zero external requests.</div>
       <div class="footer-links">
         <a href="spec.html">Spec</a>
         <a href="downloads.html">Downloads</a>

@@ -124,10 +124,18 @@ for path in lf_targets:
     if b"\r" in raw:
         errors.append(f"{path}: contains forbidden CR/CRLF byte")
 
-# Also check CSS for external url(http...) imports
+# Also check CSS for external url(http...) imports and verify local @font-face files exist
+import re as _re
 css = (root / "assets" / "style.css").read_text(encoding="utf-8")
 if "http://" in css or "https://" in css or "@import" in css:
     errors.append("assets/style.css contains forbidden external URL or @import")
+for font_ref in _re.findall(r'url\(["\']?([^"\')]+)["\']?\)', css):
+    if font_ref.startswith(("http://", "https://", "//")):
+        errors.append(f"assets/style.css references forbidden external url: {font_ref}")
+    elif not font_ref.startswith("data:"):
+        font_target = (root / "assets" / font_ref).resolve()
+        if not font_target.is_file():
+            errors.append(f"assets/style.css missing local asset: {font_ref} -> {font_target}")
 
 if errors:
     for e in errors:

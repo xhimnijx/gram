@@ -18,8 +18,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gram_cli_v1::tui::sanitize_terminal_text as cli_sanitize;
-use gram_gui_v1::app::{build_address_qr, NavigationState, Tab};
-use gram_gui_v1::backend::{BackendCommand, BackendEvent, BackendHandle};
+use gram_gui_v1::app::{
+    build_address_qr, filter_transactions, reconcile_startup_banner, Banner, BannerKind,
+    NavigationState, Tab, TxFilter,
+};
+use gram_gui_v1::backend::{BackendCommand, BackendEvent, BackendHandle, NodeStatusSnapshot};
 use gram_gui_v1::config::{
     resolve_data_dir, ConnectionMode, EcosystemConfig, GuiConfig, NetworkKind, PruneChoice,
     RemoteNodePreset, UiMode,
@@ -27,9 +30,15 @@ use gram_gui_v1::config::{
 use gram_gui_v1::rpc::PublicWalletRpcClient;
 use gram_gui_v1::sanitize::{display_memo_bytes, sanitize_terminal_text, ActivityLog};
 use gram_gui_v1::wallet_ops::{
-    create_wallet, format_atoms, format_gram, open_wallet, parse_gram_to_atoms, restore_wallet,
-    validate_recipient_address, wallet_paths, AddressValidation,
+    coinbase_required_total_confirmations, coinbase_unlock_height, create_wallet, format_atoms,
+    format_estimated_duration_blocks, format_gram, format_timestamp_utc_and_local, open_wallet,
+    parse_gram_to_atoms, restore_wallet, validate_recipient_address, wallet_paths,
+    AddressValidation, TxCategory, TxDirection, TxHistoryRow, TxMaturityState,
 };
+use gram_pow::{
+    subsidy_atoms, tx_merkle_root, CoinbaseOutputV1, CoinbaseV1, Header, GENESIS_TIME, MAX_TARGET,
+};
+use gram_storage::{BlockBody, BlockTemplate, PruneMode, Storage, ValidationMode};
 use gram_wallet::address::{decode_address_v1, encode_address_v1, AddressV1, NetworkId};
 use gram_wallet::encsnap::open_encrypted_snapshot_v1;
 use gram_wallet::mnemonic::{
@@ -602,4 +611,421 @@ bootstrap_peers = []
     assert_eq!(eco_test.default_network, Some(NetworkKind::Testnet));
     assert_eq!(eco_test.installed_components, vec!["gui"]);
     assert_eq!(GuiConfig::from_ecosystem(&eco_test).network, NetworkKind::Testnet);
+}
+
+#[test]
+fn immature_coinbase_balance_accounting_and_exact_maturity_transition() {
+    let tmp = TempDir::new("coinbase-maturity");
+    let wallet_dir = tmp.path().join("wallet");
+    let chain_db = tmp.path().join("chain.redb");
+
+    // 1. Create a fresh regtest wallet (confirmations = 1).
+    let (mut session, _mnemonic) = create_wallet(
+        &wallet_dir,
+        Zeroizing::new("maturity-test-pass".to_string()),
+        NetworkKind::Regtest,
+        Zeroizing::new(String::new()),
+    )
+    .expect("create_wallet");
+    let primary_addr = session.primary_address().expect("primary address");
+    let wallet_pk = decode_address_v1(&primary_addr).expect("decode addr").pk;
+    let g = session.chain_id();
+
+    // 2. Open SkipPow Storage and initialize genesis block 0.
+    let mut storage = Storage::open_with_mode_and_prune(
+        &chain_db,
+        g,
+        None,
+        ValidationMode::SkipPow,
+        PruneMode::Proofs {
+            keep_blocks: PruneMode::MIN_KEEP_BLOCKS,
+        },
+    )
+    .expect("open SkipPow storage");
+    let genesis_header = Header::new(
+        g,
+        0,
+        [0u8; 64],
+        GENESIS_TIME,
+        MAX_TARGET,
+        storage.empty_state_root(),
+        tx_merkle_root(&[]),
+    );
+    storage
+        .initialize_genesis_with_time(&genesis_header, 0, GENESIS_TIME)
+        .expect("init genesis");
+    let genesis_body = BlockBody::genesis(genesis_header);
+    session.scan_block_body(&genesis_body).expect("scan genesis");
+
+    // 3. Mine 46 coinbase blocks directly to the wallet (50 GRAM = 5,000,000,000 atoms each),
+    //    matching the live regtest scenario that uncovered the `0 atoms • 46 unspent note(s)` bug.
+    let reward_atoms: u64 = 5_000_000_000;
+    let mut timestamp = 1_900_000_000u64;
+    let mut block1_txid_hex = String::new();
+    let mut block1_hash_hex = String::new();
+    let mut block1_ts = 0u64;
+    let mut block46_txid_hex = String::new();
+
+    for height in 1..=46u64 {
+        let h32 = height as u32;
+        let coinbase = CoinbaseV1 {
+            version: 1,
+            height,
+            subsidy: subsidy_atoms(height),
+            fees_total: 0,
+            outputs: vec![CoinbaseOutputV1 {
+                value: reward_atoms,
+                pk: wallet_pk,
+                rho: [h32, h32 + 100, 3, 4],
+                rcm: [h32 + 200, h32 + 300, 7, 8],
+            }],
+        };
+        let body = storage
+            .seal_next_block(BlockTemplate {
+                timestamp,
+                nonce: 0,
+                coinbase,
+                transactions: Vec::new(),
+            })
+            .expect("seal mined block");
+        storage.connect_block(&body).expect("connect mined block");
+        session.scan_block_body(&body).expect("scan mined block");
+        if height == 1 {
+            block1_txid_hex = hex::encode(
+                body.coinbase
+                    .as_ref()
+                    .expect("b1 coinbase")
+                    .coinbase_id()
+                    .expect("b1 cb id"),
+            );
+            block1_hash_hex = hex::encode(body.header.block_id());
+            block1_ts = timestamp;
+        } else if height == 46 {
+            block46_txid_hex = hex::encode(
+                body.coinbase
+                    .as_ref()
+                    .expect("b46 coinbase")
+                    .coinbase_id()
+                    .expect("b46 cb id"),
+            );
+        }
+        timestamp += 120;
+    }
+
+    // 4. Verify exact balance accounting at height 46:
+    //    spendable == 0, pending == immature == 46 * 50 GRAM (230,000,000,000 atoms),
+    //    and spendable + pending == total_unspent ALWAYS holds.
+    let expected_46 = 46 * reward_atoms;
+    let snap46 = session.snapshot().expect("snapshot at 46");
+    assert_eq!(snap46.synced_height, 46);
+    assert_eq!(snap46.spendable_atoms, 0);
+    assert_eq!(snap46.immature_atoms, expected_46);
+    assert_eq!(snap46.pending_atoms, expected_46);
+    assert_eq!(snap46.total_unspent_atoms, expected_46);
+    assert_eq!(
+        snap46.spendable_atoms + snap46.pending_atoms,
+        snap46.total_unspent_atoms
+    );
+    assert_eq!(snap46.unspent_note_count, 46);
+    assert_eq!(snap46.immature_note_count, 46);
+    assert_eq!(snap46.unconfirmed_note_count, 0);
+
+    let history46 = session.history(500).expect("history at 46");
+    assert_eq!(history46.len(), 46);
+    assert!(history46.iter().all(|r| r.category == TxCategory::Mined && r.is_coinbase));
+
+    // Verify tx_detail at height 46 for block 1 (46 confs, 60 remaining, unlocks at 106)
+    // and block 46 (1 conf, 105 remaining, unlocks at 151).
+    let d1_at_46 = session
+        .tx_detail(&block1_txid_hex, None, None)
+        .expect("tx_detail block 1 at 46");
+    assert_eq!(d1_at_46.category, TxCategory::Mined);
+    assert_eq!(d1_at_46.amount_atoms, reward_atoms);
+    assert_eq!(d1_at_46.fee_atoms, 0);
+    assert_eq!(d1_at_46.height, 1);
+    assert_eq!(d1_at_46.confirmations, 46);
+    assert_eq!(d1_at_46.block_hash_hex.as_deref(), Some(block1_hash_hex.as_str()));
+    assert_eq!(d1_at_46.block_timestamp, Some(block1_ts));
+    assert_eq!(d1_at_46.address.as_deref(), Some(primary_addr.as_str()));
+    assert_eq!(
+        d1_at_46.maturity,
+        TxMaturityState::ImmatureCoinbase {
+            confirmations: 46,
+            required_confirmations: 106,
+            consensus_activation_height: 101,
+            unlock_height: 106,
+            remaining_blocks: 60,
+        }
+    );
+    assert_eq!(d1_at_46.notes.len(), 1);
+    assert!(d1_at_46.notes[0].is_coinbase);
+    assert_eq!(d1_at_46.notes[0].value_atoms, reward_atoms);
+    assert_eq!(d1_at_46.notes[0].commitment_hex.len(), 96);
+    assert_eq!(d1_at_46.notes[0].nullifier_hex.len(), 96);
+    assert!(d1_at_46.notes[0]
+        .status_label
+        .contains("Immature — unlocks at height 106"));
+    assert_eq!(d1_at_46.notes[0].leaf_index, None);
+
+    let d46_at_46 = session
+        .tx_detail(&block46_txid_hex, None, None)
+        .expect("tx_detail block 46 at 46");
+    assert_eq!(
+        d46_at_46.maturity,
+        TxMaturityState::ImmatureCoinbase {
+            confirmations: 1,
+            required_confirmations: 106,
+            consensus_activation_height: 146,
+            unlock_height: 151,
+            remaining_blocks: 105,
+        }
+    );
+
+    // 5. Advance chain with other-miner blocks 47..=105 (1 block BEFORE block 1 matures).
+    for height in 47..=105u64 {
+        let h32 = height as u32;
+        let coinbase = CoinbaseV1 {
+            version: 1,
+            height,
+            subsidy: subsidy_atoms(height),
+            fees_total: 0,
+            outputs: vec![CoinbaseOutputV1 {
+                value: 1,
+                pk: [h32 + 5000, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+                rho: [h32, h32 + 1000, 3, 4],
+                rcm: [h32 + 2000, h32 + 3000, 7, 8],
+            }],
+        };
+        let body = storage
+            .seal_next_block(BlockTemplate {
+                timestamp,
+                nonce: 0,
+                coinbase,
+                transactions: Vec::new(),
+            })
+            .expect("seal dummy block");
+        storage.connect_block(&body).expect("connect dummy block");
+        session.scan_block_body(&body).expect("scan dummy block");
+        timestamp += 120;
+    }
+
+    let snap105 = session.snapshot().expect("snapshot at 105");
+    assert_eq!(snap105.synced_height, 105);
+    assert_eq!(snap105.spendable_atoms, 0, "block 1 is still 1 block short of maturity at 105");
+    assert_eq!(snap105.pending_atoms, expected_46);
+    assert_eq!(
+        snap105.spendable_atoms + snap105.pending_atoms,
+        snap105.total_unspent_atoms
+    );
+    let d1_at_105 = session
+        .tx_detail(&block1_txid_hex, None, None)
+        .expect("tx_detail block 1 at 105");
+    assert_eq!(
+        d1_at_105.maturity,
+        TxMaturityState::ImmatureCoinbase {
+            confirmations: 105,
+            required_confirmations: 106,
+            consensus_activation_height: 101,
+            unlock_height: 106,
+            remaining_blocks: 1,
+        }
+    );
+
+    // 6. Mine block 106 (exact maturity height for block 1: H + 100 + 6 - 1 = 106).
+    let cb106 = CoinbaseV1 {
+        version: 1,
+        height: 106,
+        subsidy: subsidy_atoms(106),
+        fees_total: 0,
+        outputs: vec![CoinbaseOutputV1 {
+            value: 1,
+            pk: [6106, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            rho: [106, 1106, 3, 4],
+            rcm: [2106, 3106, 7, 8],
+        }],
+    };
+    let body106 = storage
+        .seal_next_block(BlockTemplate {
+            timestamp,
+            nonce: 0,
+            coinbase: cb106,
+            transactions: Vec::new(),
+        })
+        .expect("seal block 106");
+    storage.connect_block(&body106).expect("connect block 106");
+    session.scan_block_body(&body106).expect("scan block 106");
+
+    let snap106 = session.snapshot().expect("snapshot at 106");
+    assert_eq!(snap106.synced_height, 106);
+    assert_eq!(
+        snap106.spendable_atoms, reward_atoms,
+        "block 1 coinbase must transition cleanly into spendable at height 106"
+    );
+    assert_eq!(snap106.immature_atoms, 45 * reward_atoms);
+    assert_eq!(snap106.pending_atoms, 45 * reward_atoms);
+    assert_eq!(snap106.immature_note_count, 45);
+    assert_eq!(snap106.unspent_note_count, 46);
+    assert_eq!(
+        snap106.spendable_atoms + snap106.pending_atoms,
+        snap106.total_unspent_atoms
+    );
+
+    let d1_at_106 = session
+        .tx_detail(&block1_txid_hex, None, None)
+        .expect("tx_detail block 1 at 106");
+    assert_eq!(
+        d1_at_106.maturity,
+        TxMaturityState::Confirmed {
+            confirmations: 106,
+            unlocked_at_height: 106,
+        }
+    );
+    assert_eq!(d1_at_106.notes.len(), 1);
+    assert_eq!(d1_at_106.notes[0].status_label, "Unspent (Spendable)");
+    assert!(
+        d1_at_106.notes[0].leaf_index.is_some(),
+        "activated mature coinbase must expose its Merkle tree leaf index"
+    );
+}
+
+#[test]
+fn tx_filter_search_and_maturity_formatters() {
+    assert_eq!(coinbase_required_total_confirmations(1), 106);
+    assert_eq!(coinbase_required_total_confirmations(6), 106);
+    assert_eq!(coinbase_required_total_confirmations(10), 110);
+    assert_eq!(coinbase_unlock_height(1, 1), 106);
+    assert_eq!(coinbase_unlock_height(46, 1), 151);
+
+    assert_eq!(format_estimated_duration_blocks(0), "Unlocked");
+    assert_eq!(format_estimated_duration_blocks(1), "~2m");
+    assert_eq!(format_estimated_duration_blocks(60), "~2h 00m");
+    assert!(format_timestamp_utc_and_local(1_700_000_000).contains("2023-11-14 22:13:20 UTC"));
+
+    let mk = |txid: &str, dir: TxDirection, cat: TxCategory, height: u64, memo: &str, mat: TxMaturityState| {
+        TxHistoryRow {
+            txid_hex: txid.to_string(),
+            direction: dir,
+            category: cat,
+            amount_atoms: 5_000_000_000,
+            fee_atoms: if cat.is_outgoing() { 10_000 } else { 0 },
+            height,
+            confirmed: true,
+            confirmations: 10,
+            is_coinbase: cat == TxCategory::Mined,
+            maturity: mat,
+            memo: memo.to_string(),
+            has_cached_proof: cat.is_outgoing(),
+        }
+    };
+
+    let rows = vec![
+        mk(
+            "aaaa1111",
+            TxDirection::Incoming,
+            TxCategory::Mined,
+            46,
+            "",
+            TxMaturityState::ImmatureCoinbase {
+                confirmations: 46,
+                required_confirmations: 106,
+                consensus_activation_height: 146,
+                unlock_height: 151,
+                remaining_blocks: 60,
+            },
+        ),
+        mk(
+            "bbbb2222",
+            TxDirection::Incoming,
+            TxCategory::Received,
+            45,
+            "Coffee payment",
+            TxMaturityState::Confirmed {
+                confirmations: 12,
+                unlocked_at_height: 45,
+            },
+        ),
+        mk(
+            "cccc3333",
+            TxDirection::Outgoing,
+            TxCategory::Sent,
+            44,
+            "Invoice #99",
+            TxMaturityState::Confirmed {
+                confirmations: 13,
+                unlocked_at_height: 44,
+            },
+        ),
+        mk(
+            "dddd4444",
+            TxDirection::Outgoing,
+            TxCategory::SelfTransfer,
+            43,
+            "Consolidate",
+            TxMaturityState::Confirmed {
+                confirmations: 14,
+                unlocked_at_height: 43,
+            },
+        ),
+    ];
+
+    assert_eq!(rows[0].maturity.compact_label(), "Immature (46/106)");
+    assert_eq!(rows[1].maturity.compact_label(), "Confirmed (12 confs)");
+    assert_eq!(filter_transactions(&rows, TxFilter::All, "").len(), 4);
+    assert_eq!(filter_transactions(&rows, TxFilter::Mined, "").len(), 1);
+    assert_eq!(filter_transactions(&rows, TxFilter::Received, "").len(), 1);
+    assert_eq!(filter_transactions(&rows, TxFilter::Sent, "").len(), 2);
+
+    // Search by memo, height, and TXID (case-insensitive)
+    let by_memo = filter_transactions(&rows, TxFilter::All, "coffee");
+    assert_eq!(by_memo.len(), 1);
+    assert_eq!(by_memo[0].txid_hex, "bbbb2222");
+
+    let by_height = filter_transactions(&rows, TxFilter::All, "46");
+    assert_eq!(by_height.len(), 1);
+    assert_eq!(by_height[0].txid_hex, "aaaa1111");
+
+    let by_txid = filter_transactions(&rows, TxFilter::Sent, "CCCC");
+    assert_eq!(by_txid.len(), 1);
+    assert_eq!(by_txid[0].txid_hex, "cccc3333");
+}
+
+#[test]
+fn startup_banner_auto_clears_when_node_ready() {
+    let mut banner = Some(Banner {
+        kind: BannerKind::NodeStartup,
+        text: "Starting embedded NodeV1 (regtest, prune=proofs)...".to_string(),
+    });
+
+    // While still disconnected, the startup banner remains visible.
+    let not_ready = NodeStatusSnapshot {
+        connected: false,
+        local_node_running: false,
+        ..NodeStatusSnapshot::default()
+    };
+    reconcile_startup_banner(&mut banner, &not_ready);
+    assert!(banner.is_some(), "startup banner must stay while node is starting");
+
+    // As soon as NodeStatus transitions to connected/ready, the startup banner clears automatically.
+    let ready = NodeStatusSnapshot {
+        connected: true,
+        local_node_running: true,
+        height: 46,
+        ..NodeStatusSnapshot::default()
+    };
+    reconcile_startup_banner(&mut banner, &ready);
+    assert!(
+        banner.is_none(),
+        "stale startup banner must auto-clear once node enters Ready state"
+    );
+
+    // Non-startup banners (e.g. user error or copy success) MUST NOT be cleared by NodeStatus ticks.
+    let mut err_banner = Some(Banner {
+        kind: BannerKind::Error,
+        text: "Manual send error".to_string(),
+    });
+    reconcile_startup_banner(&mut err_banner, &ready);
+    assert!(
+        err_banner.is_some(),
+        "non-startup error banner must remain visible until dismissed"
+    );
 }

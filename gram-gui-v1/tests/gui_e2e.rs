@@ -28,9 +28,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gram_cli_v1::public_rpc::{PublicWalletRpcConfig, PublicWalletRpcHandle, PublicWalletRpcToken};
+use gram_gui_v1::app::{reconcile_startup_banner, Banner, BannerKind};
 use gram_gui_v1::backend::{
     BackendCommand, BackendEvent, BackendHandle, GatewayStatusSnapshot, NodeStatusSnapshot,
 };
+use gram_gui_v1::wallet_ops::{TxCategory, TxDetail, TxMaturityState};
 use gram_gui_v1::config::{node_db_path, public_gateway_token_path, ConnectionMode, NetworkKind};
 use gram_gui_v1::rpc::PublicWalletRpcClient;
 use gram_node_v1::{NodeV1, NodeV1Config};
@@ -310,9 +312,9 @@ fn e2e_wallet_only_remote_mode_real_plonky3_spend_and_proof() {
 
     // 4. Sync Sender via Wallet-Only Remote Mode -> verify matured 20 GRAM spendable.
     //    (Frozen `PowWallet::scan_block` runs Argon2id snapshot sealing per block;
-    //    under QEMU TCG emulation 107 blocks take ~2-3 minutes.)
+    //    under throttled/contended QEMU TCG emulation 107 blocks can take 8-14 minutes.)
     sender.send(BackendCommand::SyncWallet).unwrap();
-    let synced_sender = wait_for(&sender, Duration::from_secs(480), "sender sync", |evt| {
+    let synced_sender = wait_for(&sender, Duration::from_secs(1200), "sender sync", |evt| {
         match evt {
             BackendEvent::SyncFinished { snapshot, .. } => Some(snapshot),
             BackendEvent::Error(err) => panic!("sender sync failed: {err}"),
@@ -375,7 +377,7 @@ fn e2e_wallet_only_remote_mode_real_plonky3_spend_and_proof() {
     // 7. Sync Recipient over V1-7a public gateway -> verify balance & sanitized memo.
     recipient.send(BackendCommand::SyncWallet).unwrap();
     let (recip_snap, recip_history) =
-        wait_for(&recipient, Duration::from_secs(480), "recipient sync", |evt| match evt {
+        wait_for(&recipient, Duration::from_secs(1200), "recipient sync", |evt| match evt {
             BackendEvent::SyncFinished {
                 snapshot, history, ..
             } => Some((snapshot, history)),
@@ -416,6 +418,77 @@ fn e2e_wallet_only_remote_mode_real_plonky3_spend_and_proof() {
     assert_eq!(verified.recipient_address, recipient_addr);
     assert_eq!(verified.memo, "Order #77 \\u{202e}verified");
 
+    // 9. Cake Wallet-style Transaction Details inspection over V1-7a public RPC gateway
+    //    (verifies header hash + timestamp enrichment, sanitized memo, notes, and proof flag).
+    recipient
+        .send(BackendCommand::InspectTransaction {
+            txid_hex: outcome.txid_hex.clone(),
+        })
+        .unwrap();
+    let recip_detail: TxDetail = wait_for(
+        &recipient,
+        Duration::from_secs(15),
+        "recipient tx detail",
+        |evt| match evt {
+            BackendEvent::TxDetailLoaded(d) => Some(d),
+            BackendEvent::Error(err) => panic!("recipient inspect failed: {err}"),
+            _ => None,
+        },
+    );
+    assert_eq!(recip_detail.category, TxCategory::Received);
+    assert_eq!(recip_detail.amount_atoms, send_atoms);
+    assert_eq!(recip_detail.height, 107);
+    assert_eq!(recip_detail.confirmations, 2);
+    assert_eq!(
+        recip_detail.maturity,
+        TxMaturityState::Confirmed {
+            confirmations: 2,
+            unlocked_at_height: 107,
+        }
+    );
+    assert!(recip_detail.block_hash_hex.as_ref().is_some_and(|h| h.len() == 128));
+    assert!(recip_detail.block_timestamp.is_some());
+    assert_eq!(recip_detail.memo, "Order #77 \\u{202e}verified");
+    assert_eq!(recip_detail.notes.len(), 1);
+    assert!(!recip_detail.notes[0].is_coinbase);
+    assert_eq!(recip_detail.notes[0].value_atoms, send_atoms);
+    assert_eq!(recip_detail.notes[0].status_label, "Unspent (Spendable)");
+    assert!(recip_detail.notes[0].leaf_index.is_some());
+
+    // Sync Sender to 108 and inspect the outgoing transaction as well.
+    sender.send(BackendCommand::SyncWallet).unwrap();
+    wait_for(&sender, Duration::from_secs(120), "sender sync to 108", |evt| match evt {
+        BackendEvent::SyncFinished { synced_height, .. } if synced_height == 108 => Some(()),
+        BackendEvent::Error(err) => panic!("sender post-send sync failed: {err}"),
+        _ => None,
+    });
+    sender
+        .send(BackendCommand::InspectTransaction {
+            txid_hex: outcome.txid_hex.clone(),
+        })
+        .unwrap();
+    let sender_detail: TxDetail = wait_for(
+        &sender,
+        Duration::from_secs(15),
+        "sender tx detail",
+        |evt| match evt {
+            BackendEvent::TxDetailLoaded(d) => Some(d),
+            BackendEvent::Error(err) => panic!("sender inspect failed: {err}"),
+            _ => None,
+        },
+    );
+    assert_eq!(sender_detail.category, TxCategory::Sent);
+    assert_eq!(sender_detail.amount_atoms, send_atoms);
+    assert_eq!(sender_detail.fee_atoms, fee_atoms);
+    assert!(sender_detail.has_payment_proof);
+    assert_eq!(sender_detail.address.as_deref(), Some(recipient_addr.as_str()));
+    assert_eq!(sender_detail.memo, "Order #77 \\u{202e}verified");
+    assert!(sender_detail.block_hash_hex.is_some());
+    assert!(sender_detail.block_timestamp.is_some());
+    assert_eq!(sender_detail.notes.len(), 1);
+    assert_eq!(sender_detail.notes[0].role, "Change Output");
+    assert_eq!(sender_detail.notes[0].value_atoms, outcome.change_atoms);
+
     // Clean shutdown of GUI backends, gateway, and node.
     sender.shutdown();
     recipient.shutdown();
@@ -453,14 +526,30 @@ fn e2e_embedded_local_node_and_public_gateway_toggle() {
         })
         .unwrap();
 
-    // Embedded strict NodeV1 mines real Argon2d genesis block 0 once and starts RPC.
+    // Embedded strict NodeV1 starts RPC; verify startup banner event is emitted
+    // and auto-clears once NodeStatus transitions to Ready.
+    let mut startup_banner: Option<Banner> = None;
     let status = wait_for(&backend, Duration::from_secs(120), "embedded NodeV1 ready", |evt| {
         match evt {
-            BackendEvent::NodeStatus(s) if s.connected && s.local_node_running => Some(s),
+            BackendEvent::NodeStarting(msg) => {
+                startup_banner = Some(Banner {
+                    kind: BannerKind::NodeStartup,
+                    text: msg,
+                });
+                None
+            }
+            BackendEvent::NodeStatus(s) if s.connected && s.local_node_running => {
+                reconcile_startup_banner(&mut startup_banner, &s);
+                Some(s)
+            }
             BackendEvent::Error(err) => panic!("embedded node startup failed: {err}"),
             _ => None,
         }
     });
+    assert!(
+        startup_banner.is_none(),
+        "startup banner must auto-clear once embedded NodeV1 transitions to Ready"
+    );
     assert_eq!(status.connection_mode, ConnectionMode::Local);
     assert_eq!(status.prune_mode_label, "proofs");
     assert_eq!(status.height, 0);

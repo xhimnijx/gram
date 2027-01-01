@@ -10,6 +10,7 @@ pub mod overview;
 pub mod proofs;
 pub mod receive;
 pub mod send;
+pub mod tx_detail;
 
 use iced::widget::{
     button, column, container, opaque, progress_bar, row, rule, scrollable, space, stack, text,
@@ -106,6 +107,12 @@ pub fn view_root(app: &GramApp) -> Element<'_, Message> {
         return stack![base, overlay].into();
     }
 
+    // Cake Wallet-style full Transaction Details overlay (preserves Overview scroll)
+    if let Some(detail) = &app.selected_tx_detail {
+        let overlay = tx_detail::view(detail, app.banner.as_ref());
+        return stack![base, overlay].into();
+    }
+
     base
 }
 
@@ -117,7 +124,9 @@ fn view_unlocked_shell(app: &GramApp) -> Element<'_, Message> {
 
     if let Some(banner) = &app.banner {
         let (bg, border, ink) = match banner.kind {
-            BannerKind::Info => (theme::BG_CARD_ALT, theme::CYAN, theme::TEXT_PRIMARY),
+            BannerKind::NodeStartup | BannerKind::Info => {
+                (theme::BG_CARD_ALT, theme::CYAN, theme::TEXT_PRIMARY)
+            }
             BannerKind::Success => (theme::SUCCESS_BG, theme::ACCENT, theme::TEXT_PRIMARY),
             BannerKind::Error => (theme::DANGER_BG, theme::DANGER, theme::TEXT_PRIMARY),
         };

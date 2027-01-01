@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Local, Utc};
 use gram_circuit_v1::native::{compute_merkle_root_v1, hash_leaf_v1};
 use gram_circuit_v1::types::Val;
 use gram_circuit_v1::{ProofV1, StatementV1, MAX_PROOF_V1_BYTES, STATEMENT_V1_BYTES};
@@ -16,7 +17,7 @@ use gram_pow::{
     classify_tx_kind_v1, decode_digest_v1, decode_exit_openings_v1, encode_digest_v1,
     encode_exit_openings_v1, hash_pool_v1, note_aead_aad_v1, note_commitment_v1, DigestV1,
     TxKindV1, ATOMS_PER_GRAM, CT_V1_AEAD_RANGE, CT_V1_KEM_LEN, CT_V1_KEM_RANGE, CT_V1_LEN,
-    EXIT_OPENINGS_V1_LEN,
+    EXIT_OPENINGS_V1_LEN, MATURITY_BLOCKS, TARGET_SPACING,
 };
 use gram_storage::{BlockBody, BlockTransaction, TxKind};
 use gram_wallet::address::{decode_address_v1, encode_address_v1, AddressV1, NetworkId};
@@ -32,7 +33,10 @@ use gram_wallet::mnemonic::{
     wallet_keys_from_master_v1, ARGON2_PRODUCTION_V1,
 };
 use gram_wallet::payment::{verify_payment_proof_v1, PaymentProofV1};
-use gram_wallet::pow::{NoteStatus, PendingStatus, PowWallet, PowWalletError, RealSpendProverV1};
+use gram_wallet::pow::{
+    NoteOrigin, NoteStatus, PendingStatus, PowWallet, PowWalletError, RealSpendProverV1,
+    COINBASE_WALLET_CONFIRMATIONS,
+};
 use gram_wallet::{
     aead_key_nonce_v1, canonical_words_v1, digest_to_field_v1, field_to_digest_v1, ScanTelemetry,
     WalletKeys,
@@ -74,6 +78,55 @@ pub fn format_gram(atoms: u64) -> String {
 /// Format an integer atom count with thousands separators and unit suffix.
 pub fn format_atoms(atoms: u64) -> String {
     format!("{} atoms", format_u64_commas(atoms))
+}
+
+/// Format a Unix timestamp cleanly in both UTC and local time.
+pub fn format_timestamp_utc_and_local(unix_secs: u64) -> String {
+    let Ok(secs) = i64::try_from(unix_secs) else {
+        return format!("{unix_secs} (unix)");
+    };
+    let Some(utc) = DateTime::<Utc>::from_timestamp(secs, 0) else {
+        return format!("{unix_secs} (unix)");
+    };
+    let local: DateTime<Local> = utc.with_timezone(&Local);
+    format!(
+        "{} UTC  (Local: {})",
+        utc.format("%Y-%m-%d %H:%M:%S"),
+        local.format("%Y-%m-%d %H:%M:%S %:z")
+    )
+}
+
+/// Estimate human-readable remaining unlock time from a block count using the
+/// consensus target block spacing (`TARGET_SPACING = 120` seconds).
+pub fn format_estimated_duration_blocks(remaining_blocks: u64) -> String {
+    if remaining_blocks == 0 {
+        return "Unlocked".to_string();
+    }
+    let total_secs = remaining_blocks.saturating_mul(TARGET_SPACING);
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    if hours > 0 {
+        format!("~{hours}h {mins:02}m")
+    } else if mins > 0 {
+        format!("~{mins}m")
+    } else {
+        "< 1m".to_string()
+    }
+}
+
+/// Exact coinbase wallet-spendable confirmation requirement for a given
+/// wallet `normal_confirmations`: consensus activation (`MATURITY_BLOCKS = 100`)
+/// plus `max(COINBASE_WALLET_CONFIRMATIONS = 6, normal_confirmations)` blocks.
+pub fn coinbase_required_total_confirmations(normal_confirmations: u64) -> u64 {
+    MATURITY_BLOCKS.saturating_add(COINBASE_WALLET_CONFIRMATIONS.max(normal_confirmations))
+}
+
+/// Exact block height at which a coinbase mined at `created_height` becomes
+/// spendable by `PowWallet` (`created_height + 100 + max(6, normal_confs) - 1`).
+pub fn coinbase_unlock_height(created_height: u64, normal_confirmations: u64) -> u64 {
+    created_height
+        .saturating_add(coinbase_required_total_confirmations(normal_confirmations))
+        .saturating_sub(1)
 }
 
 pub fn format_u64_commas(value: u64) -> String {
@@ -266,22 +319,170 @@ pub struct WalletSnapshot {
     pub chain_id_hex: String,
     pub synced_height: u64,
     pub spendable_atoms: u64,
+    /// Exact sum of all non-spendable unspent notes: immature coinbase +
+    /// under-confirmation incoming + reserved outgoing inputs.
+    /// Invariant: `spendable_atoms + pending_atoms == total_unspent_atoms`.
     pub pending_atoms: u64,
+    pub immature_atoms: u64,
+    pub unconfirmed_atoms: u64,
+    pub reserved_atoms: u64,
+    pub total_unspent_atoms: u64,
     pub unspent_note_count: u64,
+    pub immature_note_count: u64,
+    pub unconfirmed_note_count: u64,
     pub tx_count: u64,
     pub confirmations: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxCategory {
+    Mined,
+    Received,
+    Sent,
+    SelfTransfer,
+}
+
+impl TxCategory {
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Self::Mined => "MINED",
+            Self::Received => "RECEIVED",
+            Self::Sent => "SENT",
+            Self::SelfTransfer => "SELF",
+        }
+    }
+
+    pub fn detail_label(self) -> &'static str {
+        match self {
+            Self::Mined => "Mined / Coinbase Reward",
+            Self::Received => "Received Shielded Transfer",
+            Self::Sent => "Sent Shielded Transfer",
+            Self::SelfTransfer => "Self Transfer",
+        }
+    }
+
+    pub fn is_outgoing(self) -> bool {
+        matches!(self, Self::Sent | Self::SelfTransfer)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxMaturityState {
+    ImmatureCoinbase {
+        confirmations: u64,
+        required_confirmations: u64,
+        consensus_activation_height: u64,
+        unlock_height: u64,
+        remaining_blocks: u64,
+    },
+    Pending {
+        confirmations: u64,
+        required_confirmations: u64,
+        unlock_height: u64,
+        remaining_blocks: u64,
+    },
+    Confirmed {
+        confirmations: u64,
+        unlocked_at_height: u64,
+    },
+}
+
+impl TxMaturityState {
+    pub fn compact_label(self) -> String {
+        match self {
+            Self::ImmatureCoinbase {
+                confirmations,
+                required_confirmations,
+                ..
+            } => format!("Immature ({confirmations}/{required_confirmations})"),
+            Self::Pending {
+                confirmations,
+                required_confirmations,
+                ..
+            } => format!("Pending ({confirmations}/{required_confirmations})"),
+            Self::Confirmed { confirmations, .. } => {
+                if confirmations == 1 {
+                    "Confirmed (1 conf)".to_string()
+                } else if confirmations > 1 {
+                    format!("Confirmed ({confirmations} confs)")
+                } else {
+                    "Confirmed".to_string()
+                }
+            }
+        }
+    }
+
+    pub fn is_spendable(self) -> bool {
+        matches!(self, Self::Confirmed { .. })
+    }
+
+    pub fn progress_fraction(self) -> f32 {
+        match self {
+            Self::ImmatureCoinbase {
+                confirmations,
+                required_confirmations,
+                ..
+            }
+            | Self::Pending {
+                confirmations,
+                required_confirmations,
+                ..
+            } => {
+                if required_confirmations == 0 {
+                    1.0
+                } else {
+                    (confirmations as f32 / required_confirmations as f32).clamp(0.0, 1.0)
+                }
+            }
+            Self::Confirmed { .. } => 1.0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TxHistoryRow {
     pub txid_hex: String,
     pub direction: TxDirection,
+    pub category: TxCategory,
     pub amount_atoms: u64,
     pub fee_atoms: u64,
     pub height: u64,
     pub confirmed: bool,
+    pub confirmations: u64,
+    pub is_coinbase: bool,
+    pub maturity: TxMaturityState,
     pub memo: String,
     pub has_cached_proof: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxNoteDetail {
+    pub role: String,
+    pub value_atoms: u64,
+    pub status_label: String,
+    pub commitment_hex: String,
+    pub nullifier_hex: String,
+    pub leaf_index: Option<u64>,
+    pub is_coinbase: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxDetail {
+    pub txid_hex: String,
+    pub category: TxCategory,
+    pub amount_atoms: u64,
+    pub fee_atoms: u64,
+    pub height: u64,
+    pub confirmed: bool,
+    pub confirmations: u64,
+    pub maturity: TxMaturityState,
+    pub block_hash_hex: Option<String>,
+    pub block_timestamp: Option<u64>,
+    pub address_label: String,
+    pub address: Option<String>,
+    pub memo: String,
+    pub has_payment_proof: bool,
+    pub notes: Vec<TxNoteDetail>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -346,6 +547,7 @@ struct OutgoingExtra {
     amount: u64,
     fee: u64,
     memo: Vec<u8>,
+    recipient_pk: DigestV1,
 }
 
 #[derive(Clone, Debug)]
@@ -354,6 +556,8 @@ struct SessionPendingOutgoing {
     amount: u64,
     fee: u64,
     memo: Vec<u8>,
+    recipient_address: String,
+    recipient_pk: DigestV1,
 }
 
 /// Unlocked in-memory wallet session. Dropping this value drops `PowWallet`
@@ -372,6 +576,8 @@ pub struct WalletSession {
     outgoing_extras: HashMap<[u8; 64], OutgoingExtra>,
     session_pending: HashMap<[u8; 64], SessionPendingOutgoing>,
     exported_proofs: HashMap<String, String>,
+    block_timestamps: HashMap<u64, u64>,
+    sent_recipients: HashMap<String, String>,
 }
 
 impl WalletSession {
@@ -400,24 +606,41 @@ impl WalletSession {
         let balances = self.wallet.balances();
         let spendable_atoms = u64::try_from(balances.spendable)
             .map_err(|_| "spendable balance exceeds u64 range".to_string())?;
+        let immature_atoms = u64::try_from(balances.immature)
+            .map_err(|_| "immature balance exceeds u64 range".to_string())?;
+        let unconfirmed_atoms = u64::try_from(balances.unconfirmed)
+            .map_err(|_| "unconfirmed balance exceeds u64 range".to_string())?;
+        let reserved_atoms = u64::try_from(balances.reserved)
+            .map_err(|_| "reserved balance exceeds u64 range".to_string())?;
         let pending_total = balances
-            .unconfirmed
-            .checked_add(balances.reserved)
+            .immature
+            .checked_add(balances.unconfirmed)
+            .and_then(|v| v.checked_add(balances.reserved))
             .ok_or_else(|| "pending balance overflow".to_string())?;
         let pending_atoms = u64::try_from(pending_total)
             .map_err(|_| "pending balance exceeds u64 range".to_string())?;
-        let unspent_note_count = u64::try_from(
-            self.wallet
-                .notes()
-                .filter(|note| {
-                    !matches!(
-                        self.wallet.note_status(&note.commitment),
-                        Some(NoteStatus::Spent { .. })
-                    )
-                })
-                .count(),
-        )
-        .unwrap_or(0);
+        let total_unspent_atoms = u64::try_from(balances.total)
+            .map_err(|_| "total balance exceeds u64 range".to_string())?;
+
+        let mut unspent_note_count = 0u64;
+        let mut immature_note_count = 0u64;
+        let mut unconfirmed_note_count = 0u64;
+        for note in self.wallet.notes() {
+            match self.wallet.note_status(&note.commitment) {
+                Some(NoteStatus::Spent { .. }) | None => {}
+                Some(NoteStatus::ImmatureCoinbase { .. }) => {
+                    unspent_note_count += 1;
+                    immature_note_count += 1;
+                }
+                Some(NoteStatus::Unconfirmed { .. }) => {
+                    unspent_note_count += 1;
+                    unconfirmed_note_count += 1;
+                }
+                Some(NoteStatus::Spendable | NoteStatus::Reserved { .. }) => {
+                    unspent_note_count += 1;
+                }
+            }
+        }
         let history_count = self.history(usize::MAX).map(|v| v.len() as u64).unwrap_or(0);
 
         Ok(WalletSnapshot {
@@ -427,13 +650,99 @@ impl WalletSession {
             synced_height: self.wallet.tip_height().unwrap_or(0),
             spendable_atoms,
             pending_atoms,
+            immature_atoms,
+            unconfirmed_atoms,
+            reserved_atoms,
+            total_unspent_atoms,
             unspent_note_count,
+            immature_note_count,
+            unconfirmed_note_count,
             tx_count: history_count,
             confirmations: self.confirmations,
         })
     }
 
-    /// Transaction history rows, newest first, with sanitized memo strings.
+    fn is_own_pk(&self, pk: &DigestV1) -> bool {
+        let count = self.wallet.subaddress_keys_len();
+        for idx in 0..count {
+            if let Some(keys) = self.wallet.subaddress_key(idx) {
+                if &keys.pk == pk {
+                    return true;
+                }
+            }
+        }
+        &self.wallet.keys().pk == pk
+    }
+
+    fn compute_maturity(&self, height: u64, is_coinbase: bool, confirmed_on_chain: bool) -> (u64, TxMaturityState) {
+        let tip = self.wallet.tip_height().unwrap_or(height);
+        if !confirmed_on_chain {
+            let required = self.confirmations.max(1);
+            let unlock_height = height.saturating_add(required);
+            return (
+                0,
+                TxMaturityState::Pending {
+                    confirmations: 0,
+                    required_confirmations: required,
+                    unlock_height,
+                    remaining_blocks: required,
+                },
+            );
+        }
+        let confs = if tip >= height {
+            tip.saturating_sub(height).saturating_add(1)
+        } else {
+            0
+        };
+        if is_coinbase {
+            let required_total = coinbase_required_total_confirmations(self.confirmations);
+            let activation_height = height.saturating_add(MATURITY_BLOCKS);
+            let unlock_height = coinbase_unlock_height(height, self.confirmations);
+            if confs < required_total {
+                let remaining_blocks = required_total.saturating_sub(confs);
+                return (
+                    confs,
+                    TxMaturityState::ImmatureCoinbase {
+                        confirmations: confs,
+                        required_confirmations: required_total,
+                        consensus_activation_height: activation_height,
+                        unlock_height,
+                        remaining_blocks,
+                    },
+                );
+            }
+            return (
+                confs,
+                TxMaturityState::Confirmed {
+                    confirmations: confs,
+                    unlocked_at_height: unlock_height,
+                },
+            );
+        }
+        let required = self.confirmations.max(1);
+        let unlock_height = height.saturating_add(required.saturating_sub(1));
+        if confs < required {
+            return (
+                confs,
+                TxMaturityState::Pending {
+                    confirmations: confs,
+                    required_confirmations: required,
+                    unlock_height,
+                    remaining_blocks: required.saturating_sub(confs),
+                },
+            );
+        }
+        (
+            confs,
+            TxMaturityState::Confirmed {
+                confirmations: confs,
+                unlocked_at_height: unlock_height,
+            },
+        )
+    }
+
+    /// Transaction history rows, newest first, with sanitized memo strings,
+    /// distinct Mined/Received/Sent/Self categories, and live maturity pills.
     pub fn history(&self, limit: usize) -> Result<Vec<TxHistoryRow>, String> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -453,6 +762,7 @@ impl WalletSession {
         struct InRow {
             height: u64,
             value: u64,
+            is_coinbase: bool,
             memo: Vec<u8>,
         }
         let mut incoming: BTreeMap<[u8; 64], InRow> = BTreeMap::new();
@@ -465,9 +775,13 @@ impl WalletSession {
                 .or_insert_with(|| InRow {
                     height: note.created_height,
                     value: 0,
+                    is_coinbase: matches!(note.origin, NoteOrigin::Coinbase),
                     memo: Vec::new(),
                 });
             entry.value = entry.value.saturating_add(note.value);
+            if matches!(note.origin, NoteOrigin::Coinbase) {
+                entry.is_coinbase = true;
+            }
             if entry.memo.is_empty() {
                 if let Some(memo) = self.incoming_memos.get(&note.commitment) {
                     entry.memo = memo.clone();
@@ -480,25 +794,30 @@ impl WalletSession {
             amount: u64,
             fee: u64,
             confirmed: bool,
+            is_self: bool,
             memo: Vec<u8>,
         }
         let mut outgoing: BTreeMap<[u8; 64], OutRow> = BTreeMap::new();
         for payment in self.wallet.payments() {
+            let is_self = self.is_own_pk(&payment.record.pk);
             let entry = outgoing.entry(payment.txid).or_insert_with(|| OutRow {
                 height: payment.height,
                 amount: payment.record.value,
                 fee: 0,
                 confirmed: true,
+                is_self,
                 memo: payment.record.memo.clone(),
             });
             entry.height = payment.height;
             entry.amount = payment.record.value;
             entry.confirmed = true;
+            entry.is_self = entry.is_self || is_self;
             if entry.memo.is_empty() {
                 entry.memo = payment.record.memo.clone();
             }
         }
         for pending in self.wallet.pending_outgoings() {
+            let is_self = self.is_own_pk(&pending.output_openings[0].pk);
             let memo_for_pending = || -> Vec<u8> {
                 if let Some(payment) = self.wallet.payments().find(|p| p.txid == pending.txid) {
                     return payment.record.memo.clone();
@@ -513,11 +832,13 @@ impl WalletSession {
                         amount: pending.output_openings[0].value,
                         fee: pending.fee,
                         confirmed: true,
+                        is_self,
                         memo: memo.clone(),
                     });
                     entry.height = height;
                     entry.fee = pending.fee;
                     entry.confirmed = true;
+                    entry.is_self = entry.is_self || is_self;
                     if entry.memo.is_empty() {
                         entry.memo = memo;
                     }
@@ -529,6 +850,7 @@ impl WalletSession {
                         amount: pending.output_openings[0].value,
                         fee: pending.fee,
                         confirmed: false,
+                        is_self,
                         memo,
                     });
                     entry.fee = pending.fee;
@@ -537,27 +859,32 @@ impl WalletSession {
             }
         }
         for (txid, extra) in &self.outgoing_extras {
+            let is_self = self.is_own_pk(&extra.recipient_pk);
             let entry = outgoing.entry(*txid).or_insert_with(|| OutRow {
                 height: extra.height,
                 amount: extra.amount,
                 fee: extra.fee,
                 confirmed: true,
+                is_self,
                 memo: extra.memo.clone(),
             });
             entry.height = extra.height;
             entry.amount = extra.amount;
             entry.fee = extra.fee;
             entry.confirmed = true;
+            entry.is_self = entry.is_self || is_self;
             if entry.memo.is_empty() {
                 entry.memo = extra.memo.clone();
             }
         }
         for (txid, pending) in &self.session_pending {
+            let is_self = self.is_own_pk(&pending.recipient_pk);
             outgoing.entry(*txid).or_insert_with(|| OutRow {
                 height: pending.created_height,
                 amount: pending.amount,
                 fee: pending.fee,
                 confirmed: false,
+                is_self,
                 memo: pending.memo.clone(),
             });
         }
@@ -565,16 +892,27 @@ impl WalletSession {
         let mut rows: Vec<(u64, [u8; 64], TxHistoryRow)> = Vec::new();
         for (txid, row) in incoming {
             let txid_hex = hex::encode(txid);
+            let (confirmations, maturity) =
+                self.compute_maturity(row.height, row.is_coinbase, true);
+            let category = if row.is_coinbase {
+                TxCategory::Mined
+            } else {
+                TxCategory::Received
+            };
             rows.push((
                 row.height,
                 txid,
                 TxHistoryRow {
                     txid_hex,
                     direction: TxDirection::Incoming,
+                    category,
                     amount_atoms: row.value,
                     fee_atoms: 0,
                     height: row.height,
                     confirmed: true,
+                    confirmations,
+                    is_coinbase: row.is_coinbase,
+                    maturity,
                     memo: display_memo_bytes(&row.memo),
                     has_cached_proof: false,
                 },
@@ -583,16 +921,27 @@ impl WalletSession {
         for (txid, row) in outgoing {
             let txid_hex = hex::encode(txid);
             let has_cached_proof = self.exported_proofs.contains_key(&txid_hex);
+            let (confirmations, maturity) =
+                self.compute_maturity(row.height, false, row.confirmed);
+            let category = if row.is_self {
+                TxCategory::SelfTransfer
+            } else {
+                TxCategory::Sent
+            };
             rows.push((
                 row.height,
                 txid,
                 TxHistoryRow {
                     txid_hex,
                     direction: TxDirection::Outgoing,
+                    category,
                     amount_atoms: row.amount,
                     fee_atoms: row.fee,
                     height: row.height,
                     confirmed: row.confirmed,
+                    confirmations,
+                    is_coinbase: false,
+                    maturity,
                     memo: display_memo_bytes(&row.memo),
                     has_cached_proof,
                 },
@@ -601,6 +950,186 @@ impl WalletSession {
         rows.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
         rows.truncate(limit);
         Ok(rows.into_iter().map(|(_, _, row)| row).collect())
+    }
+
+    /// Return cached local block hash (from `PowWallet::scanned_height`) and
+    /// cached block timestamp (captured during sync) for `height`.
+    pub fn block_header_info(&self, height: u64) -> (Option<String>, Option<u64>) {
+        let hash = self
+            .wallet
+            .scanned_height(height)
+            .map(|scanned| hex::encode(scanned.block_id));
+        let ts = self.block_timestamps.get(&height).copied();
+        (hash, ts)
+    }
+
+    /// Scan a single `BlockBody` directly into this `WalletSession` (updating
+    /// `PowWallet`, block timestamp cache, incoming memos, and outgoing extras).
+    pub fn scan_block_body(&mut self, body: &BlockBody) -> Result<(), String> {
+        if body.header.g != self.chain_id {
+            return Err("block chain_id does not match this wallet".to_string());
+        }
+        let outcome = self
+            .wallet
+            .scan_block(body, &RealSpendProverV1)
+            .map_err(|error| format!("wallet scan error: {error}"))?;
+        if !outcome.already_known {
+            self.outgoing_extras
+                .retain(|_, extra| extra.height < body.header.height);
+        }
+        self.block_timestamps
+            .insert(body.header.height, body.header.timestamp);
+        capture_block_memos(self, body);
+        let confirmed_txids: HashSet<[u8; 64]> = self
+            .wallet
+            .payments()
+            .map(|p| p.txid)
+            .chain(self.outgoing_extras.keys().copied())
+            .collect();
+        self.session_pending
+            .retain(|txid, _| !confirmed_txids.contains(txid));
+        Ok(())
+    }
+
+    /// Read-only Transaction Details builder for the Cake Wallet-style inspector.
+    /// Does not modify `wallet.redb` or `wallet.redb.keys`.
+    pub fn tx_detail(
+        &self,
+        txid_hex: &str,
+        block_hash_override: Option<String>,
+        block_ts_override: Option<u64>,
+    ) -> Result<TxDetail, String> {
+        let normalized = txid_hex
+            .trim()
+            .strip_prefix("0x")
+            .unwrap_or(txid_hex.trim())
+            .to_ascii_lowercase();
+        let target_txid = decode_hash_hex(&normalized)?;
+        let rows = self.history(usize::MAX)?;
+        let row = rows
+            .into_iter()
+            .find(|r| r.txid_hex == normalized)
+            .ok_or_else(|| "transaction not found in wallet history".to_string())?;
+
+        let (local_hash, local_ts) = if row.confirmed {
+            self.block_header_info(row.height)
+        } else {
+            (None, None)
+        };
+        let block_hash_hex = block_hash_override.or(local_hash);
+        let block_timestamp = block_ts_override.or(local_ts);
+
+        let (address_label, address) = match row.category {
+            TxCategory::Sent => {
+                let known = self
+                    .sent_recipients
+                    .get(&normalized)
+                    .cloned()
+                    .or_else(|| {
+                        self.session_pending
+                            .get(&target_txid)
+                            .map(|p| p.recipient_address.clone())
+                    })
+                    .or_else(|| {
+                        self.exported_proofs.get(&normalized).and_then(|json_str| {
+                            serde_json::from_str::<Value>(json_str)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("recipient_address")
+                                        .and_then(Value::as_str)
+                                        .map(String::from)
+                                })
+                        })
+                    });
+                ("Recipient Address".to_string(), known)
+            }
+            TxCategory::Mined | TxCategory::Received | TxCategory::SelfTransfer => (
+                "Wallet Receive Address".to_string(),
+                self.primary_address().ok(),
+            ),
+        };
+
+        let has_payment_proof = row.category.is_outgoing()
+            && (self.exported_proofs.contains_key(&normalized)
+                || self.wallet.payments().any(|p| p.txid == target_txid));
+
+        let mut notes: Vec<TxNoteDetail> = Vec::new();
+        for note in self.wallet.notes() {
+            if note.created_by_txid != target_txid {
+                continue;
+            }
+            let is_coinbase = matches!(note.origin, NoteOrigin::Coinbase);
+            let role = if is_coinbase {
+                "Coinbase Output".to_string()
+            } else if row.category.is_outgoing() && note.output_index == 1 {
+                "Change Output".to_string()
+            } else {
+                "Received Output".to_string()
+            };
+            let status_label = match self.wallet.note_status(&note.commitment) {
+                Some(NoteStatus::Spendable) => "Unspent (Spendable)".to_string(),
+                Some(NoteStatus::ImmatureCoinbase {
+                    activation_height,
+                    required_activation_confirmations,
+                    ..
+                }) => {
+                    let unlock_h = activation_height
+                        .saturating_add(required_activation_confirmations.saturating_sub(1));
+                    format!("Unspent (Immature — unlocks at height {unlock_h})")
+                }
+                Some(NoteStatus::Unconfirmed { required, .. }) => {
+                    let unlock_h = note
+                        .created_height
+                        .saturating_add(required.saturating_sub(1));
+                    format!("Unspent (Unconfirmed — unlocks at height {unlock_h})")
+                }
+                Some(NoteStatus::Reserved { .. }) => "Unspent (Reserved by pending spend)".to_string(),
+                Some(NoteStatus::Spent { spend_height, .. }) => {
+                    format!("Spent (at height {spend_height})")
+                }
+                None => "Unknown".to_string(),
+            };
+            let commitment_hex = encode_digest_v1(&note.commitment)
+                .map(hex::encode)
+                .unwrap_or_default();
+            let nullifier_hex = encode_digest_v1(&note.nullifier)
+                .map(hex::encode)
+                .unwrap_or_default();
+            let leaf_index = self
+                .wallet
+                .witness_for_note(&note.commitment)
+                .ok()
+                .and_then(|w| w.leaf_index);
+
+            notes.push(TxNoteDetail {
+                role,
+                value_atoms: note.value,
+                status_label,
+                commitment_hex,
+                nullifier_hex,
+                leaf_index,
+                is_coinbase,
+            });
+        }
+        notes.sort_by(|a, b| b.value_atoms.cmp(&a.value_atoms).then_with(|| a.commitment_hex.cmp(&b.commitment_hex)));
+
+        Ok(TxDetail {
+            txid_hex: row.txid_hex,
+            category: row.category,
+            amount_atoms: row.amount_atoms,
+            fee_atoms: row.fee_atoms,
+            height: row.height,
+            confirmed: row.confirmed,
+            confirmations: row.confirmations,
+            maturity: row.maturity,
+            block_hash_hex,
+            block_timestamp,
+            address_label,
+            address,
+            memo: row.memo,
+            has_payment_proof,
+            notes,
+        })
     }
 
     /// Preview a spend transaction (address validation + positive-change note
@@ -676,7 +1205,7 @@ impl WalletSession {
                 self.network.as_str()
             ));
         }
-        let tip_height = info
+        let mut tip_height = info
             .get("blocks")
             .and_then(Value::as_u64)
             .or_else(|| {
@@ -712,65 +1241,97 @@ impl WalletSession {
             }
         }
 
-        while next_height <= tip_height {
-            let remaining = tip_height.saturating_sub(next_height).saturating_add(1);
-            let count = remaining.min(u64::from(SYNC_BATCH_SIZE)) as u32;
-            let range = transport
-                .call_wallet_method("getstrippedblockrange", json!([next_height, count]))?;
-            let entries = range
-                .get("blocks")
-                .and_then(Value::as_array)
-                .ok_or_else(|| "getstrippedblockrange is missing blocks array".to_string())?;
-            if entries.is_empty() {
-                break;
-            }
-            let mut need_full_rescan = false;
-            for entry in entries {
-                let body = rpcclient::block_from_stripped_json(entry)
-                    .map_err(|error| format!("stripped block decode failed: {error}"))?;
-                if body.header.g != self.chain_id {
-                    return Err("node served a block for a different chain_id".to_string());
+        // Perform up to 3 catch-up passes so any block mined/received during a
+        // multi-block scan is picked up before returning `Synced at height N / N`.
+        for _catchup_pass in 0..3 {
+            while next_height <= tip_height {
+                let remaining = tip_height.saturating_sub(next_height).saturating_add(1);
+                let count = remaining.min(u64::from(SYNC_BATCH_SIZE)) as u32;
+                let range = transport
+                    .call_wallet_method("getstrippedblockrange", json!([next_height, count]))?;
+                let entries = range
+                    .get("blocks")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| "getstrippedblockrange is missing blocks array".to_string())?;
+                if entries.is_empty() {
+                    break;
                 }
-                match self.wallet.scan_block(&body, &RealSpendProverV1) {
-                    Ok(outcome) => {
-                        if !outcome.already_known {
-                            self.outgoing_extras
-                                .retain(|_, extra| extra.height < body.header.height);
-                            scanned_blocks = scanned_blocks.saturating_add(1);
+                let mut need_full_rescan = false;
+                for entry in entries {
+                    let body = rpcclient::block_from_stripped_json(entry)
+                        .map_err(|error| format!("stripped block decode failed: {error}"))?;
+                    if body.header.g != self.chain_id {
+                        return Err("node served a block for a different chain_id".to_string());
+                    }
+                    match self.wallet.scan_block(&body, &RealSpendProverV1) {
+                        Ok(outcome) => {
+                            if !outcome.already_known {
+                                self.outgoing_extras
+                                    .retain(|_, extra| extra.height < body.header.height);
+                                scanned_blocks = scanned_blocks.saturating_add(1);
+                            }
+                            if outcome.reorg.is_some() {
+                                reorgs = reorgs.saturating_add(1);
+                            }
+                            self.block_timestamps
+                                .insert(body.header.height, body.header.timestamp);
+                            capture_block_memos(self, &body);
+                            on_progress(body.header.height, tip_height);
                         }
-                        if outcome.reorg.is_some() {
+                        Err(PowWalletError::MissingAncestor { .. })
+                        | Err(PowWalletError::UnknownParent(_))
+                        | Err(PowWalletError::NoTip) => {
+                            if retried_rollback {
+                                return Err(
+                                    "chain discontinuity persisted after rollback rescan"
+                                        .to_string(),
+                                );
+                            }
+                            retried_rollback = true;
                             reorgs = reorgs.saturating_add(1);
+                            next_height = 0;
+                            need_full_rescan = true;
+                            break;
                         }
-                        capture_block_memos(self, &body);
-                    }
-                    Err(PowWalletError::MissingAncestor { .. })
-                    | Err(PowWalletError::UnknownParent(_))
-                    | Err(PowWalletError::NoTip) => {
-                        if retried_rollback {
-                            return Err(
-                                "chain discontinuity persisted after rollback rescan".to_string()
-                            );
+                        Err(error) => {
+                            return Err(format!("wallet scan error: {error}"));
                         }
-                        retried_rollback = true;
-                        reorgs = reorgs.saturating_add(1);
-                        next_height = 0;
-                        need_full_rescan = true;
-                        break;
-                    }
-                    Err(error) => {
-                        return Err(format!("wallet scan error: {error}"));
                     }
                 }
+                if need_full_rescan {
+                    continue;
+                }
+                let wallet_tip = self.wallet.tip_height().unwrap_or(0);
+                on_progress(wallet_tip, tip_height);
+                next_height = wallet_tip.saturating_add(1);
+                if entries.len() < count as usize {
+                    break;
+                }
             }
-            if need_full_rescan {
-                continue;
+
+            // Re-check node tip once; if a new block arrived during scanning, catch up.
+            if let Ok(fresh) = transport.call_wallet_method("getblockchaininfo", json!([])) {
+                let fresh_tip = fresh
+                    .get("blocks")
+                    .and_then(Value::as_u64)
+                    .or_else(|| {
+                        fresh
+                            .get("tip")
+                            .and_then(|t| t.get("height"))
+                            .and_then(Value::as_u64)
+                    })
+                    .unwrap_or(tip_height);
+                if fresh_tip > self.wallet.tip_height().unwrap_or(0) {
+                    tip_height = fresh_tip;
+                    next_height = self
+                        .wallet
+                        .tip_height()
+                        .map(|h| h.saturating_add(1))
+                        .unwrap_or(0);
+                    continue;
+                }
             }
-            let wallet_tip = self.wallet.tip_height().unwrap_or(0);
-            on_progress(wallet_tip, tip_height);
-            next_height = wallet_tip.saturating_add(1);
-            if entries.len() < count as usize {
-                break;
-            }
+            break;
         }
 
         // Remove any session-pending outgoings that are now confirmed on-chain.
@@ -968,6 +1529,8 @@ impl WalletSession {
         self.exported_proofs
             .insert(txid_hex.clone(), payment_proof_json.clone());
         let _ = save_proofs_cache(&self.data_dir, &self.exported_proofs);
+        self.sent_recipients
+            .insert(txid_hex.clone(), preview.recipient_address.clone());
         self.session_pending.insert(
             txid,
             SessionPendingOutgoing {
@@ -975,6 +1538,8 @@ impl WalletSession {
                 amount: amount_atoms,
                 fee: fee_atoms,
                 memo: memo.as_bytes().to_vec(),
+                recipient_address: preview.recipient_address,
+                recipient_pk: recipient.pk,
             },
         );
 
@@ -1138,6 +1703,8 @@ pub fn create_wallet(
         outgoing_extras: HashMap::new(),
         session_pending: HashMap::new(),
         exported_proofs: HashMap::new(),
+        block_timestamps: HashMap::new(),
+        sent_recipients: HashMap::new(),
     };
     Ok((session, mnemonic))
 }
@@ -1221,6 +1788,8 @@ pub fn restore_wallet(
         outgoing_extras: HashMap::new(),
         session_pending: HashMap::new(),
         exported_proofs: HashMap::new(),
+        block_timestamps: HashMap::new(),
+        sent_recipients: HashMap::new(),
     })
 }
 
@@ -1273,6 +1842,8 @@ pub fn open_wallet(data_dir: &Path, password: Zeroizing<String>) -> Result<Walle
         outgoing_extras: HashMap::new(),
         session_pending: HashMap::new(),
         exported_proofs,
+        block_timestamps: HashMap::new(),
+        sent_recipients: HashMap::new(),
     })
 }
 
@@ -1722,6 +2293,7 @@ fn capture_block_memos(session: &mut WalletSession, body: &BlockBody) {
                                 amount: record.value,
                                 fee: tx.statement.fee,
                                 memo: record.memo,
+                                recipient_pk: record.pk,
                             },
                         ));
                         break;

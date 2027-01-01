@@ -19,7 +19,7 @@ use crate::theme;
 use crate::views;
 use crate::wallet_ops::{
     parse_gram_to_atoms, validate_recipient_address, AddressValidation, SendOutcome, SendPreview,
-    TxHistoryRow, VerifiedProofInfo, WalletSnapshot,
+    TxCategory, TxDetail, TxHistoryRow, VerifiedProofInfo, WalletSnapshot,
 };
 
 /// Build version badge displayed in Security & Diagnostics.
@@ -140,17 +140,83 @@ impl FeeSelection {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxFilter {
+    All,
+    Received,
+    Sent,
+    Mined,
+}
+
+impl TxFilter {
+    pub const ALL: [TxFilter; 4] = [Self::All, Self::Received, Self::Sent, Self::Mined];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Received => "Received",
+            Self::Sent => "Sent",
+            Self::Mined => "Mined",
+        }
+    }
+
+    pub fn matches(self, row: &TxHistoryRow) -> bool {
+        match self {
+            Self::All => true,
+            Self::Received => row.category == TxCategory::Received,
+            Self::Sent => matches!(row.category, TxCategory::Sent | TxCategory::SelfTransfer),
+            Self::Mined => row.category == TxCategory::Mined,
+        }
+    }
+}
+
+/// Pure, deterministic transaction list filter (category pill + case-insensitive
+/// TXID / block height / memo search).
+pub fn filter_transactions<'a>(
+    history: &'a [TxHistoryRow],
+    filter: TxFilter,
+    query: &str,
+) -> Vec<&'a TxHistoryRow> {
+    let q = query.trim().to_ascii_lowercase();
+    history
+        .iter()
+        .filter(|row| {
+            if !filter.matches(row) {
+                return false;
+            }
+            if q.is_empty() {
+                return true;
+            }
+            row.txid_hex.to_ascii_lowercase().contains(&q)
+                || row.height.to_string().contains(&q)
+                || row.memo.to_ascii_lowercase().contains(&q)
+                || row.category.badge_label().to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BannerKind {
+    NodeStartup,
     Info,
     Success,
     Error,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Banner {
     pub kind: BannerKind,
     pub text: String,
+}
+
+/// Automatically clears the transient `NodeStartup` banner as soon as the node
+/// transitions to Connected/Ready, while leaving non-startup banners untouched.
+pub fn reconcile_startup_banner(banner: &mut Option<Banner>, status: &NodeStatusSnapshot) {
+    if status.connected
+        && matches!(banner.as_ref().map(|b| &b.kind), Some(BannerKind::NodeStartup))
+    {
+        *banner = None;
+    }
 }
 
 /// Startup parameters passed from CLI args (`main.rs`) into `GramApp`.
@@ -165,6 +231,7 @@ pub struct LaunchOptions {
 pub enum Message {
     Tick,
     WindowCloseRequested(window::Id),
+    EscapePressed,
 
     // Top bar & navigation
     SetUiMode(UiMode),
@@ -175,6 +242,14 @@ pub enum Message {
         label: String,
         value: String,
     },
+
+    // Transaction history filter, search & Cake Wallet-style inspector
+    TxFilterChanged(TxFilter),
+    TxSearchChanged(String),
+    InspectTransaction(String),
+    CloseTxDetail,
+    ExportAndCopyPaymentProof(String),
+    OpenTxInProofsTab(String),
 
     // Onboarding & Lock screen
     SwitchOnboarding(OnboardingMode),
@@ -249,6 +324,10 @@ pub struct GramApp {
     // Wallet & chain snapshots
     pub wallet_snapshot: Option<WalletSnapshot>,
     pub history: Vec<TxHistoryRow>,
+    pub tx_filter: TxFilter,
+    pub tx_search: String,
+    pub selected_tx_detail: Option<TxDetail>,
+    pub loading_tx_detail: bool,
     pub node_status: NodeStatusSnapshot,
     pub gateway_status: GatewayStatusSnapshot,
     pub miner_status: MinerStatusSnapshot,
@@ -306,6 +385,8 @@ pub struct GramApp {
     pub verify_network: NetworkKind,
     pub verify_proof_editor: text_editor::Content,
     pub verified_proof_result: Option<VerifiedProofInfo>,
+    copy_next_exported_proof: bool,
+    navigate_to_proofs_on_export: bool,
 
     // Periodic status refresh timer
     last_status_poll: Instant,
@@ -351,6 +432,10 @@ impl GramApp {
             banner: None,
             wallet_snapshot: None,
             history: Vec::new(),
+            tx_filter: TxFilter::All,
+            tx_search: String::new(),
+            selected_tx_detail: None,
+            loading_tx_detail: false,
             node_status: NodeStatusSnapshot::default(),
             gateway_status: GatewayStatusSnapshot::default(),
             miner_status: MinerStatusSnapshot::default(),
@@ -384,6 +469,8 @@ impl GramApp {
             exported_proof_json: None,
             verify_proof_editor: text_editor::Content::new(),
             verified_proof_result: None,
+            copy_next_exported_proof: false,
+            navigate_to_proofs_on_export: false,
             last_status_poll: Instant::now(),
             last_auto_sync: Instant::now(),
         };
@@ -407,6 +494,13 @@ impl GramApp {
         Subscription::batch([
             time::every(Duration::from_millis(120)).map(|_| Message::Tick),
             window::close_requests().map(Message::WindowCloseRequested),
+            iced::event::listen_with(|event, _status, _id| match event {
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                    ..
+                }) => Some(Message::EscapePressed),
+                _ => None,
+            }),
         ])
     }
 
@@ -428,6 +522,12 @@ impl GramApp {
         self.send_preview_modal = None;
         self.last_send_outcome = None;
         self.exported_proof_json = None;
+        self.selected_tx_detail = None;
+        self.loading_tx_detail = false;
+        self.tx_search.clear();
+        self.tx_filter = TxFilter::All;
+        self.copy_next_exported_proof = false;
+        self.navigate_to_proofs_on_export = false;
     }
 
     pub fn current_network(&self) -> NetworkKind {
@@ -464,7 +564,7 @@ impl GramApp {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tick => {
-                self.drain_backend_events();
+                let task = self.drain_backend_events();
                 if self.unlocked && self.proving_stage.is_none() {
                     if self.last_status_poll.elapsed() >= Duration::from_secs(3) {
                         self.last_status_poll = Instant::now();
@@ -476,12 +576,74 @@ impl GramApp {
                         let _ = self.backend.send(BackendCommand::SyncWallet);
                     }
                 }
-                Task::none()
+                task
             }
             Message::WindowCloseRequested(id) => {
                 self.wipe_sensitive_fields();
                 self.backend.shutdown();
                 window::close(id)
+            }
+            Message::EscapePressed => {
+                if self.send_preview_modal.is_some() {
+                    self.send_preview_modal = None;
+                } else if self.selected_tx_detail.is_some() || self.loading_tx_detail {
+                    self.selected_tx_detail = None;
+                    self.loading_tx_detail = false;
+                }
+                Task::none()
+            }
+            Message::TxFilterChanged(filter) => {
+                self.tx_filter = filter;
+                Task::none()
+            }
+            Message::TxSearchChanged(query) => {
+                self.tx_search = query;
+                Task::none()
+            }
+            Message::InspectTransaction(txid_hex) => {
+                self.loading_tx_detail = true;
+                let _ = self
+                    .backend
+                    .send(BackendCommand::InspectTransaction { txid_hex });
+                Task::none()
+            }
+            Message::CloseTxDetail => {
+                self.selected_tx_detail = None;
+                self.loading_tx_detail = false;
+                Task::none()
+            }
+            Message::ExportAndCopyPaymentProof(txid) => {
+                let target = txid.trim().to_string();
+                if target.is_empty() {
+                    return Task::none();
+                }
+                self.export_txid_input = target.clone();
+                self.copy_next_exported_proof = true;
+                self.navigate_to_proofs_on_export = false;
+                let _ = self
+                    .backend
+                    .send(BackendCommand::ExportPaymentProof { txid_hex: target });
+                Task::none()
+            }
+            Message::OpenTxInProofsTab(txid) => {
+                let target = txid.trim().to_string();
+                self.selected_tx_detail = None;
+                self.loading_tx_detail = false;
+                self.nav.set_ui_mode(UiMode::Advanced);
+                self.config.ui_mode = UiMode::Advanced;
+                let _ = self.backend.send(BackendCommand::SaveUiMode {
+                    ui_mode: UiMode::Advanced,
+                });
+                let _ = self.nav.select_tab(Tab::Proofs);
+                if !target.is_empty() {
+                    self.export_txid_input = target.clone();
+                    self.copy_next_exported_proof = false;
+                    self.navigate_to_proofs_on_export = true;
+                    let _ = self
+                        .backend
+                        .send(BackendCommand::ExportPaymentProof { txid_hex: target });
+                }
+                Task::none()
             }
             Message::SetUiMode(mode) => {
                 self.nav.set_ui_mode(mode);
@@ -894,6 +1056,8 @@ impl GramApp {
                     self.set_error("Enter or select a sent transaction ID to export.");
                     return Task::none();
                 }
+                self.copy_next_exported_proof = false;
+                self.navigate_to_proofs_on_export = true;
                 let _ = self
                     .backend
                     .send(BackendCommand::ExportPaymentProof { txid_hex: target });
@@ -926,7 +1090,8 @@ impl GramApp {
         }
     }
 
-    fn drain_backend_events(&mut self) {
+    fn drain_backend_events(&mut self) -> Task<Message> {
+        let mut tasks: Vec<Task<Message>> = Vec::new();
         for event in self.backend.drain_events() {
             match event {
                 BackendEvent::WalletCreated {
@@ -970,6 +1135,8 @@ impl GramApp {
                     self.unlocked = false;
                     self.wallet_snapshot = None;
                     self.history.clear();
+                    self.selected_tx_detail = None;
+                    self.loading_tx_detail = false;
                     self.receive_qr = None;
                     self.onboarding = OnboardingMode::Unlock;
                 }
@@ -977,6 +1144,11 @@ impl GramApp {
                     self.receive_qr = build_address_qr(&snapshot.primary_address);
                     self.wallet_snapshot = Some(snapshot);
                     self.history = history;
+                    if let Some(open) = &self.selected_tx_detail {
+                        let _ = self.backend.send(BackendCommand::InspectTransaction {
+                            txid_hex: open.txid_hex.clone(),
+                        });
+                    }
                 }
                 BackendEvent::SyncProgress {
                     synced_height,
@@ -998,6 +1170,11 @@ impl GramApp {
                     self.receive_qr = build_address_qr(&snapshot.primary_address);
                     self.wallet_snapshot = Some(snapshot);
                     self.history = history;
+                    if let Some(open) = &self.selected_tx_detail {
+                        let _ = self.backend.send(BackendCommand::InspectTransaction {
+                            txid_hex: open.txid_hex.clone(),
+                        });
+                    }
                 }
                 BackendEvent::SendPreviewReady(preview) => {
                     self.send_preview_modal = Some(preview);
@@ -1025,10 +1202,36 @@ impl GramApp {
                     });
                     self.last_send_outcome = Some(outcome);
                 }
+                BackendEvent::NodeStarting(msg) => {
+                    self.banner = Some(Banner {
+                        kind: BannerKind::NodeStartup,
+                        text: sanitize_bounded(&msg, 256),
+                    });
+                }
                 BackendEvent::NodeStatus(snap) => {
                     self.busy_label = None;
-                    self.sync_target = snap.height.max(self.sync_current);
+                    reconcile_startup_banner(&mut self.banner, &snap);
+                    let synced_h = self
+                        .wallet_snapshot
+                        .as_ref()
+                        .map(|w| w.synced_height)
+                        .unwrap_or(0);
+                    let should_catch_up = self.unlocked
+                        && snap.connected
+                        && snap.height > synced_h
+                        && !self.syncing
+                        && self.proving_stage.is_none();
+                    self.sync_target = snap.height.max(synced_h);
                     self.node_status = snap;
+                    if should_catch_up {
+                        self.syncing = true;
+                        self.last_auto_sync = Instant::now();
+                        let _ = self.backend.send(BackendCommand::SyncWallet);
+                    }
+                }
+                BackendEvent::TxDetailLoaded(detail) => {
+                    self.loading_tx_detail = false;
+                    self.selected_tx_detail = Some(detail);
                 }
                 BackendEvent::GatewayStatus(snap) => {
                     self.gateway_qr = if snap.running && !snap.pairing_payload.is_empty() {
@@ -1046,12 +1249,24 @@ impl GramApp {
                     self.miner_status = snap;
                 }
                 BackendEvent::PaymentProofExported { proof_json, .. } => {
-                    self.exported_proof_json = Some(proof_json);
-                    self.banner = Some(Banner {
-                        kind: BannerKind::Success,
-                        text: "Payment proof exported.".to_string(),
-                    });
-                    if self.nav.ui_mode == UiMode::Advanced {
+                    let copy_now = self.copy_next_exported_proof;
+                    let open_tab = self.navigate_to_proofs_on_export;
+                    self.copy_next_exported_proof = false;
+                    self.navigate_to_proofs_on_export = false;
+                    self.exported_proof_json = Some(proof_json.clone());
+                    if copy_now {
+                        tasks.push(clipboard::write(proof_json));
+                        self.banner = Some(Banner {
+                            kind: BannerKind::Success,
+                            text: "Payment proof exported and copied to clipboard.".to_string(),
+                        });
+                    } else {
+                        self.banner = Some(Banner {
+                            kind: BannerKind::Success,
+                            text: "Payment proof exported.".to_string(),
+                        });
+                    }
+                    if open_tab && self.nav.ui_mode == UiMode::Advanced {
                         let _ = self.nav.select_tab(Tab::Proofs);
                     }
                 }
@@ -1078,12 +1293,14 @@ impl GramApp {
                 BackendEvent::Error(msg) => {
                     self.busy_label = None;
                     self.syncing = false;
+                    self.loading_tx_detail = false;
                     self.proving_stage = None;
                     self.set_error(&msg);
                 }
                 BackendEvent::ShutdownComplete => {}
             }
         }
+        Task::batch(tasks)
     }
 
     fn apply_config(&mut self, cfg: GuiConfig) {

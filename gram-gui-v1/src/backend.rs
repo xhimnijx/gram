@@ -35,8 +35,11 @@ use crate::rpc::WalletRpcTransport;
 use crate::sanitize::{sanitize_bounded, ActivityEntry, ActivityLog, MAX_ACTIVITY_ENTRIES};
 use crate::wallet_ops::{
     create_wallet, open_wallet, restore_wallet, verify_payment_proof_offline, wallet_exists,
-    SendOutcome, SendPreview, TxHistoryRow, VerifiedProofInfo, WalletSession, WalletSnapshot,
+    SendOutcome, SendPreview, TxDetail, TxHistoryRow, VerifiedProofInfo, WalletSession,
+    WalletSnapshot,
 };
+
+const HISTORY_DISPLAY_LIMIT: usize = 500;
 
 /// Live chain / node / mempool / peer snapshot displayed in Overview and Node & Network.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -130,6 +133,9 @@ pub enum BackendCommand {
     LockWallet,
     SyncWallet,
     RefreshStatus,
+    InspectTransaction {
+        txid_hex: String,
+    },
     PreviewSend {
         recipient: String,
         amount_atoms: u64,
@@ -210,7 +216,9 @@ pub enum BackendEvent {
         snapshot: WalletSnapshot,
         history: Vec<TxHistoryRow>,
     },
+    NodeStarting(String),
     NodeStatus(NodeStatusSnapshot),
+    TxDetailLoaded(TxDetail),
     GatewayStatus(GatewayStatusSnapshot),
     MinerStatus(MinerStatusSnapshot),
     PaymentProofExported {
@@ -518,6 +526,9 @@ impl WorkerState {
             BackendCommand::LockWallet => self.cmd_lock_wallet(),
             BackendCommand::SyncWallet => self.cmd_sync_wallet(),
             BackendCommand::RefreshStatus => self.cmd_refresh_status(),
+            BackendCommand::InspectTransaction { txid_hex } => {
+                self.cmd_inspect_transaction(&txid_hex)
+            }
             BackendCommand::PreviewSend {
                 recipient,
                 amount_atoms,
@@ -610,7 +621,7 @@ impl WorkerState {
                         return;
                     }
                 };
-                let history = session.history(100).unwrap_or_default();
+                let history = session.history(HISTORY_DISPLAY_LIMIT).unwrap_or_default();
                 self.wallet = Some(session);
                 self.log(
                     "wallet",
@@ -660,7 +671,7 @@ impl WorkerState {
                         return;
                     }
                 };
-                let history = session.history(100).unwrap_or_default();
+                let history = session.history(HISTORY_DISPLAY_LIMIT).unwrap_or_default();
                 self.wallet = Some(session);
                 self.log(
                     "wallet",
@@ -701,7 +712,7 @@ impl WorkerState {
                         return;
                     }
                 };
-                let history = session.history(100).unwrap_or_default();
+                let history = session.history(HISTORY_DISPLAY_LIMIT).unwrap_or_default();
                 self.wallet = Some(session);
                 self.log(
                     "wallet",
@@ -802,7 +813,7 @@ impl WorkerState {
         self.stop_gateway_internal();
         self.stop_local_node_internal();
 
-        self.emit(BackendEvent::Notice(format!(
+        self.emit(BackendEvent::NodeStarting(format!(
             "Starting embedded NodeV1 ({}, prune={})...",
             target_network.as_str(),
             target_prune.short_name()
@@ -1351,7 +1362,7 @@ impl WorkerState {
                         return;
                     }
                 };
-                let history = wallet.history(100).unwrap_or_default();
+                let history = wallet.history(HISTORY_DISPLAY_LIMIT).unwrap_or_default();
                 if scanned > 0 || reorgs > 0 {
                     self.log(
                         "sync",
@@ -1442,7 +1453,7 @@ impl WorkerState {
                         return;
                     }
                 };
-                let history = wallet.history(100).unwrap_or_default();
+                let history = wallet.history(HISTORY_DISPLAY_LIMIT).unwrap_or_default();
                 self.log(
                     "send",
                     &format!(
@@ -1464,6 +1475,54 @@ impl WorkerState {
                 self.emit(BackendEvent::Error(clean));
             }
         }
+    }
+
+    fn cmd_inspect_transaction(&mut self, txid_hex: &str) {
+        let mut transport = self.build_transport().ok();
+        let Some(wallet) = &self.wallet else {
+            self.emit(BackendEvent::Error("wallet is locked".to_string()));
+            return;
+        };
+        let initial = match wallet.tx_detail(txid_hex, None, None) {
+            Ok(detail) => detail,
+            Err(err) => {
+                self.emit(BackendEvent::Error(sanitize_bounded(&err, 256)));
+                return;
+            }
+        };
+
+        // Enrich block hash and timestamp via `getblockheader` (allowed on both
+        // embedded local nodes and V1-7a public remote nodes; survives all prune modes).
+        let final_detail = if initial.confirmed
+            && (initial.block_hash_hex.is_none() || initial.block_timestamp.is_none())
+        {
+            if let Some(ref mut tr) = transport {
+                if let Ok(hdr) = tr.call_wallet_method("getblockheader", json!([initial.height, true]))
+                {
+                    let rpc_hash = hdr
+                        .get("block_id")
+                        .or_else(|| hdr.get("hash"))
+                        .and_then(Value::as_str)
+                        .map(|s| sanitize_bounded(s, 128))
+                        .filter(|s| !s.is_empty());
+                    let rpc_ts = hdr
+                        .get("timestamp")
+                        .or_else(|| hdr.get("time"))
+                        .and_then(Value::as_u64);
+                    wallet
+                        .tx_detail(txid_hex, rpc_hash, rpc_ts)
+                        .unwrap_or(initial)
+                } else {
+                    initial
+                }
+            } else {
+                initial
+            }
+        } else {
+            initial
+        };
+
+        self.emit(BackendEvent::TxDetailLoaded(final_detail));
     }
 
     fn cmd_export_payment_proof(&mut self, txid_hex: &str) {

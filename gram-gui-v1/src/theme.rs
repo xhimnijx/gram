@@ -24,6 +24,10 @@ pub const ACCENT: Color = Color::from_rgb(0.125, 0.788, 0.592); // #20C997 (emer
 pub const ACCENT_HOVER: Color = Color::from_rgb(0.220, 0.851, 0.663); // #38D9A9
 pub const ACCENT_DIM: Color = Color::from_rgb(0.075, 0.260, 0.212);
 pub const CYAN: Color = Color::from_rgb(0.220, 0.741, 0.973); // #38BDF8
+pub const CYAN_BG: Color = Color::from_rgb(0.067, 0.165, 0.227);
+pub const GOLD: Color = Color::from_rgb(0.984, 0.749, 0.141); // #FBBF24 (mined coinbase)
+pub const GOLD_BG: Color = Color::from_rgb(0.235, 0.173, 0.043);
+pub const CORAL: Color = Color::from_rgb(0.980, 0.443, 0.443); // #FA7171 (sent transfer)
 pub const WARNING: Color = Color::from_rgb(0.961, 0.620, 0.043); // #F59E0B
 pub const WARNING_BG: Color = Color::from_rgb(0.220, 0.157, 0.055);
 pub const DANGER: Color = Color::from_rgb(0.937, 0.267, 0.267); // #EF4444
@@ -150,6 +154,77 @@ pub fn modal_card_style(_theme: &Theme) -> container::Style {
         },
         shadow: Shadow::default(),
         snap: true,
+    }
+}
+
+pub fn detail_modal_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_SIDEBAR)),
+        text_color: Some(TEXT_PRIMARY),
+        border: Border {
+            color: BORDER_STRONG,
+            width: 1.5,
+            radius: 12.0.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub fn tx_row_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let (bg, border) = match status {
+        button::Status::Active => (BG_CARD_ALT, BORDER_SUBTLE),
+        button::Status::Hovered => (Color::from_rgb(0.153, 0.184, 0.243), ACCENT),
+        button::Status::Pressed => (BG_CARD, ACCENT_HOVER),
+        button::Status::Disabled => (BG_CARD, BORDER_SUBTLE),
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: TEXT_PRIMARY,
+        border: Border {
+            color: border,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub fn filter_pill_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let (bg, border, text_color) = if active {
+            (ACCENT_DIM, ACCENT, ACCENT_HOVER)
+        } else {
+            match status {
+                button::Status::Hovered => (BG_CARD_ALT, BORDER_STRONG, TEXT_PRIMARY),
+                button::Status::Pressed => (BG_CARD, ACCENT, TEXT_PRIMARY),
+                _ => (BG_INPUT, BORDER_SUBTLE, TEXT_SECONDARY),
+            }
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color,
+            border: Border {
+                color: border,
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+pub fn progress_warning_style(_theme: &Theme) -> progress_bar::Style {
+    progress_bar::Style {
+        background: Background::Color(BG_INPUT),
+        bar: Background::Color(GOLD),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
     }
 }
 

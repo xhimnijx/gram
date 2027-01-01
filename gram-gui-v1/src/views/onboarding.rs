@@ -59,7 +59,9 @@ pub fn view(app: &GramApp) -> Element<'_, Message> {
 
     if let Some(banner) = &app.banner {
         let (bg, border, ink) = match banner.kind {
-            BannerKind::Info => (theme::BG_CARD_ALT, theme::CYAN, theme::TEXT_PRIMARY),
+            BannerKind::NodeStartup | BannerKind::Info => {
+                (theme::BG_CARD_ALT, theme::CYAN, theme::TEXT_PRIMARY)
+            }
             BannerKind::Success => (theme::SUCCESS_BG, theme::ACCENT, theme::TEXT_PRIMARY),
             BannerKind::Error => (theme::DANGER_BG, theme::DANGER, theme::TEXT_PRIMARY),
         };

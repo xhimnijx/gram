@@ -39,8 +39,8 @@
           <p class="lead">
             Do not trust any download mirror, including GitHub, without first verifying <code>SHA256SUMS</code> against its detached <strong>Minisign 2 (SLH-DSA / FIPS 205)</strong> signature.
           </p>
-          <div class="notice notice-caution mt-md">
-            <div class="notice-title">Key Status: <!-- GRAM_RELEASE_KEY_STATUS_START -->Pre-Launch Placeholder (Not Yet Mainnet Key)<!-- GRAM_RELEASE_KEY_STATUS_END --></div>
+          <div class="notice notice-emerald mt-md">
+            <div class="notice-title">Key Status: <!-- GRAM_RELEASE_KEY_STATUS_START -->Official Release Public Key (SLH-DSA / Minisign 2)<!-- GRAM_RELEASE_KEY_STATUS_END --></div>
             <p>
               Official signed mainnet binaries launch ahead of January 16, 2027. Until then, build and test regtest/testnet directly from source below.
             </p>
@@ -113,9 +113,9 @@
           <div class="key-block">
             <div class="key-block-head">
               <span>OFFICIAL SLH-DSA PUBLIC KEY (FIPS 205)</span>
-              <span><!-- GRAM_RELEASE_KEY_STATUS_START -->Pre-Launch Placeholder (Not Yet Mainnet Key)<!-- GRAM_RELEASE_KEY_STATUS_END --></span>
+              <span><!-- GRAM_RELEASE_KEY_STATUS_START -->Official Release Public Key (SLH-DSA / Minisign 2)<!-- GRAM_RELEASE_KEY_STATUS_END --></span>
             </div>
-            <div class="key-value" id="release-pubkey"><!-- GRAM_RELEASE_PUBKEY_START -->PRE-LAUNCH-PLACEHOLDER-NOT-MAINNET-SLH-DSA-KEY-RUN-SET-RELEASE-KEY<!-- GRAM_RELEASE_PUBKEY_END --></div>
+            <div class="key-value" id="release-pubkey"><!-- GRAM_RELEASE_PUBKEY_START -->U0wo7pUMkYJt5HGxFUPDgS/ASQUHGduCbNvkqJjVGRFb9LQWI5Zu4Qxh<!-- GRAM_RELEASE_PUBKEY_END --></div>
             <div class="key-actions">
               <button type="button" class="copy-btn" data-copy-target="release-pubkey">Copy key</button>
               <a class="text-link" href="keys/gram-release-minisign2.pub">Download .pub</a>
@@ -132,7 +132,7 @@
                   <button type="button" class="copy-btn">Copy</button>
                 </div>
                 <pre><code>minisign -Vm SHA256SUMS -x SHA256SUMS.minisig2 \
-  -P "<!-- GRAM_RELEASE_PUBKEY_START -->PRE-LAUNCH-PLACEHOLDER-NOT-MAINNET-SLH-DSA-KEY-RUN-SET-RELEASE-KEY<!-- GRAM_RELEASE_PUBKEY_END -->"
+  -P "<!-- GRAM_RELEASE_PUBKEY_START -->U0wo7pUMkYJt5HGxFUPDgS/ASQUHGduCbNvkqJjVGRFb9LQWI5Zu4Qxh<!-- GRAM_RELEASE_PUBKEY_END -->"
 
 sha256sum -c SHA256SUMS</code></pre>
               </div>
@@ -146,7 +146,7 @@ sha256sum -c SHA256SUMS</code></pre>
                   <button type="button" class="copy-btn">Copy</button>
                 </div>
                 <pre><code>minisign.exe -Vm SHA256SUMS -x SHA256SUMS.minisig2 `
-  -P "<!-- GRAM_RELEASE_PUBKEY_START -->PRE-LAUNCH-PLACEHOLDER-NOT-MAINNET-SLH-DSA-KEY-RUN-SET-RELEASE-KEY<!-- GRAM_RELEASE_PUBKEY_END -->"
+  -P "<!-- GRAM_RELEASE_PUBKEY_START -->U0wo7pUMkYJt5HGxFUPDgS/ASQUHGduCbNvkqJjVGRFb9LQWI5Zu4Qxh<!-- GRAM_RELEASE_PUBKEY_END -->"
 
 Get-FileHash .\gram-gui-v1.exe, .\gram-cli-v1.exe, .\gram-miner.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS</code></pre>

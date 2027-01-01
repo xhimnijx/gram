@@ -126,7 +126,8 @@ foreach ($rel in @("downloads.html", "security.html", "announcements\index.html"
         throw "No GRAM_RELEASE_PUBKEY marker found in $pagePath"
     }
     $content = [System.Text.RegularExpressions.Regex]::Replace($content, $pkPattern, "`${1}$keyLine`${2}")
-    $content = [System.Text.RegularExpressions.Regex]::Replace($content, $stPattern, "`${1}Official SLH-DSA Public Key (FIPS 205)`${2}")
+    $content = [System.Text.RegularExpressions.Regex]::Replace($content, $stPattern, "`${1}Official Release Public Key (SLH-DSA / Minisign 2)`${2}")
+    $content = [System.Text.RegularExpressions.Regex]::Replace($content, '<div class="notice notice-caution mt-md">(\s*<div class="notice-title">Key Status:)', '<div class="notice notice-emerald mt-md">$1')
     [System.IO.File]::WriteAllText($pagePath, $content, $utf8NoBom)
 }
 

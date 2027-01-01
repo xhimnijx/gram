@@ -181,7 +181,12 @@ for rel in ("downloads.html", "security.html", "announcements/index.html"):
     if count_pk == 0:
         sys.exit(f"set_release_key: no GRAM_RELEASE_PUBKEY marker found in {page}")
     content, _ = status_re.subn(
-        r"\g<1>Official SLH-DSA Public Key (FIPS 205)\g<2>", content
+        r"\g<1>Official Release Public Key (SLH-DSA / Minisign 2)\g<2>", content
+    )
+    content = re.sub(
+        r'<div class="notice notice-caution mt-md">(\s*<div class="notice-title">Key Status:)',
+        r'<div class="notice notice-emerald mt-md">\1',
+        content,
     )
     with page.open("w", encoding="utf-8", newline="\n") as fh:
         fh.write(content)

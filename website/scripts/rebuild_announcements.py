@@ -107,7 +107,7 @@ def render_html(entries: list[dict[str, str]], pubkey: str, is_placeholder: bool
     status_label = (
         "Pre-Launch Placeholder (Not Yet Mainnet Key)"
         if is_placeholder
-        else "Official SLH-DSA Public Key (FIPS 205)"
+        else "Official Release Public Key (SLH-DSA / Minisign 2)"
     )
 
     if not entries:

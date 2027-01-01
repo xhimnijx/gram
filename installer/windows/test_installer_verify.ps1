@@ -408,39 +408,68 @@ try {
         }
         Write-Host "[PASS] Compiled Gram-Setup.exe with zero errors: $setupExe"
 
-        # 6c. Serve mockDir over a loopback HttpListener and test silent install + safe uninstall.
+        # 6c. Serve mockDir over an unprivileged loopback TcpListener HTTP server and test silent install + safe uninstall.
         $port = 18947
-        $listener = New-Object System.Net.HttpListener
-        $listener.Prefixes.Add("http://127.0.0.1:$port/")
-        $listener.Start()
         $job = Start-Job -ScriptBlock {
             param($dir, $p)
-            $l = New-Object System.Net.HttpListener
-            $l.Prefixes.Add("http://127.0.0.1:$p/")
-            $l.Start()
+            $tl = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $p)
+            $tl.Start()
             try {
-                while ($l.IsListening) {
-                    $ctx = $l.GetContext()
-                    $name = $ctx.Request.Url.AbsolutePath.TrimStart('/')
-                    $file = Join-Path $dir $name
-                    if (Test-Path -LiteralPath $file) {
-                        $bytes = [System.IO.File]::ReadAllBytes($file)
-                        $ctx.Response.StatusCode = 200
-                        $ctx.Response.ContentLength64 = $bytes.Length
-                        $ctx.Response.OutputStream.Write($bytes, 0, $bytes.Length)
-                    } else {
-                        $ctx.Response.StatusCode = 404
+                while ($true) {
+                    if (-not $tl.Pending()) {
+                        Start-Sleep -Milliseconds 25
+                        continue
                     }
-                    $ctx.Response.Close()
+                    $client = $tl.AcceptTcpClient()
+                    try {
+                        $client.ReceiveTimeout = 2000
+                        $stream = $client.GetStream()
+                        $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::ASCII, $false, 1024, $true)
+                        $reqLine = $reader.ReadLine()
+                        while ($true) {
+                            $hdr = $reader.ReadLine()
+                            if ([string]::IsNullOrEmpty($hdr)) { break }
+                        }
+                        $path = "/"
+                        if ($reqLine -and $reqLine -match '^[A-Z]+\s+([^\s]+)\s+HTTP/') {
+                            $path = $Matches[1]
+                        }
+                        $name = $path.TrimStart('/')
+                        $file = if ($name) { Join-Path $dir $name } else { "" }
+                        if ($name -and (Test-Path -LiteralPath $file -PathType Leaf)) {
+                            $body = [System.IO.File]::ReadAllBytes($file)
+                            $head = [System.Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: $($body.Length)`r`nConnection: close`r`n`r`n")
+                            $stream.Write($head, 0, $head.Length)
+                            $stream.Write($body, 0, $body.Length)
+                        } else {
+                            $head = [System.Text.Encoding]::ASCII.GetBytes("HTTP/1.1 404 Not Found`r`nContent-Length: 0`r`nConnection: close`r`n`r`n")
+                            $stream.Write($head, 0, $head.Length)
+                        }
+                        $stream.Flush()
+                    } catch {
+                    } finally {
+                        $client.Close()
+                    }
                 }
             } finally {
-                $l.Stop()
+                $tl.Stop()
             }
         } -ArgumentList $mockDir, $port
-        $listener.Stop()
 
         try {
-            Start-Sleep -Milliseconds 400
+            $ready = $false
+            for ($i = 0; $i -lt 40; $i++) {
+                try {
+                    $tc = New-Object System.Net.Sockets.TcpClient
+                    $tc.Connect("127.0.0.1", $port)
+                    $tc.Close()
+                    $ready = $true
+                    break
+                } catch {
+                    Start-Sleep -Milliseconds 150
+                }
+            }
+            if (-not $ready) { throw "Loopback HTTP server job did not become ready on port $port" }
             $installDir = Join-Path $tempRoot "installed-app"
             $dummyDataDir = Join-Path $env:APPDATA "Gram"
             $dummyWallet = Join-Path $dummyDataDir "wallet.redb"
@@ -455,7 +484,7 @@ try {
                     "/VERYSILENT",
                     "/SUPPRESSMSGBOXES",
                     "/NORESTART",
-                    "/DIR=$installDir",
+                    "/DIR=`"$installDir`"",
                     "/RELEASEURL=http://127.0.0.1:$port",
                     "/NETWORK=testnet"
                 ) -Wait -PassThru

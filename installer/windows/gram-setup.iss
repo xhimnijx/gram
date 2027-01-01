@@ -60,7 +60,7 @@
   #error "Classical Ed25519 public key (RW...) is forbidden. Supply a Minisign 2 SLH-DSA public key (U0...) via /DGramReleasePubKey=..."
 #endif
 
-#if GramReleaseBuild != 0
+#if Int(GramReleaseBuild, 0) != 0
   #if GramReleasePubKey == GramPlaceholderPubKey || GramReleasePubKey == ""
     #error "Release build aborted: /DGramReleasePubKey is still set to the placeholder. Supply the real SLH-DSA public key (U0...)."
   #endif
@@ -435,18 +435,18 @@ end;
     3. Semver(<version>) >= Semver(GRAM_MIN_RELEASE_VERSION) (blocks signed
        rollback / downgrade attacks from a compromised release host). }
 function VerifyTrustedCommentVersion(const VerifyLines: TArrayOfString; var SignedVer, ErrMsg: String): Boolean;
-const
-  PREFIX_TC = 'Trusted comment: ';
-  PREFIX_GRAM = 'gram ';
-  SUFFIX_REL = ' official release';
 var
   I, Cmp: Integer;
+  PrefixTc, PrefixGram, SuffixRel: String;
   Line, CommentText, VerToken: String;
   SawVerified, SawTrustedComment: Boolean;
 begin
   Result := False;
   SignedVer := '';
   ErrMsg := '';
+  PrefixTc := 'Trusted comment: ';
+  PrefixGram := 'gram ';
+  SuffixRel := ' official release';
   SawVerified := False;
   SawTrustedComment := False;
   CommentText := '';
@@ -456,9 +456,9 @@ begin
     Line := Trim(VerifyLines[I]);
     if Line = 'Signature and comment signature verified' then
       SawVerified := True
-    else if Copy(Line, 1, Length(PREFIX_TC)) = PREFIX_TC then
+    else if Copy(Line, 1, Length(PrefixTc)) = PrefixTc then
     begin
-      CommentText := Trim(Copy(Line, Length(PREFIX_TC) + 1, Length(Line) - Length(PREFIX_TC)));
+      CommentText := Trim(Copy(Line, Length(PrefixTc) + 1, Length(Line) - Length(PrefixTc)));
       SawTrustedComment := True;
     end;
   end;
@@ -471,8 +471,8 @@ begin
     Exit;
   end;
 
-  if (Copy(CommentText, 1, Length(PREFIX_GRAM)) <> PREFIX_GRAM) or
-     (Copy(CommentText, Length(CommentText) - Length(SUFFIX_REL) + 1, Length(SUFFIX_REL)) <> SUFFIX_REL) then
+  if (Copy(CommentText, 1, Length(PrefixGram)) <> PrefixGram) or
+     (Copy(CommentText, Length(CommentText) - Length(SuffixRel) + 1, Length(SuffixRel)) <> SuffixRel) then
   begin
     ErrMsg :=
       'SECURITY ALERT: ROLLBACK / DOMAIN MISMATCH in signed manifest!' + #13#10 + #13#10 +
@@ -484,8 +484,8 @@ begin
 
   VerToken := Trim(Copy(
     CommentText,
-    Length(PREFIX_GRAM) + 1,
-    Length(CommentText) - Length(PREFIX_GRAM) - Length(SUFFIX_REL)
+    Length(PrefixGram) + 1,
+    Length(CommentText) - Length(PrefixGram) - Length(SuffixRel)
   ));
   if (VerToken = '') or (Pos(' ', VerToken) > 0) then
   begin
@@ -720,7 +720,7 @@ begin
     Exit;
   end;
 
-  { STEP 3: Download ONLY the selected binaries into {tmp} with expected SHA-256 checks. }
+  // STEP 3: Download ONLY the selected binaries into protected temp dir with expected SHA-256 checks.
   DownloadPage.Clear;
   if NeedGui then
     DownloadPage.Add(BaseUrl + '/gram-gui-v1.exe', 'gram-gui-v1.exe', HashGui);
@@ -1074,11 +1074,11 @@ begin
     ForceDirectories(AppDir);
 
     if (VerifiedGuiPath <> '') and FileExists(VerifiedGuiPath) then
-      FileCopy(VerifiedGuiPath, AddBackslash(AppDir) + 'gram-gui-v1.exe', False);
+      CopyFile(VerifiedGuiPath, AddBackslash(AppDir) + 'gram-gui-v1.exe', False);
     if (VerifiedCliPath <> '') and FileExists(VerifiedCliPath) then
-      FileCopy(VerifiedCliPath, AddBackslash(AppDir) + 'gram-cli-v1.exe', False);
+      CopyFile(VerifiedCliPath, AddBackslash(AppDir) + 'gram-cli-v1.exe', False);
     if (VerifiedMinerPath <> '') and FileExists(VerifiedMinerPath) then
-      FileCopy(VerifiedMinerPath, AddBackslash(AppDir) + 'gram-miner.exe', False);
+      CopyFile(VerifiedMinerPath, AddBackslash(AppDir) + 'gram-miner.exe', False);
 
     WriteEcosystemToml;
 

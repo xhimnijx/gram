@@ -31,6 +31,7 @@ Thumbs.db
 *.iso
 *.pid
 dist/
+/prebuilt/
 installer/windows/vendor/
 installer/windows/output/
 

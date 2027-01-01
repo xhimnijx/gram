@@ -19,35 +19,75 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
-  check-and-invariants:
-    name: check and invariants
-    if: >-
-      github.event_name == 'pull_request' ||
-      (github.event_name == 'push' &&
-      (github.ref == 'refs/heads/pool-v1' || github.ref == 'refs/heads/main')) ||
-      github.event_name == 'workflow_dispatch' ||
-      github.event_name == 'schedule'
+  invariants-and-site:
+    name: invariants, hygiene, website & installer tamper tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Install Linux desktop GUI headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev libxkbcommon-dev libwayland-dev
       - uses: dtolnay/rust-toolchain@807c3e19403fc1e274490ad35856ac39b69c19a1 # 1.97.0
         with:
           toolchain: "1.97.0"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-on-failure: true
-      - name: Frozen hashes, unsafe ban, dependency gate
+      - name: Frozen hashes, unsafe ban, forbidden & GPU dependency gate
         run: ./scripts/check_invariants.sh
-      - name: Check active pool_v1 crates
+      - name: Static website verification (zero trackers, LF integrity, key stamper)
+        run: ./website/scripts/verify_site.sh
+      - name: Pre-public secret, private-IP, and path hygiene scan
+        run: ./scripts/check_prepublic_hygiene.sh
+      - name: 5-case SLH-DSA installer tamper & rollback verification suite
+        run: ./installer/windows/test_installer_verify.sh
+      - name: Check all 11 active pool_v1 crates (locked, release)
         run: >-
-          cargo check -j 4 --release
+          cargo check -j 4 --release --locked
           -p gram-circuit-v1 -p gram-pow -p gram-storage
           -p gram-mempool -p gram-wallet
           -p gram-net -p gram-rpc -p gram-node-v1
-          -p gram-miner -p gram-cli-v1
+          -p gram-miner -p gram-cli-v1 -p gram-gui-v1
+
+  cross-platform-matrix:
+    name: 3-OS build & test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-D warnings"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Install Linux desktop GUI headers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev libxkbcommon-dev libwayland-dev
+      - uses: dtolnay/rust-toolchain@807c3e19403fc1e274490ad35856ac39b69c19a1 # 1.97.0
+        with:
+          toolchain: "1.97.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
+      - name: Build CLI, Miner & pure-CPU GUI (release, locked, zero warnings)
+        run: cargo build -j 4 --release --locked -p gram-cli-v1 -p gram-miner -p gram-gui-v1
+      - name: Test gram-miner (release, locked)
+        run: cargo test -j 4 -p gram-miner --release --locked
+      - name: Test gram-cli-v1 (release, locked)
+        run: cargo test -j 4 -p gram-cli-v1 --release --locked
+      - name: Test gram-gui-v1 (release, locked)
+        run: cargo test -j 4 -p gram-gui-v1 --release --locked -- --test-threads=1
+      - name: Windows 5-case SLH-DSA installer tamper & rollback suite
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File installer\windows\test_installer_verify.ps1
 
   fast-tests:
-    name: fast non-STARK tests
+    name: fast non-STARK consensus & node tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -58,28 +98,24 @@ jobs:
         with:
           cache-on-failure: true
       - name: gram-pow release tests
-        run: cargo test -j 4 -p gram-pow --release
+        run: cargo test -j 4 -p gram-pow --release --locked
       - name: gram-mempool release tests
-        run: cargo test -j 4 -p gram-mempool --features test-utils --release -- --test-threads=1
+        run: cargo test -j 4 -p gram-mempool --features test-utils --release --locked -- --test-threads=1
       - name: gram-wallet library tests
-        run: cargo test -j 4 -p gram-wallet --features test-utils --release --lib -- --test-threads=1
+        run: cargo test -j 4 -p gram-wallet --features test-utils --release --locked --lib -- --test-threads=1
       - name: gram-wallet non-STARK unit tests
-        run: cargo test -j 4 -p gram-wallet --features test-utils --release --test v1_4_wallet_core -- --test-threads=1
+        run: cargo test -j 4 -p gram-wallet --features test-utils --release --locked --test v1_4_wallet_core -- --test-threads=1
       - name: gram-storage library tests
-        run: cargo test -j 4 -p gram-storage --release --lib -- --test-threads=1
+        run: cargo test -j 4 -p gram-storage --release --locked --lib -- --test-threads=1
       - name: gram-net release tests
-        run: cargo test -j 4 -p gram-net --release
+        run: cargo test -j 4 -p gram-net --release --locked
       - name: gram-rpc release tests
-        run: cargo test -j 4 -p gram-rpc --release
+        run: cargo test -j 4 -p gram-rpc --release --locked
       - name: gram-node-v1 node/API tests
-        run: cargo test -j 4 -p gram-node-v1 --test v1_node --release
-      - name: gram-miner release tests
-        run: cargo test -j 4 -p gram-miner --release
-      - name: gram-cli-v1 release tests
-        run: cargo test -j 4 -p gram-cli-v1 --release
+        run: cargo test -j 4 -p gram-node-v1 --test v1_node --release --locked
 
   real-stark-e2e:
-    name: real Plonky3 E2E
+    name: real Plonky3 E2E & reproducibility
     if: >-
       (github.event_name == 'push' &&
       (github.ref == 'refs/heads/pool-v1' || github.ref == 'refs/heads/main')) ||
@@ -96,24 +132,20 @@ jobs:
         with:
           cache-on-failure: true
       - name: gram-circuit-v1 release tests
-        run: cargo test -j 4 -p gram-circuit-v1 --release
+        run: cargo test -j 4 -p gram-circuit-v1 --release --locked
       - name: gram-storage full release tests
-        run: cargo test -j 4 -p gram-storage --features test-utils --release -- --test-threads=1
+        run: cargo test -j 4 -p gram-storage --features test-utils --release --locked -- --test-threads=1
       - name: gram-wallet full release tests
-        run: cargo test -j 4 -p gram-wallet --features test-utils --release -- --test-threads=1
+        run: cargo test -j 4 -p gram-wallet --features test-utils --release --locked -- --test-threads=1
       - name: gram-net full release tests
-        run: cargo test -j 4 -p gram-net --release
+        run: cargo test -j 4 -p gram-net --release --locked
       - name: gram-rpc full release tests
-        run: cargo test -j 4 -p gram-rpc --release
+        run: cargo test -j 4 -p gram-rpc --release --locked
       - name: gram-node-v1 real-proof E2E
-        run: cargo test -j 4 -p gram-node-v1 --test e2e_real_proof --release -- --nocapture
+        run: cargo test -j 4 -p gram-node-v1 --test e2e_real_proof --release --locked -- --nocapture
       - name: Build gram-cli-v1 release binary
-        run: cargo build --release -j 4 -p gram-cli-v1
+        run: cargo build --release --locked -j 4 -p gram-cli-v1
       - name: gram-node-v1 chaos soak
-        run: cargo test -j 4 -p gram-node-v1 --test chaos_soak --release -- --nocapture
-      - name: gram-miner full release tests
-        run: cargo test -j 4 -p gram-miner --release
-      - name: gram-cli-v1 full release tests
-        run: cargo test -j 4 -p gram-cli-v1 --release
+        run: cargo test -j 4 -p gram-node-v1 --test chaos_soak --release --locked -- --nocapture
       - name: Reproducible release artifacts
         run: ./scripts/build_release.sh --verify-repro --locked

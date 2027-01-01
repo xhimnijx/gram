@@ -6,7 +6,12 @@ target/
 *.redb
 *.redb.bak
 *.wallet
+*.key
+*.jks
+*.pem
 .env*
+minisign.key
+minisign2.key
 
 # Logs and OS/editor metadata
 *.log
@@ -15,7 +20,7 @@ Thumbs.db
 .idea/
 .vscode/
 
-# VM, benchmark, and temporary artifacts
+# VM, benchmark, installer staging, and temporary artifacts
 /.phase1/
 /tools/
 /artifacts/
@@ -28,5 +33,10 @@ Thumbs.db
 dist/
 installer/windows/vendor/
 installer/windows/output/
-minisign.key
-minisign2.key
+
+# Temporary audit/phase worktrees
+.a2-pass-work/
+.b1-pass-work/
+.net-v1-*
+.rpc-r2-work/
+.v1-*

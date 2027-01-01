@@ -15,11 +15,11 @@
 ;     ISCC.exe /DGramReleasePubKey="U0..." gram-setup.iss
 ;
 ;   Production release build (enforces real SLH-DSA key starting with U0):
-;     ISCC.exe /DGramReleaseBuild=1 /DGramVersion="0.1.0" /DGramReleaseTag="v0.1.0" ^
-;              /DGramReleasePubKey="U0..." gram-setup.iss
+;     ISCC.exe /DGramReleaseBuild=1 /DGramVersion="1.0.0" /DGramReleaseTag="v1.0.0" ^
+;              /DGramMinReleaseVersion="1.0.0" /DGramReleasePubKey="U0..." gram-setup.iss
 ;
 ; Runtime overrides (for mirrors / local test harnesses):
-;   Gram-Setup.exe /RELEASEURL="https://mirror.example/gram/v0.1.0"
+;   Gram-Setup.exe /RELEASEURL="https://mirror.example/gram/v1.0.0"
 ;   Gram-Setup.exe /MODE=fast|source /NETWORK=mainnet|testnet
 ; =============================================================================
 
@@ -29,6 +29,10 @@
 
 #ifndef GramReleaseTag
   #define GramReleaseTag "v" + GramVersion
+#endif
+
+#ifndef GramMinReleaseVersion
+  #define GramMinReleaseVersion GramVersion
 #endif
 
 #ifndef GramReleaseBaseUrl
@@ -89,6 +93,7 @@ RedirectionGuard=yes
 #endif
 OutputDir=output
 OutputBaseFilename=Gram-Setup
+SetupIconFile=assets\gram.ico
 Compression=lzma2/ultra64
 SolidCompression=yes
 ChangesEnvironment=yes
@@ -135,6 +140,7 @@ Type: dirifempty; Name: "{app}"
 const
   GRAM_VERSION = '{#GramVersion}';
   GRAM_RELEASE_TAG = '{#GramReleaseTag}';
+  GRAM_MIN_RELEASE_VERSION = '{#GramMinReleaseVersion}';
   GRAM_DEFAULT_RELEASE_URL = '{#GramReleaseBaseUrl}';
   GRAM_DEFAULT_REPO_URL = '{#GramRepoUrl}';
   GRAM_RELEASE_PUBKEY = '{#GramReleasePubKey}';
@@ -299,11 +305,228 @@ begin
   end;
 end;
 
-{ Fail-closed SLH-DSA Minisign 2 verification of SHA256SUMS against SHA256SUMS.minisig2. }
+{ Parse a non-negative decimal integer strictly (digits only). }
+function ParseStrictUInt(const S: String; var Value: Integer): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  Value := 0;
+  if Length(S) = 0 then
+    Exit;
+  for I := 1 to Length(S) do
+  begin
+    if (S[I] < '0') or (S[I] > '9') then
+      Exit;
+  end;
+  Value := StrToIntDef(S, -1);
+  Result := Value >= 0;
+end;
+
+{ Parse a semver tag such as "v1.0.0", "1.0.0", or "v1.0.0-rc1". }
+function ParseSemver(const Raw: String; var Major, Minor, Patch: Integer; var PreRelease: String): Boolean;
+var
+  S, Core: String;
+  SepPos, Dot1, Dot2: Integer;
+begin
+  Result := False;
+  Major := 0;
+  Minor := 0;
+  Patch := 0;
+  PreRelease := '';
+
+  S := Trim(Raw);
+  if (Length(S) > 0) and ((S[1] = 'v') or (S[1] = 'V')) then
+    Delete(S, 1, 1);
+  if Length(S) = 0 then
+    Exit;
+
+  { Strip optional +build metadata first. }
+  SepPos := Pos('+', S);
+  if SepPos > 0 then
+    S := Copy(S, 1, SepPos - 1);
+
+  { Split optional -prerelease suffix. }
+  SepPos := Pos('-', S);
+  if SepPos > 0 then
+  begin
+    Core := Copy(S, 1, SepPos - 1);
+    PreRelease := Copy(S, SepPos + 1, Length(S) - SepPos);
+    if PreRelease = '' then
+      Exit;
+  end else
+    Core := S;
+
+  Dot1 := Pos('.', Core);
+  if Dot1 <= 1 then
+    Exit;
+  Delete(Core, 1, 0);
+  Dot2 := Pos('.', Copy(Core, Dot1 + 1, Length(Core) - Dot1));
+  if Dot2 <= 1 then
+    Exit;
+  Dot2 := Dot1 + Dot2;
+  if Pos('.', Copy(Core, Dot2 + 1, Length(Core) - Dot2)) > 0 then
+    Exit;
+
+  if not ParseStrictUInt(Copy(Core, 1, Dot1 - 1), Major) then Exit;
+  if not ParseStrictUInt(Copy(Core, Dot1 + 1, Dot2 - Dot1 - 1), Minor) then Exit;
+  if not ParseStrictUInt(Copy(Core, Dot2 + 1, Length(Core) - Dot2), Patch) then Exit;
+  Result := True;
+end;
+
+{ Compare two semver tuples: returns <0 if A < B, 0 if A == B, >0 if A > B. }
+function CompareSemver(const A, B: String; var Cmp: Integer): Boolean;
+var
+  MajA, MinA, PatA, MajB, MinB, PatB: Integer;
+  PreA, PreB: String;
+begin
+  Result := False;
+  Cmp := 0;
+  if not ParseSemver(A, MajA, MinA, PatA, PreA) then Exit;
+  if not ParseSemver(B, MajB, MinB, PatB, PreB) then Exit;
+
+  if MajA <> MajB then
+    Cmp := MajA - MajB
+  else if MinA <> MinB then
+    Cmp := MinA - MinB
+  else if PatA <> PatB then
+    Cmp := PatA - PatB
+  else if (PreA = '') and (PreB <> '') then
+    Cmp := 1
+  else if (PreA <> '') and (PreB = '') then
+    Cmp := -1
+  else
+    Cmp := CompareText(PreA, PreB);
+
+  Result := True;
+end;
+
+{ Validate that a string contains only safe Minisign base64 public-key chars. }
+function IsSafePubKeyChars(const S: String): Boolean;
+var
+  I: Integer;
+  Ch: Char;
+begin
+  if Length(S) < 40 then
+  begin
+    Result := False;
+    Exit;
+  end;
+  for I := 1 to Length(S) do
+  begin
+    Ch := S[I];
+    if not (((Ch >= 'A') and (Ch <= 'Z')) or
+            ((Ch >= 'a') and (Ch <= 'z')) or
+            ((Ch >= '0') and (Ch <= '9')) or
+            (Ch = '+') or (Ch = '/') or (Ch = '=')) then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+  Result := True;
+end;
+
+{ Parse verified minisign -Vm stdout to enforce anti-rollback / domain binding.
+  Requires:
+    1. "Signature and comment signature verified" confirmation line.
+    2. "Trusted comment: gram <version> official release" (blocks replay of
+       announcements or non-release signatures).
+    3. Semver(<version>) >= Semver(GRAM_MIN_RELEASE_VERSION) (blocks signed
+       rollback / downgrade attacks from a compromised release host). }
+function VerifyTrustedCommentVersion(const VerifyLines: TArrayOfString; var SignedVer, ErrMsg: String): Boolean;
+const
+  PREFIX_TC = 'Trusted comment: ';
+  PREFIX_GRAM = 'gram ';
+  SUFFIX_REL = ' official release';
+var
+  I, Cmp: Integer;
+  Line, CommentText, VerToken: String;
+  SawVerified, SawTrustedComment: Boolean;
+begin
+  Result := False;
+  SignedVer := '';
+  ErrMsg := '';
+  SawVerified := False;
+  SawTrustedComment := False;
+  CommentText := '';
+
+  for I := 0 to GetArrayLength(VerifyLines) - 1 do
+  begin
+    Line := Trim(VerifyLines[I]);
+    if Line = 'Signature and comment signature verified' then
+      SawVerified := True
+    else if Copy(Line, 1, Length(PREFIX_TC)) = PREFIX_TC then
+    begin
+      CommentText := Trim(Copy(Line, Length(PREFIX_TC) + 1, Length(Line) - Length(PREFIX_TC)));
+      SawTrustedComment := True;
+    end;
+  end;
+
+  if (not SawVerified) or (not SawTrustedComment) then
+  begin
+    ErrMsg :=
+      'SECURITY ALERT: Minisign 2 output did not contain a verified trusted comment.' + #13#10 +
+      'Refusing to install without verified release version metadata.';
+    Exit;
+  end;
+
+  if (Copy(CommentText, 1, Length(PREFIX_GRAM)) <> PREFIX_GRAM) or
+     (Copy(CommentText, Length(CommentText) - Length(SUFFIX_REL) + 1, Length(SUFFIX_REL)) <> SUFFIX_REL) then
+  begin
+    ErrMsg :=
+      'SECURITY ALERT: ROLLBACK / DOMAIN MISMATCH in signed manifest!' + #13#10 + #13#10 +
+      'Expected trusted comment format: "gram v<version> official release"' + #13#10 +
+      'Received trusted comment:        "' + CommentText + '"' + #13#10 + #13#10 +
+      'Installation has been ABORTED and NO files were installed.';
+    Exit;
+  end;
+
+  VerToken := Trim(Copy(
+    CommentText,
+    Length(PREFIX_GRAM) + 1,
+    Length(CommentText) - Length(PREFIX_GRAM) - Length(SUFFIX_REL)
+  ));
+  if (VerToken = '') or (Pos(' ', VerToken) > 0) then
+  begin
+    ErrMsg :=
+      'SECURITY ALERT: Malformed version token in signed trusted comment: "' + CommentText + '".' + #13#10 +
+      'Installation has been ABORTED and NO files were installed.';
+    Exit;
+  end;
+
+  SignedVer := VerToken;
+  if not CompareSemver(SignedVer, GRAM_MIN_RELEASE_VERSION, Cmp) then
+  begin
+    ErrMsg :=
+      'SECURITY ALERT: Unparseable release version in signed trusted comment ("' + SignedVer +
+      '"). Minimum required version: ' + GRAM_MIN_RELEASE_VERSION + '.' + #13#10 +
+      'Installation has been ABORTED and NO files were installed.';
+    Exit;
+  end;
+
+  if Cmp < 0 then
+  begin
+    ErrMsg :=
+      'SECURITY ALERT: ROLLBACK / DOWNGRADE ATTACK BLOCKED!' + #13#10 + #13#10 +
+      'The SLH-DSA signature on SHA256SUMS is cryptographically valid, but it signs an OLDER release:' + #13#10 +
+      '  Signed manifest version: ' + SignedVer + #13#10 +
+      '  Minimum required version: ' + GRAM_MIN_RELEASE_VERSION + #13#10 + #13#10 +
+      'A compromised release host may be attempting a downgrade attack to a vulnerable release.' + #13#10 +
+      'Installation has been ABORTED and NO files were installed.';
+    Exit;
+  end;
+
+  Log('Verified signed release version ' + SignedVer + ' (>= minimum ' + GRAM_MIN_RELEASE_VERSION + ').');
+  Result := True;
+end;
+
+{ Fail-closed SLH-DSA Minisign 2 verification of SHA256SUMS against SHA256SUMS.minisig2,
+  including trusted-comment version rollback/downgrade protection. }
 function VerifySha256SumsWithMinisign(const SumsPath, SigPath: String; var ErrMsg: String): Boolean;
 var
-  MinisignExe: String;
-  Params: String;
+  MinisignExe, VerifyOutPath, VerifyCmdPath, CmdBody, SignedVer: String;
+  VerifyLines: TArrayOfString;
   ResultCode: Integer;
 begin
   Result := False;
@@ -315,9 +538,9 @@ begin
     Exit;
   end;
 
-  if Copy(GRAM_RELEASE_PUBKEY, 1, 2) <> 'U0' then
+  if (Copy(GRAM_RELEASE_PUBKEY, 1, 2) <> 'U0') or (not IsSafePubKeyChars(GRAM_RELEASE_PUBKEY)) then
   begin
-    ErrMsg := 'Configured release key is not a Minisign 2 SLH-DSA public key (must start with U0). Refusing to verify.';
+    ErrMsg := 'Configured release key is not a valid Minisign 2 SLH-DSA public key (must start with U0). Refusing to verify.';
     Exit;
   end;
 
@@ -329,23 +552,59 @@ begin
   end;
 
   MinisignExe := ExpandConstant('{tmp}\minisign.exe');
-  Params := '-Vm "' + SumsPath + '" -x "' + SigPath + '" -P "' + GRAM_RELEASE_PUBKEY + '"';
-  Log('Verifying SHA256SUMS with Minisign 2 (SLH-DSA)...');
+  VerifyOutPath := ExpandConstant('{tmp}\minisign-verify.out');
+  VerifyCmdPath := ExpandConstant('{tmp}\minisign-verify.cmd');
+  DeleteFile(VerifyOutPath);
+  DeleteFile(VerifyCmdPath);
 
-  if not Exec(MinisignExe, Params, ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  CmdBody :=
+    '@echo off' + #13#10 +
+    '"' + MinisignExe + '" -Vm "' + SumsPath + '" -x "' + SigPath + '" -P "' + GRAM_RELEASE_PUBKEY + '" > "' + VerifyOutPath + '" 2>&1' + #13#10 +
+    'exit /b %ERRORLEVEL%' + #13#10;
+
+  if not SaveStringToFile(VerifyCmdPath, CmdBody, False) then
   begin
-    ErrMsg := 'Failed to execute bundled minisign.exe verifier.';
+    ErrMsg := 'Failed to stage temporary verifier helper in protected temporary directory.';
     Exit;
   end;
 
+  Log('Verifying SHA256SUMS with Minisign 2 (SLH-DSA) + rollback guard...');
+
+  if not Exec(ExpandConstant('{cmd}'), '/C "' + VerifyCmdPath + '"', ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    DeleteFile(VerifyCmdPath);
+    DeleteFile(VerifyOutPath);
+    ErrMsg := 'Failed to execute bundled minisign.exe verifier.';
+    Exit;
+  end;
+  DeleteFile(VerifyCmdPath);
+
   if ResultCode <> 0 then
   begin
+    DeleteFile(VerifyOutPath);
     DeleteFile(SumsPath);
     DeleteFile(SigPath);
     ErrMsg :=
       'SECURITY ALERT: Post-quantum SLH-DSA signature verification FAILED for SHA256SUMS!' + #13#10 + #13#10 +
       'The release server, network connection, or SHA256SUMS manifest may have been tampered with or compromised.' + #13#10 +
       'Installation has been ABORTED and NO files were installed.';
+    Exit;
+  end;
+
+  if not LoadStringsFromFile(VerifyOutPath, VerifyLines) then
+  begin
+    DeleteFile(VerifyOutPath);
+    DeleteFile(SumsPath);
+    DeleteFile(SigPath);
+    ErrMsg := 'Minisign 2 verification output could not be read for trusted-comment version check.';
+    Exit;
+  end;
+  DeleteFile(VerifyOutPath);
+
+  if not VerifyTrustedCommentVersion(VerifyLines, SignedVer, ErrMsg) then
+  begin
+    DeleteFile(SumsPath);
+    DeleteFile(SigPath);
     Exit;
   end;
 

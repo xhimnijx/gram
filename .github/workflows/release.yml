@@ -1,0 +1,325 @@
+name: Reproducible Draft Release (Unsigned)
+
+# SECURITY MODEL:
+#   - GitHub Actions NEVER holds the offline SLH-DSA signing key (minisign2.key).
+#   - This workflow builds deterministic unsigned binaries for Linux x86_64,
+#     Windows x86_64 (plus Gram-Setup.exe), and macOS (aarch64 + x86_64),
+#     aggregates a single canonical SHA256SUMS, and creates a DRAFT GitHub Release.
+#   - The maintainer downloads SHA256SUMS, verifies hashes reproducibly, signs
+#     SHA256SUMS offline with Gram-Signer.ps1 / scripts/sign_release.sh to produce
+#     SHA256SUMS.minisig2, uploads SHA256SUMS.minisig2, and publishes the release.
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release semver tag (e.g. v1.0.0)'
+        required: true
+        type: string
+      min_release_version:
+        description: 'Minimum version enforced by Gram-Setup.exe anti-rollback (defaults to release_tag without v)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_DATE_EPOCH: "1767225600"
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "4"
+  LC_ALL: "C"
+  TZ: "UTC"
+
+jobs:
+  preflight:
+    name: preflight invariants & release key check
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      release_version: ${{ steps.meta.outputs.release_version }}
+      min_release_version: ${{ steps.meta.outputs.min_release_version }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Resolve and validate release tag & SLH-DSA public key
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_MIN_VER: ${{ inputs.min_release_version }}
+          RELEASE_PUBKEY: ${{ vars.GRAM_RELEASE_PUBKEY }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${INPUT_TAG}"
+          fi
+          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z._-]+)?)$ ]]; then
+            echo "ERROR: release tag must match vMAJOR.MINOR.PATCH, got: $TAG" >&2
+            exit 1
+          fi
+          VER="${BASH_REMATCH[1]}"
+          MIN_VER="${INPUT_MIN_VER:-$VER}"
+          MIN_VER="${MIN_VER#v}"
+          if [[ ! "$MIN_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z._-]+)?$ ]]; then
+            echo "ERROR: min_release_version must be semver, got: $MIN_VER" >&2
+            exit 1
+          fi
+          if [[ -z "${RELEASE_PUBKEY}" ]]; then
+            echo "ERROR: Repository variable GRAM_RELEASE_PUBKEY is unset. Refusing to build Gram-Setup.exe without an official SLH-DSA public key." >&2
+            exit 1
+          fi
+          if [[ "${RELEASE_PUBKEY}" == *PLACEHOLDER* || "${RELEASE_PUBKEY:0:2}" != "U0" || ${#RELEASE_PUBKEY} -lt 40 ]]; then
+            echo "ERROR: GRAM_RELEASE_PUBKEY must be a real Minisign 2 SLH-DSA public key starting with U0 (never RW... or a placeholder)." >&2
+            exit 1
+          fi
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "release_version=$VER" >> "$GITHUB_OUTPUT"
+          echo "min_release_version=$MIN_VER" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@807c3e19403fc1e274490ad35856ac39b69c19a1 # 1.97.0
+        with:
+          toolchain: "1.97.0"
+      - name: Run invariants, site verification & strict hygiene gates
+        run: |
+          ./scripts/check_invariants.sh
+          ./website/scripts/verify_site.sh
+          ./scripts/check_prepublic_hygiene.sh --strict-release
+          ./installer/windows/test_installer_verify.sh
+
+  build-linux-x86_64:
+    name: build linux x86_64
+    needs: preflight
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Install Linux desktop GUI headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev libxkbcommon-dev libwayland-dev
+      - uses: dtolnay/rust-toolchain@807c3e19403fc1e274490ad35856ac39b69c19a1 # 1.97.0
+        with:
+          toolchain: "1.97.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build deterministic Linux x86_64 binaries
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          RUSTFLAG_ARGS=(
+            "--remap-path-prefix=$HOME=/home"
+            "--remap-path-prefix=$CARGO_HOME=/cargo"
+            "--remap-path-prefix=$PWD=/gram"
+            "-Cstrip=symbols"
+          )
+          IFS=$'\x1f'
+          export CARGO_ENCODED_RUSTFLAGS="${RUSTFLAG_ARGS[*]}"
+          unset IFS
+          cargo build --release --locked -j 4 -p gram-cli-v1 -p gram-miner -p gram-gui-v1
+          mkdir -p out/stage
+          cp target/release/gram-cli-v1 target/release/gram-miner target/release/gram-gui-v1 out/stage/
+          chmod 0755 out/stage/*
+          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+            -cf - -C out/stage gram-cli-v1 gram-gui-v1 gram-miner | gzip -n -9 > "out/gram-${RELEASE_TAG}-linux-x86_64.tar.gz"
+          rm -rf out/stage
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-linux-x86_64
+          path: out/gram-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    name: build macOS (${{ matrix.arch }})
+    needs: preflight
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: dtolnay/rust-toolchain@807c3e19403fc1e274490ad35856ac39b69c19a1 # 1.97.0
+        with:
+          toolchain: "1.97.0"
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: macos-${{ matrix.arch }}
+      - name: Build deterministic macOS ${{ matrix.arch }} binaries
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          RUSTFLAG_ARGS=(
+            "--remap-path-prefix=$HOME=/home"
+            "--remap-path-prefix=$CARGO_HOME=/cargo"
+            "--remap-path-prefix=$PWD=/gram"
+            "-Cstrip=symbols"
+          )
+          IFS=$'\x1f'
+          export CARGO_ENCODED_RUSTFLAGS="${RUSTFLAG_ARGS[*]}"
+          unset IFS
+          cargo build --release --locked --target "$TARGET" -j 4 -p gram-cli-v1 -p gram-miner -p gram-gui-v1
+          mkdir -p out/stage
+          cp "target/$TARGET/release/gram-cli-v1" "target/$TARGET/release/gram-miner" "target/$TARGET/release/gram-gui-v1" out/stage/
+          chmod 0755 out/stage/*
+          COPYFILE_DISABLE=1 tar -cf - -C out/stage gram-cli-v1 gram-gui-v1 gram-miner | gzip -n -9 > "out/gram-${RELEASE_TAG}-macos-${ARCH}.tar.gz"
+          rm -rf out/stage
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: out/gram-*-macos-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  build-windows-x86_64:
+    name: build windows x86_64 & Gram-Setup.exe
+    needs: preflight
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: dtolnay/rust-toolchain@807c3e19403fc1e274490ad35856ac39b69c19a1 # 1.97.0
+        with:
+          toolchain: "1.97.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build deterministic Windows x86_64 binaries
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $flags = @(
+            "--remap-path-prefix=$($env:USERPROFILE)=/home",
+            "--remap-path-prefix=$cargoHome=/cargo",
+            "--remap-path-prefix=$((Get-Location).Path)=/gram",
+            "-Cstrip=symbols"
+          )
+          $env:CARGO_ENCODED_RUSTFLAGS = ($flags -join [char]0x1f)
+          cargo build --release --locked -j 4 -p gram-cli-v1 -p gram-miner -p gram-gui-v1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Copy-Item target\release\gram-cli-v1.exe out\
+          Copy-Item target\release\gram-miner.exe out\
+          Copy-Item target\release\gram-gui-v1.exe out\
+          Compress-Archive -Path out\gram-cli-v1.exe,out\gram-gui-v1.exe,out\gram-miner.exe -DestinationPath "out\gram-$($env:RELEASE_TAG)-windows-x86_64.zip" -Force
+      - name: Fetch SHA-256-pinned x86_64 Minisign 2.0.1 and compile Gram-Setup.exe
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.release_version }}
+          MIN_RELEASE_VERSION: ${{ needs.preflight.outputs.min_release_version }}
+          RELEASE_PUBKEY: ${{ vars.GRAM_RELEASE_PUBKEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:RELEASE_PUBKEY) -or
+              $env:RELEASE_PUBKEY.Contains("PLACEHOLDER") -or
+              -not $env:RELEASE_PUBKEY.StartsWith("U0") -or
+              $env:RELEASE_PUBKEY.Length -lt 40) {
+            throw "Refusing to compile Gram-Setup.exe: GRAM_RELEASE_PUBKEY must be a real SLH-DSA public key (U0...)."
+          }
+
+          powershell -NoProfile -ExecutionPolicy Bypass -File installer\windows\fetch_minisign.ps1 -OutputPath installer\windows\vendor\minisign.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $isccCandidates = @(
+            "C:\Program Files (x86)\Inno Setup 7\ISCC.exe",
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 7\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $isccCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $iscc = $isccCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "ISCC.exe not found after Inno Setup installation" }
+
+          & $iscc `
+            "/DGramReleaseBuild=1" `
+            "/DGramVersion=$($env:RELEASE_VERSION)" `
+            "/DGramReleaseTag=$($env:RELEASE_TAG)" `
+            "/DGramMinReleaseVersion=$($env:MIN_RELEASE_VERSION)" `
+            "/DGramReleasePubKey=$($env:RELEASE_PUBKEY)" `
+            installer\windows\gram-setup.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Copy-Item installer\windows\output\Gram-Setup.exe out\Gram-Setup.exe
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-windows-x86_64
+          path: |
+            out/Gram-Setup.exe
+            out/gram-gui-v1.exe
+            out/gram-cli-v1.exe
+            out/gram-miner.exe
+            out/gram-*-windows-x86_64.zip
+          if-no-files-found: error
+
+  aggregate-and-draft-release:
+    name: aggregate SHA256SUMS & create Draft Release
+    needs: [preflight, build-linux-x86_64, build-macos, build-windows-x86_64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate canonical SHA256SUMS (LF)
+        run: |
+          set -euo pipefail
+          cd release-assets
+          rm -f SHA256SUMS
+          LC_ALL=C sha256sum * | LC_ALL=C sort -k2 > SHA256SUMS
+          echo "== Generated SHA256SUMS =="
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-bundle-${{ needs.preflight.outputs.release_tag }}
+          path: release-assets/*
+          if-no-files-found: error
+      - name: Create or update Draft GitHub Release (unsigned — awaits offline SLH-DSA signature)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+          MIN_RELEASE_VERSION: ${{ needs.preflight.outputs.min_release_version }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          ## Gram ${RELEASE_TAG} (Draft — Offline SLH-DSA Signature Required Before Publishing)
+
+          > **DO NOT PUBLISH YET:** CI never holds \`minisign2.key\`. Before publishing this release:
+          > 1. Download \`SHA256SUMS\` and independently cross-check reproducible binary digests.
+          > 2. Sign offline using \`Gram-Signer.ps1\` or \`./scripts/sign_release.sh --release-dir <dir> --key <offline-minisign2.key> --version ${RELEASE_TAG}\` to generate \`SHA256SUMS.minisig2\`.
+          > 3. Verify the trusted comment reads \`gram ${RELEASE_TAG} official release\` (required by \`Gram-Setup.exe\` anti-rollback guard \`>= v${MIN_RELEASE_VERSION}\`).
+          > 4. Upload \`SHA256SUMS.minisig2\` to this draft release, mirror \`SHA256SUMS\` + \`SHA256SUMS.minisig2\` to \`gram.maximgil.com/releases/\`, and publish.
+
+          ### Post-Quantum Verification (After Publishing)
+          \`\`\`sh
+          minisign -Vm SHA256SUMS -x SHA256SUMS.minisig2 -P "<OFFICIAL_SLH_DSA_PUBKEY>"
+          sha256sum -c SHA256SUMS
+          \`\`\`
+          EOF
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" release-assets/* --clobber
+          else
+            gh release create "${RELEASE_TAG}" release-assets/* \
+              --draft \
+              --title "Gram ${RELEASE_TAG}" \
+              --notes-file release-notes.md
+          fi

@@ -23,9 +23,10 @@ use gram_gui_v1::app::{
     NavigationState, Tab, TxFilter,
 };
 use gram_gui_v1::backend::{BackendCommand, BackendEvent, BackendHandle, NodeStatusSnapshot};
+use gram_gui_v1::brand::{window_icon, WINDOW_ICON_RGBA, WINDOW_ICON_SIZE};
 use gram_gui_v1::config::{
-    resolve_data_dir, ConnectionMode, EcosystemConfig, GuiConfig, NetworkKind, PruneChoice,
-    RemoteNodePreset, UiMode,
+    resolve_data_dir, resolve_data_dir_for_platform, ConnectionMode, DataDirPlatform,
+    EcosystemConfig, GuiConfig, NetworkKind, PruneChoice, RemoteNodePreset, UiMode,
 };
 use gram_gui_v1::rpc::PublicWalletRpcClient;
 use gram_gui_v1::sanitize::{display_memo_bytes, sanitize_terminal_text, ActivityLog};
@@ -1027,5 +1028,118 @@ fn startup_banner_auto_clears_when_node_ready() {
     assert!(
         err_banner.is_some(),
         "non-startup error banner must remain visible until dismissed"
+    );
+}
+
+#[test]
+fn platform_data_dir_resolution_windows_macos_linux() {
+    use std::ffi::OsStr;
+
+    let override_path = Path::new("/custom/gram-data");
+    for platform in [
+        DataDirPlatform::Windows,
+        DataDirPlatform::MacOs,
+        DataDirPlatform::Linux,
+    ] {
+        assert_eq!(
+            resolve_data_dir_for_platform(
+                platform,
+                Some(override_path),
+                Some(OsStr::new("C:\\AppData")),
+                Some(OsStr::new("C:\\Profile")),
+                Some(OsStr::new("/xdg")),
+                Some(OsStr::new("/Users/alice")),
+            ),
+            override_path,
+            "--data-dir override must win on {platform:?}"
+        );
+    }
+
+    // Windows: %APPDATA%\Gram, fallback %USERPROFILE%\AppData\Roaming\Gram
+    assert_eq!(
+        resolve_data_dir_for_platform(
+            DataDirPlatform::Windows,
+            None,
+            Some(OsStr::new(r"C:\Users\Alice\AppData\Roaming")),
+            Some(OsStr::new(r"C:\Users\Alice")),
+            None,
+            None,
+        ),
+        PathBuf::from(r"C:\Users\Alice\AppData\Roaming").join("Gram")
+    );
+    assert_eq!(
+        resolve_data_dir_for_platform(
+            DataDirPlatform::Windows,
+            None,
+            None,
+            Some(OsStr::new(r"C:\Users\Alice")),
+            None,
+            None,
+        ),
+        PathBuf::from(r"C:\Users\Alice")
+            .join("AppData")
+            .join("Roaming")
+            .join("Gram")
+    );
+
+    // macOS: ~/Library/Application Support/Gram (ignores XDG_DATA_HOME)
+    assert_eq!(
+        resolve_data_dir_for_platform(
+            DataDirPlatform::MacOs,
+            None,
+            None,
+            None,
+            Some(OsStr::new("/ignored/xdg")),
+            Some(OsStr::new("/Users/alice")),
+        ),
+        PathBuf::from("/Users/alice")
+            .join("Library")
+            .join("Application Support")
+            .join("Gram")
+    );
+
+    // Linux: $XDG_DATA_HOME/gram, fallback $HOME/.local/share/gram
+    assert_eq!(
+        resolve_data_dir_for_platform(
+            DataDirPlatform::Linux,
+            None,
+            None,
+            None,
+            Some(OsStr::new("/home/alice/.data")),
+            Some(OsStr::new("/home/alice")),
+        ),
+        PathBuf::from("/home/alice/.data").join("gram")
+    );
+    assert_eq!(
+        resolve_data_dir_for_platform(
+            DataDirPlatform::Linux,
+            None,
+            None,
+            None,
+            None,
+            Some(OsStr::new("/home/alice")),
+        ),
+        PathBuf::from("/home/alice")
+            .join(".local")
+            .join("share")
+            .join("gram")
+    );
+}
+
+#[test]
+fn official_bell_jar_window_icon_loads_pure_cpu() {
+    let expected_bytes = (WINDOW_ICON_SIZE * WINDOW_ICON_SIZE * 4) as usize;
+    assert_eq!(WINDOW_ICON_RGBA.len(), expected_bytes);
+    let non_transparent_pixels = WINDOW_ICON_RGBA
+        .chunks_exact(4)
+        .filter(|px| px[3] > 0)
+        .count();
+    assert!(
+        non_transparent_pixels > 100,
+        "embedded bell-jar icon must contain visible pixels, found {non_transparent_pixels}"
+    );
+    assert!(
+        window_icon().is_some(),
+        "iced::window::icon::from_rgba must construct the desktop window icon cleanly"
     );
 }

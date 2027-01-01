@@ -25,6 +25,3 @@ serde = { version = "=1.0.230", features = ["derive"] }
 # drops the unreachable host stub, so Linux does not enable this feature.
 [target.'cfg(all(windows, target_env = "gnu"))'.dependencies]
 risc0-zkvm-platform = { version = "=2.2.3", default-features = false, features = ["export-syscalls"] }
-
-[profile.dev]
-opt-level = 1

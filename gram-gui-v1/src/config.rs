@@ -2,6 +2,7 @@
 //! handoff (`ecosystem.toml`), platform data-dir resolution, and atomic 0600
 //! private file helpers.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
@@ -452,48 +453,92 @@ impl GuiConfig {
     }
 }
 
-/// Resolve the default platform data directory:
-/// - Windows: `%APPDATA%\Gram`
-/// - Linux/Unix: `$XDG_DATA_HOME/gram` or `$HOME/.local/share/gram`
+/// Target desktop OS family used for platform data-directory resolution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataDirPlatform {
+    Windows,
+    MacOs,
+    Linux,
+}
+
+/// Pure, cross-platform testable implementation of default data-dir resolution:
+/// - Windows: `%APPDATA%\Gram` (fallback `%USERPROFILE%\AppData\Roaming\Gram`)
+/// - macOS:   `$HOME/Library/Application Support/Gram`
+/// - Linux:   `$XDG_DATA_HOME/gram` (fallback `$HOME/.local/share/gram`)
 /// Overridable via `--data-dir`.
-pub fn resolve_data_dir(override_dir: Option<&Path>) -> PathBuf {
+pub fn resolve_data_dir_for_platform(
+    platform: DataDirPlatform,
+    override_dir: Option<&Path>,
+    appdata: Option<&OsStr>,
+    userprofile: Option<&OsStr>,
+    xdg_data_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> PathBuf {
     if let Some(path) = override_dir {
         return path.to_path_buf();
     }
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            if !appdata.is_empty() {
-                return PathBuf::from(appdata).join("Gram");
+    match platform {
+        DataDirPlatform::Windows => {
+            if let Some(dir) = appdata.filter(|v| !v.is_empty()) {
+                return PathBuf::from(dir).join("Gram");
             }
-        }
-        if let Some(profile) = std::env::var_os("USERPROFILE") {
-            if !profile.is_empty() {
+            if let Some(profile) = userprofile.filter(|v| !v.is_empty()) {
                 return PathBuf::from(profile)
                     .join("AppData")
                     .join("Roaming")
                     .join("Gram");
             }
+            PathBuf::from("GramData")
         }
-        PathBuf::from("GramData")
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-            if !xdg.is_empty() {
+        DataDirPlatform::MacOs => {
+            if let Some(home_dir) = home.filter(|v| !v.is_empty()) {
+                return PathBuf::from(home_dir)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Gram");
+            }
+            PathBuf::from(".gram-gui")
+        }
+        DataDirPlatform::Linux => {
+            if let Some(xdg) = xdg_data_home.filter(|v| !v.is_empty()) {
                 return PathBuf::from(xdg).join("gram");
             }
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            if !home.is_empty() {
-                return PathBuf::from(home)
+            if let Some(home_dir) = home.filter(|v| !v.is_empty()) {
+                return PathBuf::from(home_dir)
                     .join(".local")
                     .join("share")
                     .join("gram");
             }
+            PathBuf::from(".gram-gui")
         }
-        PathBuf::from(".gram-gui")
     }
+}
+
+/// Resolve the default platform data directory:
+/// - Windows: `%APPDATA%\Gram`
+/// - macOS:   `$HOME/Library/Application Support/Gram`
+/// - Linux:   `$XDG_DATA_HOME/gram` or `$HOME/.local/share/gram`
+/// Overridable via `--data-dir`.
+pub fn resolve_data_dir(override_dir: Option<&Path>) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let platform = DataDirPlatform::Windows;
+    #[cfg(target_os = "macos")]
+    let platform = DataDirPlatform::MacOs;
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let platform = DataDirPlatform::Linux;
+
+    let appdata = std::env::var_os("APPDATA");
+    let userprofile = std::env::var_os("USERPROFILE");
+    let xdg = std::env::var_os("XDG_DATA_HOME");
+    let home = std::env::var_os("HOME");
+    resolve_data_dir_for_platform(
+        platform,
+        override_dir,
+        appdata.as_deref(),
+        userprofile.as_deref(),
+        xdg.as_deref(),
+        home.as_deref(),
+    )
 }
 
 /// Node database path isolated per network inside `<data_dir>/node/<network>/chain.redb`.

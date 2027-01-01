@@ -18,6 +18,7 @@ use iced::widget::{
 use iced::{Alignment, Element, Length};
 
 use crate::app::{BannerKind, GramApp, Message, Tab};
+use crate::brand;
 use crate::config::{ConnectionMode, UiMode};
 use crate::theme;
 use crate::wallet_ops::{format_atoms, format_gram};
@@ -264,6 +265,7 @@ fn view_topbar(app: &GramApp) -> Element<'_, Message> {
 
     container(
         row![
+            brand::bell_jar_mark(26.0),
             text("GRAM").size(18).color(theme::ACCENT_HOVER),
             text("Desktop").size(15).color(theme::TEXT_SECONDARY),
             net_pill,
@@ -299,10 +301,17 @@ fn view_sidebar(app: &GramApp) -> Element<'_, Message> {
         ConnectionMode::Remote => "Wallet-Only Remote Mode\nKeys & STARK proofs stay 100% local",
     };
 
-    let footer = container(text(mode_note).size(11).color(theme::TEXT_MUTED))
-        .padding(10)
-        .width(Length::Fill)
-        .style(theme::card_alt_style);
+    let footer = container(
+        row![
+            brand::bell_jar_mark(20.0),
+            text(mode_note).size(11).color(theme::TEXT_MUTED),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding(10)
+    .width(Length::Fill)
+    .style(theme::card_alt_style);
 
     container(
         column![nav_col, space().height(Length::Fill), footer]

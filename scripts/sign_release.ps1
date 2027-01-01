@@ -95,6 +95,12 @@ if (-not [string]::IsNullOrWhiteSpace($ReleaseDir)) {
     if ([string]::IsNullOrWhiteSpace($Version)) {
         throw "-Version is required when signing -ReleaseDir."
     }
+    if (-not ($Version -match '^v?[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z._-]+)?$')) {
+        throw "-Version must be semver (e.g. v1.0.0 or 1.0.0), got: $Version"
+    }
+    if (-not $Version.StartsWith("v")) {
+        $Version = "v$Version"
+    }
     $targetFile = Join-Path $ReleaseDir "SHA256SUMS"
     if (-not (Test-Path -LiteralPath $targetFile)) {
         throw "SHA256SUMS not found in release directory: $ReleaseDir"
@@ -122,11 +128,19 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host "== Self-verifying $sigFile against $PubKeyPath =="
-& $MinisignBin -Vm $targetFile -x $sigFile -p $PubKeyPath
-if ($LASTEXITCODE -ne 0) {
+$verifyOut = & $MinisignBin -Vm $targetFile -x $sigFile -p $PubKeyPath 2>&1
+$verifyExit = $LASTEXITCODE
+$verifyOut | ForEach-Object { Write-Host $_ }
+if ($verifyExit -ne 0) {
     Remove-Item -LiteralPath $sigFile -Force -ErrorAction SilentlyContinue
-    throw "SELF-VERIFICATION FAILED (exit $LASTEXITCODE); removed untrusted signature file."
+    throw "SELF-VERIFICATION FAILED (exit $verifyExit); removed untrusted signature file."
+}
+$expectedLine = "Trusted comment: $trustedComment"
+if (-not (($verifyOut | ForEach-Object { $_.ToString().Trim() }) -contains $expectedLine)) {
+    Remove-Item -LiteralPath $sigFile -Force -ErrorAction SilentlyContinue
+    throw "SELF-VERIFICATION FAILED: trusted comment mismatch (expected '$expectedLine'); removed signature file."
 }
 
 Write-Host "[OK] Signed and self-verified: $sigFile"
+Write-Host "     Trusted comment: $trustedComment"
 Write-Host "     Public key (SLH-DSA): $pubKey"

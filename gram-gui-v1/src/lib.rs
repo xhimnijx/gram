@@ -5,6 +5,7 @@
 
 pub mod app;
 pub mod backend;
+pub mod brand;
 pub mod config;
 pub mod rpc;
 pub mod sanitize;
@@ -12,7 +13,7 @@ pub mod theme;
 pub mod views;
 pub mod wallet_ops;
 
-use iced::Size;
+use iced::{window, Size};
 
 use crate::app::{GramApp, LaunchOptions};
 
@@ -26,8 +27,12 @@ pub fn run_gui(options: LaunchOptions) -> iced::Result {
     .title(GramApp::title)
     .subscription(GramApp::subscription)
     .theme(GramApp::theme)
-    .window_size(Size::new(1120.0, 760.0))
-    .exit_on_close_request(false)
-    .centered()
+    .window(window::Settings {
+        size: Size::new(1120.0, 760.0),
+        position: window::Position::Centered,
+        exit_on_close_request: false,
+        icon: brand::window_icon(),
+        ..Default::default()
+    })
     .run()
 }

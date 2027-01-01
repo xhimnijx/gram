@@ -10,19 +10,25 @@ use iced::widget::{
 use iced::{Alignment, Element, Length};
 
 use crate::app::{BannerKind, GramApp, Message, OnboardingMode};
+use crate::brand;
 use crate::config::{ConnectionMode, NetworkKind};
 use crate::theme;
 
 pub fn view(app: &GramApp) -> Element<'_, Message> {
     let header = column![
-        text("GRAM DESKTOP WALLET")
-            .size(24)
-            .color(theme::ACCENT_HOVER),
+        row![
+            brand::bell_jar_mark(40.0),
+            text("GRAM DESKTOP WALLET")
+                .size(24)
+                .color(theme::ACCENT_HOVER),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
         text("Post-Quantum Shielded Wallet (ML-KEM-1024 + Plonky3 STARKs)")
             .size(13)
             .color(theme::TEXT_SECONDARY),
     ]
-    .spacing(4)
+    .spacing(6)
     .align_x(Alignment::Center);
 
     let mode_tabs = if app.onboarding == OnboardingMode::CreateMnemonicBackup {

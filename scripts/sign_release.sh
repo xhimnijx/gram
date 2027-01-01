@@ -151,6 +151,13 @@ if [[ -n "$RELEASE_DIR" ]]; then
     echo "sign_release.sh: --version is required when signing --release-dir" >&2
     exit 2
   fi
+  if [[ ! "$VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z._-]+)?$ ]]; then
+    echo "sign_release.sh: --version must be semver (e.g. v1.0.0 or 1.0.0), got: $VERSION" >&2
+    exit 2
+  fi
+  if [[ "${VERSION:0:1}" != "v" ]]; then
+    VERSION="v${VERSION}"
+  fi
   TARGET_FILE="$RELEASE_DIR/SHA256SUMS"
   if [[ ! -f "$TARGET_FILE" ]]; then
     echo "sign_release.sh: SHA256SUMS not found in $RELEASE_DIR" >&2
@@ -177,7 +184,14 @@ echo "== Signing $TARGET_FILE with Minisign 2 (SLH-DSA) =="
 "$MINISIGN_BIN" -S -s "$KEY_FILE" -m "$TARGET_FILE" -x "$SIG_FILE" -t "$TRUSTED_COMMENT"
 
 echo "== Self-verifying $SIG_FILE against $PUB_FILE =="
-"$MINISIGN_BIN" -Vm "$TARGET_FILE" -x "$SIG_FILE" -p "$PUB_FILE"
+VERIFY_OUT="$("$MINISIGN_BIN" -Vm "$TARGET_FILE" -x "$SIG_FILE" -p "$PUB_FILE")"
+printf '%s\n' "$VERIFY_OUT"
+if ! printf '%s\n' "$VERIFY_OUT" | grep -F -q -- "Trusted comment: ${TRUSTED_COMMENT}"; then
+  rm -f "$SIG_FILE"
+  echo "sign_release.sh: self-verification failed trusted-comment binding check (expected: ${TRUSTED_COMMENT})" >&2
+  exit 1
+fi
 
 echo "[OK] Signed and self-verified: $SIG_FILE"
+echo "     Trusted comment: $TRUSTED_COMMENT"
 echo "     Public key (SLH-DSA): $PUB_LINE"

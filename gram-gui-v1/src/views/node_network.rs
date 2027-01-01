@@ -11,7 +11,7 @@ use iced::widget::{
 use iced::{Alignment, Element, Length};
 
 use crate::app::{GramApp, Message};
-use crate::config::{ConnectionMode, PruneChoice};
+use crate::config::{ConnectionMode, PruneChoice, MAINNET_PRELAUNCH_LOCK_MESSAGE};
 use crate::theme;
 use crate::views::{detail_row, truncate_middle};
 
@@ -100,6 +100,27 @@ pub fn view(app: &GramApp) -> Element<'_, Message> {
             .size(13)
             .color(theme::TEXT_SECONDARY),
         rule::horizontal(1).style(theme::divider_style),
+    ]
+    .spacing(12);
+
+    if app.current_network().is_prelaunch_locked() {
+        conn_col = conn_col.push(
+            container(
+                text(MAINNET_PRELAUNCH_LOCK_MESSAGE)
+                    .size(12)
+                    .color(theme::WARNING),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(theme::banner_style(
+                theme::WARNING_BG,
+                theme::WARNING,
+                theme::WARNING,
+            )),
+        );
+    }
+
+    conn_col = conn_col.push(
         row![
             button(text("Embedded Local Node").size(13))
                 .padding([9, 16])
@@ -125,8 +146,7 @@ pub fn view(app: &GramApp) -> Element<'_, Message> {
                 )),
         ]
         .spacing(10),
-    ]
-    .spacing(12);
+    );
 
     if local_selected {
         conn_col = conn_col

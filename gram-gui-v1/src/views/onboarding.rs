@@ -11,7 +11,7 @@ use iced::{Alignment, Element, Length};
 
 use crate::app::{BannerKind, GramApp, Message, OnboardingMode};
 use crate::brand;
-use crate::config::{ConnectionMode, NetworkKind};
+use crate::config::{ConnectionMode, NetworkKind, MAINNET_PRELAUNCH_LOCK_MESSAGE};
 use crate::theme;
 
 pub fn view(app: &GramApp) -> Element<'_, Message> {
@@ -332,11 +332,28 @@ fn view_restore(app: &GramApp) -> Element<'_, Message> {
 
 fn connection_selectors(app: &GramApp) -> Element<'_, Message> {
     let net_picker = pick_list(
-        &NetworkKind::ALL[..],
-        Some(app.onboard_network),
+        &NetworkKind::SELECTABLE[..],
+        Some(if app.onboard_network.is_prelaunch_locked() {
+            NetworkKind::Testnet
+        } else {
+            app.onboard_network
+        }),
         Message::OnboardingNetworkChanged,
     )
     .width(Length::Fill);
+
+    let mainnet_notice = container(
+        text(MAINNET_PRELAUNCH_LOCK_MESSAGE)
+            .size(12)
+            .color(theme::WARNING),
+    )
+    .padding([8, 12])
+    .width(Length::Fill)
+    .style(theme::banner_style(
+        theme::WARNING_BG,
+        theme::WARNING,
+        theme::WARNING,
+    ));
 
     let local_active = app.onboard_conn_mode == ConnectionMode::Local;
     let mode_row = row![
@@ -368,6 +385,7 @@ fn connection_selectors(app: &GramApp) -> Element<'_, Message> {
     let mut col = column![
         text("Network").size(13).color(theme::TEXT_SECONDARY),
         net_picker,
+        mainnet_notice,
         text("Connection Mode").size(13).color(theme::TEXT_SECONDARY),
         mode_row,
     ]

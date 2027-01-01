@@ -8,6 +8,30 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use crate::error::CliError;
+use crate::node::MAINNET_PRELAUNCH_LOCK_MESSAGE;
+
+fn reject_mainnet_payout(args: &[String]) -> Result<(), CliError> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let token = args[i].as_str();
+        let value = if token == "--payout" {
+            i += 1;
+            args.get(i).map(String::as_str)
+        } else {
+            token.strip_prefix("--payout=")
+        };
+        if let Some(addr) = value {
+            let trimmed = addr.trim().to_ascii_lowercase();
+            // Reject Bech32 mainnet payout addresses (`gram1...`) pre-launch;
+            // testnet (`tgram1...`) and regtest (`rgram1...`) remain enabled.
+            if trimmed.starts_with("gram1") {
+                return Err(CliError::usage(MAINNET_PRELAUNCH_LOCK_MESSAGE));
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
 
 fn default_miner_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("GRAM_MINER_BIN") {
@@ -79,6 +103,7 @@ pub fn run(raw: &[String]) -> Result<i32, CliError> {
         println!("miner's own file/environment token options (e.g. --stratum-token-file).");
         return Ok(0);
     }
+    reject_mainnet_payout(&passthrough)?;
     let binary = explicit.unwrap_or_else(default_miner_binary);
     let status = Command::new(&binary)
         .args(&passthrough)

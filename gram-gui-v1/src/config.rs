@@ -24,13 +24,19 @@ pub const DEFAULT_REMOTE_RPC_URL: &str = "http://127.0.0.1:8546";
 pub const GUI_CONFIG_FILENAME: &str = "gui-config.toml";
 /// Optional ecosystem handoff filename beside the binary or inside the data directory.
 pub const ECOSYSTEM_FILENAME: &str = "ecosystem.toml";
+/// Pre-launch Mainnet lockout flag (disabled only for the Jan 16, 2027 v1.0.0
+/// Bitcoin-anchored genesis release).
+pub const MAINNET_PRELAUNCH_LOCKED: bool = true;
+/// User-facing error message shown whenever Mainnet node/mining/wallet setup is blocked pre-launch.
+pub const MAINNET_PRELAUNCH_LOCK_MESSAGE: &str =
+    "Mainnet is locked until the January 16, 2027 Bitcoin-anchored genesis release (v1.0.0). Please use Testnet or Regtest.";
 
 /// Supported Gram product networks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NetworkKind {
-    #[default]
     Mainnet,
+    #[default]
     Testnet,
     Regtest,
 }
@@ -41,6 +47,14 @@ impl NetworkKind {
         NetworkKind::Testnet,
         NetworkKind::Regtest,
     ];
+
+    /// Networks selectable in onboarding while Mainnet is locked pre-launch.
+    pub const SELECTABLE: [NetworkKind; 2] = [NetworkKind::Testnet, NetworkKind::Regtest];
+
+    /// Returns `true` when this network is locked prior to the v1.0.0 mainnet genesis release.
+    pub fn is_prelaunch_locked(self) -> bool {
+        MAINNET_PRELAUNCH_LOCKED && self == Self::Mainnet
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -380,7 +394,7 @@ impl Default for GuiConfig {
             .map(|n| n.get().clamp(1, 4))
             .unwrap_or(1);
         Self {
-            network: NetworkKind::Mainnet,
+            network: NetworkKind::Testnet,
             connection_mode: ConnectionMode::Local,
             ui_mode: UiMode::Simple,
             prune_mode: PruneChoice::Proofs,
@@ -397,10 +411,16 @@ impl Default for GuiConfig {
 
 impl GuiConfig {
     /// Construct initial defaults seeded from an optional `EcosystemConfig`.
+    /// While Mainnet is locked pre-launch, an installer handoff requesting
+    /// `mainnet` safely falls back to `Testnet`.
     pub fn from_ecosystem(ecosystem: &EcosystemConfig) -> Self {
         let mut cfg = Self::default();
         if let Some(network) = ecosystem.default_network {
-            cfg.network = network;
+            cfg.network = if network.is_prelaunch_locked() {
+                NetworkKind::Testnet
+            } else {
+                network
+            };
         }
         if let Some(mode) = ecosystem.default_connection_mode {
             cfg.connection_mode = mode;

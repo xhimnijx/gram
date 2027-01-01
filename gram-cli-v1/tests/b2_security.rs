@@ -216,3 +216,57 @@ fn new_secret_value_flag_names_are_registered() {
         );
     }
 }
+
+#[test]
+fn mainnet_node_and_miner_prelaunch_lockout() {
+    let expected = gram_cli_v1::node::MAINNET_PRELAUNCH_LOCK_MESSAGE;
+    let db = std::env::temp_dir().join(format!(
+        "gram-cli-mainnet-lock-{}.redb",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&db);
+    let db_str = db.to_string_lossy().into_owned();
+    let placeholder_chain_id = hex::encode(
+        gram_pow::mainnet_chain_id(gram_pow::GENESIS_TIME).expect("placeholder mainnet chain_id"),
+    );
+
+    let locked_cases: Vec<Vec<&str>> = vec![
+        vec!["node", "--db", &db_str],
+        vec!["node", "--db", &db_str, "--network", "mainnet"],
+        vec!["node", "--db", &db_str, "--network", "gram-mainnet-v0"],
+        vec!["node", "--db", &db_str, "--chain-id", &placeholder_chain_id],
+        vec![
+            "miner",
+            "solo",
+            "--rpc",
+            "127.0.0.1:8545",
+            "--payout",
+            "gram1qqqqqqqqqqqqqqqqqqqqqqqqqq",
+        ],
+        vec![
+            "miner",
+            "solo",
+            "--rpc",
+            "127.0.0.1:8545",
+            "--payout=GRAM1QQQQQQQQQQQQ",
+        ],
+    ];
+
+    for case in locked_cases {
+        let out = run(&case);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "case {case:?} must exit 2 under pre-launch lockout; stderr={stderr}"
+        );
+        assert!(
+            stderr.contains(expected),
+            "case {case:?} must display exact pre-launch lock message; stderr={stderr}"
+        );
+    }
+    assert!(
+        !db.exists(),
+        "locked mainnet node invocations must never create chain storage"
+    );
+}

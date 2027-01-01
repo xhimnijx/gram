@@ -29,7 +29,7 @@ use zeroize::Zeroizing;
 use crate::config::{
     node_db_path, public_gateway_token_path, read_file_limited, remote_token_path,
     write_private_file_replace, ConnectionMode, EcosystemConfig, GuiConfig, NetworkKind,
-    PruneChoice,
+    PruneChoice, MAINNET_PRELAUNCH_LOCK_MESSAGE,
 };
 use crate::rpc::WalletRpcTransport;
 use crate::sanitize::{sanitize_bounded, ActivityEntry, ActivityLog, MAX_ACTIVITY_ENTRIES};
@@ -297,6 +297,11 @@ impl BackendHandle {
     /// Start the background worker for `data_dir`, optionally applying a
     /// `--network` startup override if no wallet/config overrides it.
     pub fn start(data_dir: PathBuf, network_override: Option<NetworkKind>) -> Result<Self, String> {
+        if let Some(net) = network_override {
+            if net.is_prelaunch_locked() {
+                return Err(MAINNET_PRELAUNCH_LOCK_MESSAGE.to_string());
+            }
+        }
         std::fs::create_dir_all(&data_dir).map_err(|error| {
             format!(
                 "cannot create data directory '{}': {error}",
@@ -305,10 +310,12 @@ impl BackendHandle {
         })?;
         let (ecosystem, ecosystem_source) = EcosystemConfig::discover(&data_dir);
         let mut config = GuiConfig::load_or_default(&data_dir, &ecosystem)?;
+        let wallet_present_at_boot = wallet_exists(&data_dir);
         if let Some(net) = network_override {
             config.network = net;
+        } else if !wallet_present_at_boot && config.network.is_prelaunch_locked() {
+            config.network = NetworkKind::Testnet;
         }
-        let wallet_present_at_boot = wallet_exists(&data_dir);
 
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::channel();
@@ -611,6 +618,13 @@ impl WorkerState {
         password: Zeroizing<String>,
         passphrase: Zeroizing<String>,
     ) {
+        if network.is_prelaunch_locked() {
+            self.log("security", MAINNET_PRELAUNCH_LOCK_MESSAGE);
+            self.emit(BackendEvent::Error(
+                MAINNET_PRELAUNCH_LOCK_MESSAGE.to_string(),
+            ));
+            return;
+        }
         match create_wallet(&self.data_dir, password, network, passphrase) {
             Ok((session, mnemonic)) => {
                 self.apply_connection_settings(network, connection_mode, remote_url, remote_token);
@@ -654,6 +668,13 @@ impl WorkerState {
         password: Zeroizing<String>,
         passphrase: Zeroizing<String>,
     ) {
+        if network.is_prelaunch_locked() {
+            self.log("security", MAINNET_PRELAUNCH_LOCK_MESSAGE);
+            self.emit(BackendEvent::Error(
+                MAINNET_PRELAUNCH_LOCK_MESSAGE.to_string(),
+            ));
+            return;
+        }
         match restore_wallet(
             &self.data_dir,
             mnemonic,
@@ -803,6 +824,16 @@ impl WorkerState {
             .as_ref()
             .map(WalletSession::network)
             .unwrap_or(self.config.network);
+        if target_network.is_prelaunch_locked() {
+            self.stop_miner_internal();
+            self.stop_gateway_internal();
+            self.stop_local_node_internal();
+            self.log("security", MAINNET_PRELAUNCH_LOCK_MESSAGE);
+            self.emit(BackendEvent::Error(
+                MAINNET_PRELAUNCH_LOCK_MESSAGE.to_string(),
+            ));
+            return;
+        }
         let target_prune = self.config.prune_mode;
         if let Some(running) = &self.local_node {
             if running.network == target_network && running.prune_mode == target_prune {
@@ -850,6 +881,9 @@ impl WorkerState {
         network: NetworkKind,
         prune_choice: PruneChoice,
     ) -> Result<RunningLocalNode, String> {
+        if network.is_prelaunch_locked() {
+            return Err(MAINNET_PRELAUNCH_LOCK_MESSAGE.to_string());
+        }
         let chain_id = self
             .wallet
             .as_ref()
@@ -972,6 +1006,20 @@ impl WorkerState {
             self.stop_gateway_internal();
             self.log("gateway", "public mobile/remote wallet RPC gateway stopped");
             self.emit_gateway_status(None);
+            return;
+        }
+
+        let active_network = self
+            .wallet
+            .as_ref()
+            .map(WalletSession::network)
+            .unwrap_or(self.config.network);
+        if active_network.is_prelaunch_locked() {
+            self.config.public_gateway_enabled = false;
+            let _ = self.config.save(&self.data_dir);
+            let msg = MAINNET_PRELAUNCH_LOCK_MESSAGE.to_string();
+            self.emit_gateway_status(Some(msg.clone()));
+            self.emit(BackendEvent::Error(msg));
             return;
         }
 
@@ -1152,6 +1200,18 @@ impl WorkerState {
     }
 
     fn cmd_start_miner(&mut self, threads: usize) {
+        let active_network = self
+            .wallet
+            .as_ref()
+            .map(WalletSession::network)
+            .unwrap_or(self.config.network);
+        if active_network.is_prelaunch_locked() {
+            let msg = MAINNET_PRELAUNCH_LOCK_MESSAGE.to_string();
+            self.log("miner", &msg);
+            self.emit_miner_status();
+            self.emit(BackendEvent::Error(msg));
+            return;
+        }
         if self.config.connection_mode != ConnectionMode::Local {
             let msg =
                 "CPU mining is disabled in Wallet-Only Remote Mode (switch to Embedded Local Node to solo mine)"
@@ -1259,8 +1319,16 @@ impl WorkerState {
     }
 
     fn emit_miner_status(&self) {
-        let available = self.config.connection_mode == ConnectionMode::Local;
-        let unavailable_reason = if !available {
+        let active_network = self
+            .wallet
+            .as_ref()
+            .map(WalletSession::network)
+            .unwrap_or(self.config.network);
+        let mainnet_locked = active_network.is_prelaunch_locked();
+        let available = self.config.connection_mode == ConnectionMode::Local && !mainnet_locked;
+        let unavailable_reason = if mainnet_locked {
+            Some(MAINNET_PRELAUNCH_LOCK_MESSAGE.to_string())
+        } else if self.config.connection_mode != ConnectionMode::Local {
             Some("CPU mining requires an Embedded Local Node. In Wallet-Only Remote Mode, admin and mining RPCs are disabled by design.".to_string())
         } else if self.wallet.is_none() {
             Some("Unlock a wallet to set the solo mining payout address.".to_string())

@@ -27,6 +27,7 @@ use gram_gui_v1::brand::{window_icon, WINDOW_ICON_RGBA, WINDOW_ICON_SIZE};
 use gram_gui_v1::config::{
     resolve_data_dir, resolve_data_dir_for_platform, ConnectionMode, DataDirPlatform,
     EcosystemConfig, GuiConfig, NetworkKind, PruneChoice, RemoteNodePreset, UiMode,
+    MAINNET_PRELAUNCH_LOCK_MESSAGE,
 };
 use gram_gui_v1::rpc::PublicWalletRpcClient;
 use gram_gui_v1::sanitize::{display_memo_bytes, sanitize_terminal_text, ActivityLog};
@@ -595,7 +596,11 @@ bootstrap_peers = []
     assert!(eco.bootstrap_peers.is_empty());
 
     let cfg = GuiConfig::from_ecosystem(&eco);
-    assert_eq!(cfg.network, NetworkKind::Mainnet);
+    assert_eq!(
+        cfg.network,
+        NetworkKind::Testnet,
+        "installer ecosystem.toml requesting mainnet must safely fall back to Testnet while Mainnet is locked pre-launch"
+    );
     assert_eq!(cfg.connection_mode, ConnectionMode::Local);
 
     // Also verify testnet selection emitted by the installer's custom page.
@@ -1142,4 +1147,120 @@ fn official_bell_jar_window_icon_loads_pure_cpu() {
         window_icon().is_some(),
         "iced::window::icon::from_rgba must construct the desktop window icon cleanly"
     );
+}
+
+#[test]
+fn mainnet_prelaunch_lockout_and_testnet_default() {
+    // 1. Fresh GUI config & onboarding selectable list default to Testnet and exclude Mainnet.
+    assert_eq!(NetworkKind::default(), NetworkKind::Testnet);
+    assert_eq!(GuiConfig::default().network, NetworkKind::Testnet);
+    assert_eq!(
+        NetworkKind::SELECTABLE,
+        [NetworkKind::Testnet, NetworkKind::Regtest]
+    );
+    assert!(NetworkKind::Mainnet.is_prelaunch_locked());
+    assert!(!NetworkKind::Testnet.is_prelaunch_locked());
+    assert!(!NetworkKind::Regtest.is_prelaunch_locked());
+
+    // 2. Explicit --network mainnet startup override is rejected immediately.
+    let tmp_override = TempDir::new("mainnet-override");
+    let start_err = match BackendHandle::start(
+        tmp_override.path().to_path_buf(),
+        Some(NetworkKind::Mainnet),
+    ) {
+        Ok(_) => panic!("BackendHandle::start must reject NetworkKind::Mainnet pre-launch"),
+        Err(err) => err,
+    };
+    assert_eq!(start_err, MAINNET_PRELAUNCH_LOCK_MESSAGE);
+
+    // 3. Fresh session defaults to Testnet and refuses CreateWallet / RestoreWallet on Mainnet.
+    let tmp_fresh = TempDir::new("mainnet-fresh");
+    let mut backend = BackendHandle::start(tmp_fresh.path().to_path_buf(), None).unwrap();
+    assert_eq!(backend.initial_config().network, NetworkKind::Testnet);
+
+    backend
+        .send(BackendCommand::CreateWallet {
+            network: NetworkKind::Mainnet,
+            connection_mode: ConnectionMode::Local,
+            remote_url: "http://127.0.0.1:8546".to_string(),
+            remote_token: None,
+            password: Zeroizing::new("pw".to_string()),
+            passphrase: Zeroizing::new(String::new()),
+        })
+        .unwrap();
+    let err = wait_for_event(&backend, Duration::from_secs(10), |evt| match evt {
+        BackendEvent::Error(msg) => Some(msg),
+        _ => None,
+    });
+    assert_eq!(err, MAINNET_PRELAUNCH_LOCK_MESSAGE);
+    assert!(
+        !wallet_paths(tmp_fresh.path()).0.exists(),
+        "locked mainnet create must not write wallet.redb"
+    );
+
+    backend
+        .send(BackendCommand::RestoreWallet {
+            network: NetworkKind::Mainnet,
+            connection_mode: ConnectionMode::Local,
+            remote_url: "http://127.0.0.1:8546".to_string(),
+            remote_token: None,
+            mnemonic: Zeroizing::new("abandon ".repeat(24) + "abandon"),
+            birthday_height: 0,
+            password: Zeroizing::new("pw".to_string()),
+            passphrase: Zeroizing::new(String::new()),
+        })
+        .unwrap();
+    let err = wait_for_event(&backend, Duration::from_secs(10), |evt| match evt {
+        BackendEvent::Error(msg) => Some(msg),
+        _ => None,
+    });
+    assert_eq!(err, MAINNET_PRELAUNCH_LOCK_MESSAGE);
+    backend.shutdown();
+
+    // 4. Even if a pre-existing Mainnet wallet is already on disk, unlocking it MUST NOT
+    //    start a local Mainnet NodeV1 or allow solo CPU mining.
+    let tmp_existing = TempDir::new("mainnet-existing");
+    let (_session, _mnemonic) = create_wallet(
+        tmp_existing.path(),
+        Zeroizing::new("existing-main-pw".to_string()),
+        NetworkKind::Mainnet,
+        Zeroizing::new(String::new()),
+    )
+    .expect("seed pre-existing mainnet wallet fixture");
+    drop(_session);
+
+    let mut backend = BackendHandle::start(tmp_existing.path().to_path_buf(), None).unwrap();
+    backend
+        .send(BackendCommand::UnlockWallet {
+            password: Zeroizing::new("existing-main-pw".to_string()),
+        })
+        .unwrap();
+    let lock_err = wait_for_event(&backend, Duration::from_secs(60), |evt| match evt {
+        BackendEvent::Error(msg) if msg == MAINNET_PRELAUNCH_LOCK_MESSAGE => Some(msg),
+        _ => None,
+    });
+    assert_eq!(lock_err, MAINNET_PRELAUNCH_LOCK_MESSAGE);
+
+    let node_status = wait_for_event(&backend, Duration::from_secs(10), |evt| match evt {
+        BackendEvent::NodeStatus(s) => Some(s),
+        _ => None,
+    });
+    assert!(
+        !node_status.local_node_running,
+        "local NodeV1 must not start on locked Mainnet"
+    );
+    assert!(
+        !tmp_existing.path().join("node").join("mainnet").exists(),
+        "locked Mainnet must not initialize a mainnet chain.redb"
+    );
+
+    backend
+        .send(BackendCommand::StartMiner { threads: 1 })
+        .unwrap();
+    let miner_err = wait_for_event(&backend, Duration::from_secs(10), |evt| match evt {
+        BackendEvent::Error(msg) if msg == MAINNET_PRELAUNCH_LOCK_MESSAGE => Some(msg),
+        _ => None,
+    });
+    assert_eq!(miner_err, MAINNET_PRELAUNCH_LOCK_MESSAGE);
+    backend.shutdown();
 }

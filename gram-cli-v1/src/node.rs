@@ -18,12 +18,48 @@ use serde_json::Value;
 
 use crate::args::Args;
 use crate::error::CliError;
-use crate::genesis::{chain_from_args, decode_digest_hex, decode_hash_hex};
+use crate::genesis::{chain_from_args, decode_digest_hex, decode_hash_hex, ChainSpec};
 use crate::public_rpc::{
     non_loopback_warning, PublicWalletRpcConfig, PublicWalletRpcHandle, PublicWalletRpcToken,
 };
 use crate::rpcclient::parse_rpc_addr;
 use crate::secret::read_secret;
+
+/// Pre-launch Mainnet lockout message enforced until the Jan 16, 2027 v1.0.0 release.
+pub const MAINNET_PRELAUNCH_LOCK_MESSAGE: &str =
+    "Mainnet is locked until the January 16, 2027 Bitcoin-anchored genesis release (v1.0.0). Please use Testnet or Regtest.";
+
+fn is_mainnet_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "mainnet" || lower.starts_with("gram-mainnet")
+}
+
+/// Refuse starting `gram-cli-v1 node` against Mainnet (explicit `--network mainnet`,
+/// `--network gram-mainnet-v0`, `--chain-name mainnet`, implicit mainnet default with
+/// neither `--network` nor `--chain-id`, or the placeholder mainnet `--chain-id`).
+pub fn check_node_prelaunch_lock(args: &Args, chain: &ChainSpec) -> Result<(), CliError> {
+    if let Some(net) = args.opt("network") {
+        if is_mainnet_name(net) {
+            return Err(CliError::usage(MAINNET_PRELAUNCH_LOCK_MESSAGE));
+        }
+    } else if args.opt("chain-id").is_none() {
+        // Without --network or --chain-id, chain_from_args falls back to placeholder mainnet.
+        return Err(CliError::usage(MAINNET_PRELAUNCH_LOCK_MESSAGE));
+    }
+
+    if let Some(cname) = args.opt("chain-name") {
+        if is_mainnet_name(cname) {
+            return Err(CliError::usage(MAINNET_PRELAUNCH_LOCK_MESSAGE));
+        }
+    }
+
+    let placeholder_at_default = gram_pow::mainnet_chain_id(gram_pow::GENESIS_TIME).ok();
+    let placeholder_at_ts = gram_pow::mainnet_chain_id(chain.timestamp).ok();
+    if placeholder_at_default == Some(chain.chain_id) || placeholder_at_ts == Some(chain.chain_id) {
+        return Err(CliError::usage(MAINNET_PRELAUNCH_LOCK_MESSAGE));
+    }
+    Ok(())
+}
 
 fn parse_prune(text: &str) -> Result<PruneMode, CliError> {
     if text == "archive" {
@@ -209,6 +245,7 @@ pub fn run(args: &Args) -> Result<i32, CliError> {
         return Ok(0);
     }
     let chain = chain_from_args(args)?;
+    check_node_prelaunch_lock(args, &chain)?;
     let db_path = PathBuf::from(args.req("db")?);
     let chain_name = args
         .opt("chain-name")
@@ -469,7 +506,8 @@ fn print_help() {
     println!("gram-cli-v1 node --db PATH [options]");
     println!();
     println!("Runs the strict pool_v1 NodeV1 (storage + mempool + JSON-RPC + optional P2P/Stratum).");
-    println!("Chain identity: --network/--timestamp/--anchor-source or --chain-id HEX.");
+    println!("Chain identity: --network gram-testnet-v0|gram-regtest-v0 (or --chain-id HEX).");
+    println!("Note: Mainnet is locked until the January 16, 2027 Bitcoin-anchored genesis release (v1.0.0).");
     println!("  --rpc-bind ADDR                  default 127.0.0.1:8545");
     println!("  --rpc-token-file PATH            bearer token file (32..=1024 bytes);");
     println!("                                   alternatives: --rpc-token-source file:PATH|env:VAR|prompt|stdin,");

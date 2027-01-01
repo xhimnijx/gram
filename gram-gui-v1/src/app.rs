@@ -13,7 +13,9 @@ use crate::backend::{
     BackendCommand, BackendEvent, BackendHandle, GatewayStatusSnapshot, MinerStatusSnapshot,
     NodeStatusSnapshot,
 };
-use crate::config::{ConnectionMode, GuiConfig, NetworkKind, PruneChoice, UiMode};
+use crate::config::{
+    ConnectionMode, GuiConfig, NetworkKind, PruneChoice, UiMode, MAINNET_PRELAUNCH_LOCK_MESSAGE,
+};
 use crate::sanitize::{sanitize_bounded, ActivityEntry};
 use crate::theme;
 use crate::views;
@@ -412,8 +414,13 @@ impl GramApp {
         };
         let nav = NavigationState::new(config.ui_mode);
 
+        let initial_onboard_network = if config.network.is_prelaunch_locked() {
+            NetworkKind::Testnet
+        } else {
+            config.network
+        };
         let app = Self {
-            onboard_network: config.network,
+            onboard_network: initial_onboard_network,
             onboard_conn_mode: config.connection_mode,
             onboard_remote_url: config.remote_rpc_url.clone(),
             draft_conn_mode: config.connection_mode,
@@ -690,6 +697,10 @@ impl GramApp {
                 Task::none()
             }
             Message::OnboardingNetworkChanged(net) => {
+                if net.is_prelaunch_locked() {
+                    self.set_error(MAINNET_PRELAUNCH_LOCK_MESSAGE);
+                    return Task::none();
+                }
                 self.onboard_network = net;
                 self.verify_network = net;
                 Task::none()
@@ -733,6 +744,10 @@ impl GramApp {
                 Task::none()
             }
             Message::SubmitCreateWallet => {
+                if self.onboard_network.is_prelaunch_locked() {
+                    self.set_error(MAINNET_PRELAUNCH_LOCK_MESSAGE);
+                    return Task::none();
+                }
                 if self.create_password.is_empty() {
                     self.set_error("Choose a wallet encryption password.");
                     return Task::none();
@@ -801,6 +816,10 @@ impl GramApp {
                 Task::none()
             }
             Message::SubmitRestoreWallet => {
+                if self.onboard_network.is_prelaunch_locked() {
+                    self.set_error(MAINNET_PRELAUNCH_LOCK_MESSAGE);
+                    return Task::none();
+                }
                 if self.restore_mnemonic.trim().is_empty() {
                     self.set_error("Paste your 25-word (or 24-word) recovery phrase.");
                     return Task::none();

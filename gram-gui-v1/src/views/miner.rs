@@ -64,18 +64,29 @@ pub fn view(app: &GramApp) -> Element<'_, Message> {
     .spacing(14);
 
     if !m.available_in_mode {
+        let mainnet_locked = app.current_network().is_prelaunch_locked();
+        let heading = if mainnet_locked {
+            "Solo CPU Mining Locked on Mainnet (Pre-Launch)"
+        } else {
+            "Solo CPU Mining Unavailable in Wallet-Only Remote Mode"
+        };
         let reason = m
             .unavailable_reason
             .as_deref()
             .unwrap_or("CPU mining is unavailable in Wallet-Only Remote Mode.");
+        let hint = if mainnet_locked {
+            "Create or unlock a Testnet or Regtest wallet to test solo CPU mining prior to the v1.0.0 launch."
+        } else {
+            "To solo mine, switch to Embedded Local Node in the Node & Network tab."
+        };
         col = col.push(
             container(
                 column![
-                    text("Solo CPU Mining Unavailable in Wallet-Only Remote Mode")
+                    text(heading)
                         .size(15)
                         .color(theme::WARNING),
                     text(reason).size(13).color(theme::TEXT_PRIMARY),
-                    text("To solo mine, switch to Embedded Local Node in the Node & Network tab.")
+                    text(hint)
                         .size(12)
                         .color(theme::TEXT_SECONDARY),
                 ]

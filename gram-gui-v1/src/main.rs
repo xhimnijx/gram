@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use gram_gui_v1::app::{LaunchOptions, APP_VERSION};
-use gram_gui_v1::config::{resolve_data_dir, NetworkKind};
+use gram_gui_v1::config::{resolve_data_dir, NetworkKind, MAINNET_PRELAUNCH_LOCK_MESSAGE};
 
 fn print_help() {
     println!("{APP_VERSION}");
@@ -21,7 +21,7 @@ fn print_help() {
     println!();
     println!("OPTIONS:");
     println!("  --data-dir PATH                    Override GUI config/wallet/node data directory");
-    println!("  --network mainnet|testnet|regtest  Select initial network");
+    println!("  --network testnet|regtest          Select initial network (default: testnet; mainnet locked until v1.0.0)");
     println!("  --version, -V                      Show version information");
     println!("  --help, -h                         Show this help message");
 }
@@ -52,7 +52,11 @@ fn parse_launch_options(args: &[String]) -> Result<Option<LaunchOptions>, String
                 let value = args
                     .get(i + 1)
                     .ok_or_else(|| "--network requires mainnet, testnet, or regtest".to_string())?;
-                network_override = Some(NetworkKind::parse(value)?);
+                let parsed = NetworkKind::parse(value)?;
+                if parsed.is_prelaunch_locked() {
+                    return Err(MAINNET_PRELAUNCH_LOCK_MESSAGE.to_string());
+                }
+                network_override = Some(parsed);
                 i += 2;
             }
             other => {
@@ -63,7 +67,11 @@ fn parse_launch_options(args: &[String]) -> Result<Option<LaunchOptions>, String
                     data_dir_override = Some(PathBuf::from(value));
                     i += 1;
                 } else if let Some(value) = other.strip_prefix("--network=") {
-                    network_override = Some(NetworkKind::parse(value)?);
+                    let parsed = NetworkKind::parse(value)?;
+                    if parsed.is_prelaunch_locked() {
+                        return Err(MAINNET_PRELAUNCH_LOCK_MESSAGE.to_string());
+                    }
+                    network_override = Some(parsed);
                     i += 1;
                 } else {
                     return Err(format!("unknown argument '{other}' (try --help)"));

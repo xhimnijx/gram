@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+# Automated verification suite for gram.maximgil.com (Phase V1-6e).
+#
+# Proves:
+#   1. All internal HTML/CSS/JS/SVG/PNG/text link targets exist (0 broken links).
+#   2. Zero external URLs loaded as <script>, <link rel="stylesheet">, <iframe>, or <img>.
+#   3. Strict LF-only line endings & zero UTF-8 BOM on signed/key/headers/script files.
+#   4. rebuild_announcements.py round-trips a mock signed announcement pair cleanly and
+#      rejects CRLF line endings or missing .minisig2 signatures.
+#   5. set_release_key.sh stamps a valid SLH-DSA (U0...) public key across all 5 files
+#      and rejects malformed keys, classical Ed25519 (RW...) keys, and .key secret files.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WEBSITE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "verify_site.sh: python3 is required" >&2
+  exit 1
+fi
+
+echo "== 1 & 2. Internal links, zero third-party embeds, and strict LF/BOM checks =="
+python3 - "$WEBSITE_ROOT" <<'PYEOF'
+import html.parser
+import os
+import sys
+from pathlib import Path
+from urllib.parse import urlparse
+
+root = Path(sys.argv[1]).resolve()
+html_files = sorted(root.rglob("*.html"))
+if not html_files:
+    sys.exit("verify_site: no HTML files found")
+
+errors: list[str] = []
+
+class SiteAuditor(html.parser.HTMLParser):
+    def __init__(self, page: Path):
+        super().__init__()
+        self.page = page
+
+    def handle_starttag(self, tag: str, attrs):
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+
+        # Strict zero third-party resource embed rule
+        if tag == "script" and "src" in attr_map:
+            self._check_no_external(tag, "src", attr_map["src"])
+            self._check_local_exists(attr_map["src"])
+        elif tag == "link" and "href" in attr_map:
+            rel = attr_map.get("rel", "").lower().split()
+            if "stylesheet" in rel or "icon" in rel or "preload" in rel:
+                self._check_no_external(tag, "href", attr_map["href"])
+                self._check_local_exists(attr_map["href"])
+        elif tag == "img" and "src" in attr_map:
+            self._check_no_external(tag, "src", attr_map["src"])
+            if not attr_map["src"].startswith("data:"):
+                self._check_local_exists(attr_map["src"])
+        elif tag == "iframe":
+            errors.append(f"{self.page}: forbidden <iframe> element found")
+        elif tag == "a" and "href" in attr_map:
+            href = attr_map["href"].strip()
+            if href and not href.startswith(("#", "mailto:")):
+                parsed = urlparse(href)
+                if parsed.scheme in ("http", "https"):
+                    # Outbound navigation links (e.g. GitHub) are allowed, never embeds.
+                    pass
+                else:
+                    self._check_local_exists(href)
+
+    def _check_no_external(self, tag: str, attr: str, value: str):
+        parsed = urlparse(value.strip())
+        if parsed.scheme in ("http", "https") or value.strip().startswith("//"):
+            errors.append(
+                f"{self.page}: forbidden external resource in <{tag} {attr}=\"{value}\">"
+            )
+
+    def _check_local_exists(self, raw_ref: str):
+        ref = raw_ref.split("#", 1)[0].split("?", 1)[0].strip()
+        if not ref:
+            return
+        if ref.startswith("/"):
+            target = (root / ref.lstrip("/")).resolve()
+        else:
+            target = (self.page.parent / ref).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError:
+            errors.append(f"{self.page}: local link escapes website root: {raw_ref}")
+            return
+        if target.is_dir():
+            if not (target / "index.html").is_file():
+                errors.append(f"{self.page}: directory link missing index.html: {raw_ref}")
+        elif not target.is_file():
+            errors.append(f"{self.page}: broken internal link: {raw_ref} -> {target}")
+
+for page in html_files:
+    parser = SiteAuditor(page)
+    parser.feed(page.read_text(encoding="utf-8"))
+
+# Strict LF-only and zero UTF-8 BOM checks on all signed/key/headers/script files
+lf_targets: list[Path] = []
+for pattern in (
+    "announcements/*.txt",
+    "announcements/*.minisig2",
+    "keys/*.pub",
+    ".well-known/gram-release-key.txt",
+    "releases/*.txt",
+    "releases/SHA256SUMS*",
+    "_headers",
+    "scripts/*.sh",
+    "scripts/*.py",
+):
+    lf_targets.extend(sorted(root.glob(pattern)))
+
+if not lf_targets:
+    errors.append("no LF-checked trust anchor files matched")
+
+for path in lf_targets:
+    if not path.is_file():
+        continue
+    raw = path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        errors.append(f"{path}: contains forbidden UTF-8 BOM")
+    if b"\r" in raw:
+        errors.append(f"{path}: contains forbidden CR/CRLF byte")
+
+# Also check CSS for external url(http...) imports
+css = (root / "assets" / "style.css").read_text(encoding="utf-8")
+if "http://" in css or "https://" in css or "@import" in css:
+    errors.append("assets/style.css contains forbidden external URL or @import")
+
+if errors:
+    for e in errors:
+        print(f"[FAIL] {e}", file=sys.stderr)
+    sys.exit(1)
+
+print(f"[OK] Checked {len(html_files)} HTML pages: 0 broken internal links, 0 third-party embeds")
+print(f"[OK] Strict LF & no-BOM verified on {len(lf_targets)} trust-anchor/config/script files")
+PYEOF
+
+echo "== 3. Verify announcements/index.html matches deterministic generator =="
+python3 "$WEBSITE_ROOT/scripts/rebuild_announcements.py" --root "$WEBSITE_ROOT" --check
+
+echo "== 4. Test rebuild_announcements.py round-trip & CRLF/missing-sig rejection =="
+TMP_SITE="$(mktemp -d /tmp/gram-website-verify.XXXXXX)"
+trap 'rm -rf "$TMP_SITE"' EXIT
+cp -R "$WEBSITE_ROOT/." "$TMP_SITE/"
+
+# 4a. Valid signed mock announcement pair (strict UTF-8 / LF)
+printf 'Subject: Gram Mainnet Genesis Identity Anchor\nDate: 2027-01-06\n\nThis is a verified mock announcement for round-trip testing.\n' \
+  > "$TMP_SITE/announcements/2027-01-06-identity.txt"
+printf 'untrusted comment: signature from mock SLH-DSA test key\nU01MOCKSIGNATUREPAYLOADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\ntrusted comment: gram announcement 2027-01-06-identity.txt\nMOCKGLOBALSTATELESSHASHBASEDSIGNATUREAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\n' \
+  > "$TMP_SITE/announcements/2027-01-06-identity.txt.minisig2"
+
+python3 "$TMP_SITE/scripts/rebuild_announcements.py" --root "$TMP_SITE"
+python3 "$TMP_SITE/scripts/rebuild_announcements.py" --root "$TMP_SITE" --check
+grep -q '2027-01-06-identity.txt' "$TMP_SITE/announcements/index.html"
+grep -q '2027-01-06-identity.txt.minisig2' "$TMP_SITE/announcements/index.html"
+grep -q 'Gram Mainnet Genesis Identity Anchor' "$TMP_SITE/announcements/index.html"
+echo "[OK] rebuild_announcements.py round-trip passed"
+
+# 4b. Reject missing .minisig2
+printf 'Unsigned notice\n' > "$TMP_SITE/announcements/2027-01-07-unsigned.txt"
+if python3 "$TMP_SITE/scripts/rebuild_announcements.py" --root "$TMP_SITE" >/dev/null 2>&1; then
+  echo "[FAIL] rebuild_announcements.py accepted announcement without .minisig2" >&2
+  exit 1
+fi
+rm -f "$TMP_SITE/announcements/2027-01-07-unsigned.txt"
+echo "[OK] rebuild_announcements.py rejected missing .minisig2"
+
+# 4c. Reject CRLF line endings in announcement .txt
+printf 'Bad CRLF announcement\r\nLine 2\r\n' > "$TMP_SITE/announcements/2027-01-08-crlf.txt"
+printf 'untrusted comment: mock\nU0MOCK\n' > "$TMP_SITE/announcements/2027-01-08-crlf.txt.minisig2"
+if python3 "$TMP_SITE/scripts/rebuild_announcements.py" --root "$TMP_SITE" >/dev/null 2>&1; then
+  echo "[FAIL] rebuild_announcements.py accepted CRLF .txt announcement" >&2
+  exit 1
+fi
+rm -f "$TMP_SITE/announcements/2027-01-08-crlf.txt" "$TMP_SITE/announcements/2027-01-08-crlf.txt.minisig2"
+echo "[OK] rebuild_announcements.py rejected CRLF announcement"
+
+echo "== 5. Test set_release_key.sh stamping and malformed/Ed25519/secret-key rejection =="
+# Generate a valid Minisign 2 SLH-DSA test pubkey (2-byte "SL" header + 8-byte key ID + 32-byte key = 42 bytes -> base64 starts with U0)
+TEST_PUB="$TMP_SITE/test_slh_dsa.pub"
+TEST_PUB_LINE="$(python3 - <<'PY'
+import base64
+payload = b"SL" + b"\x11\x22\x33\x44\x55\x66\x77\x88" + bytes(range(32))
+print(base64.b64encode(payload).decode("ascii"))
+PY
+)"
+printf 'untrusted comment: minisign public key TEST\n%s\n' "$TEST_PUB_LINE" > "$TEST_PUB"
+
+bash "$WEBSITE_ROOT/scripts/set_release_key.sh" --root "$TMP_SITE" "$TEST_PUB" | grep -q "_gram-release-key.gram.maximgil.com"
+
+for f in \
+  "$TMP_SITE/keys/gram-release-minisign2.pub" \
+  "$TMP_SITE/.well-known/gram-release-key.txt" \
+  "$TMP_SITE/downloads.html" \
+  "$TMP_SITE/security.html" \
+  "$TMP_SITE/announcements/index.html"
+do
+  grep -F -q "$TEST_PUB_LINE" "$f" || { echo "[FAIL] stamped key missing from $f" >&2; exit 1; }
+  if grep -q "PRE-LAUNCH-PLACEHOLDER" "$f"; then
+    echo "[FAIL] stale placeholder remained in $f" >&2
+    exit 1
+  fi
+done
+echo "[OK] set_release_key.sh stamped valid SLH-DSA key across all 5 files"
+
+# 5b. Reject classical Ed25519 key (RW...)
+ED25519_PUB="$TMP_SITE/bad_ed25519.pub"
+printf 'untrusted comment: minisign public key BAD\nRWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3\n' > "$ED25519_PUB"
+if bash "$WEBSITE_ROOT/scripts/set_release_key.sh" --root "$TMP_SITE" "$ED25519_PUB" >/dev/null 2>&1; then
+  echo "[FAIL] set_release_key.sh accepted classical Ed25519 (RW...) key" >&2
+  exit 1
+fi
+echo "[OK] set_release_key.sh rejected classical Ed25519 (RW...) key"
+
+# 5c. Reject malformed key
+BAD_PUB="$TMP_SITE/malformed.pub"
+printf 'untrusted comment: bad\nNOT-A-VALID-KEY!!!\n' > "$BAD_PUB"
+if bash "$WEBSITE_ROOT/scripts/set_release_key.sh" --root "$TMP_SITE" "$BAD_PUB" >/dev/null 2>&1; then
+  echo "[FAIL] set_release_key.sh accepted malformed key" >&2
+  exit 1
+fi
+echo "[OK] set_release_key.sh rejected malformed key"
+
+# 5d. Reject .key secret file
+SECRET_KEY="$TMP_SITE/minisign2.key"
+printf 'untrusted comment: minisign encrypted secret key\n%s\n' "$TEST_PUB_LINE" > "$SECRET_KEY"
+if bash "$WEBSITE_ROOT/scripts/set_release_key.sh" --root "$TMP_SITE" "$SECRET_KEY" >/dev/null 2>&1; then
+  echo "[FAIL] set_release_key.sh accepted .key secret file" >&2
+  exit 1
+fi
+echo "[OK] set_release_key.sh rejected .key secret file"
+
+echo "ALL WEBSITE VERIFICATION CHECKS PASSED"

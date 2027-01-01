@@ -1,0 +1,12 @@
+# Enforce strict LF line endings on signed artifacts, public keys, checksums,
+# and Unix scripts so Windows Git checkouts never rewrite LF -> CRLF and break
+# SLH-DSA (Minisign 2) cryptographic signatures.
+website/announcements/*.txt text eol=lf
+website/announcements/*.minisig2 text eol=lf
+website/releases/SHA256SUMS* text eol=lf
+website/releases/*.txt text eol=lf
+website/keys/*.pub text eol=lf
+website/.well-known/gram-release-key.txt text eol=lf
+website/_headers text eol=lf
+*.sh text eol=lf
+*.py text eol=lf

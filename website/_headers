@@ -1,0 +1,38 @@
+# Cloudflare Pages / Netlify HTTP security and byte-preservation headers for gram.maximgil.com
+# See website/DEPLOY.md for equivalent Caddy and Nginx server blocks.
+
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'none'
+  Strict-Transport-Security: max-age=63072000; includeSubDomains; preload
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Referrer-Policy: no-referrer
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()
+
+/announcements/*.txt
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: public, max-age=300, no-transform
+
+/announcements/*.minisig2
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: public, max-age=300, no-transform
+
+/keys/*.pub
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: public, max-age=300, no-transform
+
+/.well-known/gram-release-key.txt
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: public, max-age=300, no-transform
+
+/releases/SHA256SUMS
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: public, max-age=300, no-transform
+
+/releases/SHA256SUMS.minisig2
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: public, max-age=300, no-transform
+
+/releases/*.txt
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: public, max-age=300, no-transform

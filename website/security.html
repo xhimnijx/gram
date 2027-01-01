@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Security, Audits &amp; Post-Quantum Trust Anchor — Gram</title>
+  <meta name="description" content="Gram's 3-round adversarial audit ledger, 74-file frozen consensus manifest, #![forbid(unsafe_code)] invariant gate, 4-channel SLH-DSA key verification, and vulnerability disclosure policy.">
+  <link rel="icon" type="image/png" href="favicon.png">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="index.html">
+        <img src="assets/gram-logo.png" alt="Gram logo" width="34" height="34">
+        <span>GRAM</span>
+        <span class="brand-tag">pool_v1</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary navigation">
+        <a href="index.html">Overview</a>
+        <a href="spec.html">Spec</a>
+        <a href="downloads.html">Downloads</a>
+        <a href="announcements/index.html">Announcements</a>
+        <a href="security.html" aria-current="page">Security</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="page-hero">
+      <div class="container">
+        <div class="section-kicker">Security Engineering &amp; Post-Quantum Trust Anchor</div>
+        <h1>Security, Audits &amp; Key Verification</h1>
+        <p class="lead">
+          Gram enforces verifiable code-level invariants on every commit and signs releases and announcements offline with stateless post-quantum SLH-DSA (Minisign 2).
+        </p>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="section-kicker">Automated Invariants &amp; Audit Ledger</div>
+        <h2>What Is Verified Today (And What Is Not Yet Claimed)</h2>
+
+        <div class="grid-3 mt-md">
+          <div class="card">
+            <div class="stat-label">Consensus Freeze</div>
+            <div class="stat-value">74 Locked Files</div>
+            <p>
+              Every core circuit, PoW, storage, mempool, wallet, P2P, RPC, and node file is SHA-256 pinned in <code>scripts/frozen_hashes.sha256</code> and checked by <code>scripts/check_invariants.sh</code>.
+            </p>
+          </div>
+          <div class="card">
+            <div class="stat-label">Memory Safety Gate</div>
+            <div class="stat-value">11 / 11 Crates</div>
+            <p>
+              All 11 active V1 crates enforce <code>#![forbid(unsafe_code)]</code> at crate roots with zero <code>unsafe</code> tokens anywhere in <code>src/**/*.rs</code> (dependencies may still contain upstream unsafe code).
+            </p>
+          </div>
+          <div class="card">
+            <div class="stat-label">Internal Adversarial Audits</div>
+            <div class="stat-value">3 Rounds Closed</div>
+            <p>
+              Round 1 (11/11 findings closed: 1 CRIT / 2 HIGH / 5 MED / 3 LOW), Round 2 (5/5 closed), Round 3 GO (13/13 red-team suite passing; R3-MEDIUM-1 closed in V1-7a). Full ledger in <code>docs/PHASE_V1_6_REPORT.md</code>.
+            </p>
+          </div>
+        </div>
+
+        <div class="callout callout-warn mt-md">
+          <h3>Candid Audit Disclosure</h3>
+          <p>
+            Consistent with <code>SECURITY.md</code> in the repository: Gram is currently <strong>pre-launch</strong> and has <strong>no independent third-party human security audit</strong> yet. The 3-round adversarial remediation ledger documents internal red-team engineering reviews and automated verification suites, not an external audit firm certification.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="section-kicker">4-Channel Out-of-Band Verification</div>
+        <h2>How to Independently Cross-Check the SLH-DSA Public Key</h2>
+        <p>
+          Never rely on a single host to learn a signing key. Before trusting any binary or announcement, verify that the exact same Minisign 2 SLH-DSA public key (prefix <code>U0</code>) matches across all four independent channels:
+        </p>
+
+        <div class="card mt-md">
+          <div class="announcement-meta">
+            <span class="pill pill-gold"><!-- GRAM_RELEASE_KEY_STATUS_START -->Pre-Launch Placeholder (Not Yet Mainnet Key)<!-- GRAM_RELEASE_KEY_STATUS_END --></span>
+            <span>Algorithm: Minisign 2 / SLH-DSA (FIPS 205)</span>
+          </div>
+          <div class="key-box mt-sm" id="security-pubkey"><!-- GRAM_RELEASE_PUBKEY_START -->PRE-LAUNCH-PLACEHOLDER-NOT-MAINNET-SLH-DSA-KEY-RUN-SET-RELEASE-KEY<!-- GRAM_RELEASE_PUBKEY_END --></div>
+          <div class="cta-row">
+            <button type="button" class="btn btn-sm copy-btn" data-copy-target="security-pubkey">Copy Public Key</button>
+            <a class="btn btn-sm" href=".well-known/gram-release-key.txt">/.well-known/gram-release-key.txt</a>
+            <a class="btn btn-sm" href="keys/gram-release-minisign2.pub">/keys/gram-release-minisign2.pub</a>
+          </div>
+        </div>
+
+        <div class="grid-2 mt-md">
+          <div class="card">
+            <h3>1. Canonical HTTPS Well-Known Endpoint</h3>
+            <p>
+              Fetched over HTTPS from <code>https://gram.maximgil.com/.well-known/gram-release-key.txt</code> (mirrored as raw Minisign 2 format at <code>/keys/gram-release-minisign2.pub</code>).
+            </p>
+          </div>
+          <div class="card">
+            <h3>2. Independent DNS <code>TXT</code> Record</h3>
+            <p>
+              Query <code>_gram-release-key.gram.maximgil.com</code> via DNSSEC-validating resolvers:
+            </p>
+            <div class="code-block">
+              <div class="code-header">
+                <span>dig / nslookup</span>
+                <button type="button" class="copy-btn">Copy</button>
+              </div>
+              <pre><code>dig +short TXT _gram-release-key.gram.maximgil.com
+# Windows PowerShell:
+Resolve-DnsName -Type TXT _gram-release-key.gram.maximgil.com</code></pre>
+            </div>
+          </div>
+          <div class="card">
+            <h3>3. Hardcoded Inside <code>Gram-Setup.exe</code></h3>
+            <p>
+              The Windows bootstrapper compiles the exact SLH-DSA public key directly into its installer logic via <code>/DGramReleasePubKey=U0...</code> and refuses to install if GitHub or any mirror swaps both binaries and <code>SHA256SUMS</code>.
+            </p>
+          </div>
+          <div class="card">
+            <h3>4. Archived Day-1 <code>[ANN]</code> Thread</h3>
+            <p>
+              The permanent SLH-DSA public key and initial identity statement (<code>2027-01-06-identity.txt</code>) will be published to the archived Day-1 community <code>[ANN]</code> thread and mirrored in <a href="announcements/index.html">/announcements/</a>.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="section-kicker">External Platform Boundaries</div>
+        <h2>Candidly Documented Non-Consensus Boundaries</h2>
+        <div class="table-wrap mt-md">
+          <table>
+            <thead>
+              <tr>
+                <th>Surface</th>
+                <th>Platform Constraint</th>
+                <th>Gram Mitigation</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Web HTTPS Transport (<code>gram.maximgil.com</code>)</strong></td>
+                <td>Web browsers require X.509 certificates for HTTPS TLS; pure SLH-DSA X.509 leaf certificates are not yet supported by mainstream browsers.</td>
+                <td>Served with P-384 or RSA-3072+ certificate chain (avoiding ECDSA P-256 where supported) and TLS 1.3 hybrid post-quantum key exchange (X25519MLKEM768); <strong>HTTPS is only transport</strong>&mdash;every release checksum and announcement is independently signed offline with SLH-DSA.</td>
+              </tr>
+              <tr>
+                <td><strong>Android APK Signing (<code>V1-7c</code>)</strong></td>
+                <td>Android's PackageManager requires classical <code>apksigner</code> verification on-device.</td>
+                <td>APKs will use an RSA-4096 signing keystore for Android OS installation <strong>and</strong> have their SHA-256 digests published inside SLH-DSA-signed <code>SHA256SUMS.minisig2</code> for independent post-quantum verification.</td>
+              </tr>
+              <tr>
+                <td><strong>Wallet Endpoint &amp; Metadata</strong></td>
+                <td>Shielded proofs hide amounts/keys on-chain, but endpoint compromise, timing, network traffic, and change patterns can still leak metadata.</td>
+                <td>In-memory secrets wrapped in <code>Zeroizing</code> and wiped on Lock/Exit; atomic <code>0600</code> key/wallet files; SOCKS5h remote-DNS support in <code>gram-net</code>; untrusted memos and RPC strings sanitized against C0/C1/bidi control sequences.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="section-kicker">Responsible Disclosure</div>
+        <h2>Reporting a Security Vulnerability</h2>
+        <div class="card mt-md">
+          <p>
+            Consistent with <code>SECURITY.md</code> in the repository, please report suspected vulnerabilities <strong>privately</strong> using GitHub's
+            <strong>Security Advisories &rarr; Report a vulnerability</strong> (Private Vulnerability Reporting) on
+            <a href="https://github.com/xhimnijx/gram/security/advisories" rel="noopener noreferrer">github.com/xhimnijx/gram/security/advisories</a>.
+          </p>
+          <ul class="clean-list mt-sm">
+            <li><strong>Do not</strong> open a public issue, discussion, or pull request containing exploit details, private keys, or live secret material.</li>
+            <li>Include the affected crate/file and commit hash, a minimal reproduction or test case, impact assessment, and prerequisites.</li>
+            <li>Allow maintainers a reasonable window to reproduce, remediate, and publish a SLH-DSA-signed advisory before public disclosure.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>Gram Project</strong> &middot; <code>gram.maximgil.com</code><br>
+        Pure static HTML/CSS &middot; Zero trackers, zero cookies, zero third-party requests.
+      </div>
+      <div class="footer-links">
+        <a href="index.html">Overview</a>
+        <a href="spec.html">Spec</a>
+        <a href="downloads.html">Downloads</a>
+        <a href="announcements/index.html">Announcements</a>
+        <a href=".well-known/gram-release-key.txt">Release Key</a>
+        <a href="https://github.com/xhimnijx/gram" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </div>
+  </footer>
+  <script src="assets/site.js" defer></script>
+</body>
+</html>

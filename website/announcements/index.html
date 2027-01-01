@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Signed Announcements Archive — Gram</title>
+  <meta name="description" content="Canonical archive of SLH-DSA (Minisign 2) signed plain-text announcements for Gram at gram.maximgil.com/announcements/.">
+  <link rel="icon" type="image/png" href="../favicon.png">
+  <link rel="icon" type="image/svg+xml" href="../favicon.svg">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../index.html">
+        <img src="../assets/gram-logo.png" alt="Gram logo" width="34" height="34">
+        <span>GRAM</span>
+        <span class="brand-tag">pool_v1</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary navigation">
+        <a href="../index.html">Overview</a>
+        <a href="../spec.html">Spec</a>
+        <a href="../downloads.html">Downloads</a>
+        <a href="index.html" aria-current="page">Announcements</a>
+        <a href="../security.html">Security</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="page-hero">
+      <div class="container">
+        <div class="section-kicker">Canonical Signed Archive &middot; /announcements/</div>
+        <h1>SLH-DSA Signed Announcements</h1>
+        <p class="lead">
+          Every official Gram launch notice, genesis anchor, security advisory, and release statement is published here as a strict UTF-8 / LF plain-text file
+          (<code>YYYY-MM-DD-&lt;slug&gt;.txt</code>) alongside its detached <strong>Minisign 2 SLH-DSA (FIPS 205)</strong> signature (<code>.txt.minisig2</code>).
+        </p>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="section-kicker">Independent Verification</div>
+        <h2>How to Verify Any Announcement</h2>
+        <p>
+          Never trust a webpage, social media post, or screenshot alone. Fetch both raw files with <code>curl</code> and verify locally against the official SLH-DSA public key
+          (cross-checked via <a href="../.well-known/gram-release-key.txt">/.well-known/gram-release-key.txt</a> and DNS <code>TXT _gram-release-key.gram.maximgil.com</code>).
+        </p>
+
+        <div class="card mt-md">
+          <div class="announcement-meta">
+            <span class="pill pill-gold"><!-- GRAM_RELEASE_KEY_STATUS_START -->Pre-Launch Placeholder (Not Yet Mainnet Key)<!-- GRAM_RELEASE_KEY_STATUS_END --></span>
+            <span>Canonical key mirror: <a href="../keys/gram-release-minisign2.pub">/keys/gram-release-minisign2.pub</a></span>
+          </div>
+          <div class="key-box mt-sm" id="ann-pubkey"><!-- GRAM_RELEASE_PUBKEY_START -->PRE-LAUNCH-PLACEHOLDER-NOT-MAINNET-SLH-DSA-KEY-RUN-SET-RELEASE-KEY<!-- GRAM_RELEASE_PUBKEY_END --></div>
+          <div class="code-block mt-md">
+            <div class="code-header">
+              <span>bash &middot; verify any announcement</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code>curl -fsSLO https://gram.maximgil.com/announcements/2027-01-06-identity.txt
+curl -fsSLO https://gram.maximgil.com/announcements/2027-01-06-identity.txt.minisig2
+minisign -Vm 2027-01-06-identity.txt -x 2027-01-06-identity.txt.minisig2 \
+  -P "<!-- GRAM_RELEASE_PUBKEY_START -->PRE-LAUNCH-PLACEHOLDER-NOT-MAINNET-SLH-DSA-KEY-RUN-SET-RELEASE-KEY<!-- GRAM_RELEASE_PUBKEY_END -->"</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="section-kicker">Published Archive</div>
+        <h2>Announcements (0)</h2>
+        <div class="callout callout-warn mt-md">
+          <h3>Pre-Launch Archive &mdash; Awaiting First Signed Announcement</h3>
+          <p>
+            No signed announcements have been published yet. The initial identity and launch-schedule anchor
+            (<code>2027-01-06-identity.txt</code> + <code>2027-01-06-identity.txt.minisig2</code>) will appear here ahead of the
+            <strong>January 16, 2027</strong> mainnet target, followed by the Bitcoin genesis-seed anchor block height announcement.
+          </p>
+          <p class="mt-sm">
+            Every future announcement is published as a strict UTF-8 / LF-only <code>.txt</code> file paired with its detached
+            Minisign 2 SLH-DSA signature (<code>.txt.minisig2</code>) signed via <code>scripts/sign_release.sh --announcement</code> or <code>Gram-Signer.ps1</code>.
+          </p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>Gram Project</strong> &middot; <code>gram.maximgil.com</code><br>
+        Pure static HTML/CSS &middot; Zero trackers, zero cookies, zero third-party requests.
+      </div>
+      <div class="footer-links">
+        <a href="../index.html">Overview</a>
+        <a href="../spec.html">Spec</a>
+        <a href="../downloads.html">Downloads</a>
+        <a href="../security.html">Security</a>
+        <a href="../.well-known/gram-release-key.txt">Release Key</a>
+        <a href="https://github.com/xhimnijx/gram" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </div>
+  </footer>
+  <script src="../assets/site.js" defer></script>
+</body>
+</html>

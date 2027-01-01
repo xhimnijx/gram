@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Downloads &amp; Post-Quantum Verification — Gram</title>
+  <meta name="description" content="Download Gram Desktop Wallet, CLI, and CPU Miner, verify releases with Minisign 2 SLH-DSA (FIPS 205), or build bit-for-bit reproducibly from source.">
+  <link rel="icon" type="image/png" href="favicon.png">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="index.html">
+        <img src="assets/gram-logo.png" alt="Gram logo" width="34" height="34">
+        <span>GRAM</span>
+        <span class="brand-tag">pool_v1</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary navigation">
+        <a href="index.html">Overview</a>
+        <a href="spec.html">Spec</a>
+        <a href="downloads.html" aria-current="page">Downloads</a>
+        <a href="announcements/index.html">Announcements</a>
+        <a href="security.html">Security</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="page-hero">
+      <div class="container">
+        <div class="section-kicker">Downloads &amp; Cryptographic Verification</div>
+        <h1>Download &amp; Verify With SLH-DSA</h1>
+        <p class="lead">
+          Never trust a download mirror&mdash;not even GitHub&mdash;without verifying <code>SHA256SUMS</code> against its
+          <strong>Minisign 2 (SLH-DSA / FIPS 205)</strong> signature first.
+        </p>
+        <div class="callout callout-warn mt-md">
+          <strong>Release Key Status:</strong>
+          <!-- GRAM_RELEASE_KEY_STATUS_START -->Pre-Launch Placeholder (Not Yet Mainnet Key)<!-- GRAM_RELEASE_KEY_STATUS_END -->
+          &mdash; Official signed binaries launch ahead of the January 16, 2027 mainnet target. Until then, you can build and run regtest/testnet directly from source below.
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="section-kicker">Release Channels</div>
+        <h2>Choose Your Platform</h2>
+
+        <div class="grid-3 mt-md">
+          <div class="card-accent">
+            <span class="pill pill-emerald mb-sm">Windows x86_64 &middot; Recommended</span>
+            <h3><code>Gram-Setup.exe</code></h3>
+            <p>
+              Self-verifying Inno Setup installer for Windows 10/11 (64-bit). Installs your choice of
+              <code>gram-gui-v1.exe</code>, <code>gram-cli-v1.exe</code>, and <code>gram-miner.exe</code>, and writes <code>ecosystem.toml</code> handoff config.
+            </p>
+            <ul class="clean-list">
+              <li>Bundles hash-pinned <code>x86_64/minisign.exe</code> (from official <code>minisign-2.0.1-win64.zip</code>, SHA-256 <code>C96DBA87...0297BF9</code>) in protected <code>{tmp}</code>.</li>
+              <li>Hardcodes the official SLH-DSA public key and verifies <code>SHA256SUMS.minisig2</code> <strong>before</strong> verifying or installing any binary.</li>
+              <li>Includes a <em>Build From Source</em> mode and a safe uninstaller that never deletes <code>%APPDATA%\Gram\</code> wallets by default.</li>
+            </ul>
+            <div class="cta-row">
+              <a class="btn btn-primary btn-sm" href="https://github.com/xhimnijx/gram/releases" rel="noopener noreferrer">GitHub Releases</a>
+              <a class="btn btn-sm" href="releases/README.txt">Checksum Mirror</a>
+            </div>
+          </div>
+
+          <div class="card">
+            <span class="pill pill-cyan mb-sm">Linux &amp; macOS &middot; CLI / Miner / GUI</span>
+            <h3>Release Tarballs &amp; Checksums</h3>
+            <p>
+              Pre-built archives containing <code>gram-gui-v1</code> (pure-CPU <code>tiny-skia</code>), <code>gram-cli-v1</code>, and <code>gram-miner</code>, published alongside <code>SHA256SUMS</code> and <code>SHA256SUMS.minisig2</code>.
+            </p>
+            <ul class="clean-list">
+              <li>Download the release binaries together with <code>SHA256SUMS</code> and <code>SHA256SUMS.minisig2</code>.</li>
+              <li>Verify <code>SHA256SUMS.minisig2</code> with Minisign 2 (<code>minisign 2.0.1+</code>) before running <code>sha256sum -c</code>.</li>
+              <li>Checksums are mirrored independently at <a href="releases/README.txt">/releases/</a> so you can cross-check against GitHub Releases.</li>
+            </ul>
+            <div class="cta-row">
+              <a class="btn btn-sm" href="https://github.com/xhimnijx/gram/releases" rel="noopener noreferrer">GitHub Releases</a>
+              <a class="btn btn-sm" href="releases/README.txt">Mirrored /releases/</a>
+            </div>
+          </div>
+
+          <div class="card">
+            <span class="pill pill-gold mb-sm">Reproducible Build</span>
+            <h3>Build From Source</h3>
+            <p>
+              Verify binaries bit-for-bit on your own machine using the repository's hardened reproducible build script (fixed <code>SOURCE_DATE_EPOCH</code>, <code>--locked</code>, path remapping, stripped symbols, and zero path-leak checks).
+            </p>
+            <ul class="clean-list">
+              <li>Requires Rust toolchain pinned by <code>rust-toolchain.toml</code> and Git.</li>
+              <li>Runs two independent clean builds in distinct temp targets and verifies byte-for-byte identity.</li>
+              <li>Also verify all 74 frozen files &amp; zero banned crates locally with <code>./scripts/check_invariants.sh</code>.</li>
+            </ul>
+            <div class="cta-row">
+              <a class="btn btn-sm" href="https://github.com/xhimnijx/gram" rel="noopener noreferrer">Source Repository</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="section-kicker">Step-by-Step Verification</div>
+        <h2>Verify Releases With Minisign 2 (SLH-DSA)</h2>
+
+        <div class="card mt-md">
+          <h3>Official SLH-DSA Release Public Key</h3>
+          <p>
+            Cross-check this exact key against <a href="keys/gram-release-minisign2.pub">/keys/gram-release-minisign2.pub</a>,
+            <a href=".well-known/gram-release-key.txt">/.well-known/gram-release-key.txt</a>, the DNS <code>TXT</code> record at
+            <code>_gram-release-key.gram.maximgil.com</code>, and the key hardcoded in <code>Gram-Setup.exe</code>.
+            Real SLH-DSA Minisign 2 keys always begin with <code>U0</code> (never Ed25519 <code>RW</code>).
+          </p>
+          <div class="key-box mt-sm" id="release-pubkey"><!-- GRAM_RELEASE_PUBKEY_START -->PRE-LAUNCH-PLACEHOLDER-NOT-MAINNET-SLH-DSA-KEY-RUN-SET-RELEASE-KEY<!-- GRAM_RELEASE_PUBKEY_END --></div>
+          <div class="cta-row">
+            <button type="button" class="btn btn-sm copy-btn" data-copy-target="release-pubkey">Copy Public Key</button>
+            <a class="btn btn-sm" href="keys/gram-release-minisign2.pub">Download .pub</a>
+            <a class="btn btn-sm" href=".well-known/gram-release-key.txt">View .well-known Key</a>
+          </div>
+        </div>
+
+        <div class="grid-2 mt-md">
+          <div class="card">
+            <h3>Linux / macOS (Bash)</h3>
+            <p>1. Verify the SLH-DSA signature over <code>SHA256SUMS</code>, then verify every binary hash:</p>
+            <div class="code-block">
+              <div class="code-header">
+                <span>bash</span>
+                <button type="button" class="copy-btn">Copy</button>
+              </div>
+              <pre><code>minisign -Vm SHA256SUMS -x SHA256SUMS.minisig2 \
+  -P "<!-- GRAM_RELEASE_PUBKEY_START -->PRE-LAUNCH-PLACEHOLDER-NOT-MAINNET-SLH-DSA-KEY-RUN-SET-RELEASE-KEY<!-- GRAM_RELEASE_PUBKEY_END -->"
+
+sha256sum -c SHA256SUMS</code></pre>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Windows (PowerShell)</h3>
+            <p>1. Verify <code>SHA256SUMS.minisig2</code> with Minisign 2.0.1+, then compare each binary's SHA-256:</p>
+            <div class="code-block">
+              <div class="code-header">
+                <span>powershell</span>
+                <button type="button" class="copy-btn">Copy</button>
+              </div>
+              <pre><code>minisign.exe -Vm SHA256SUMS -x SHA256SUMS.minisig2 `
+  -P "<!-- GRAM_RELEASE_PUBKEY_START -->PRE-LAUNCH-PLACEHOLDER-NOT-MAINNET-SLH-DSA-KEY-RUN-SET-RELEASE-KEY<!-- GRAM_RELEASE_PUBKEY_END -->"
+
+Get-FileHash .\gram-gui-v1.exe, .\gram-cli-v1.exe, .\gram-miner.exe -Algorithm SHA256
+Get-Content .\SHA256SUMS</code></pre>
+            </div>
+          </div>
+        </div>
+
+        <div class="card mt-md">
+          <h3>Build Reproducibly From Source</h3>
+          <div class="code-block">
+            <div class="code-header">
+              <span>bash</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code>git clone https://github.com/xhimnijx/gram.git
+cd gram
+./scripts/check_invariants.sh
+./scripts/build_release.sh --verify-repro --locked
+(cd dist &amp;&amp; sha256sum -c SHA256SUMS)
+
+# Build the pure-CPU desktop GUI wallet &amp; node:
+cargo build --release --locked -p gram-gui-v1</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>Gram Project</strong> &middot; <code>gram.maximgil.com</code><br>
+        Pure static HTML/CSS &middot; Zero trackers, zero cookies, zero third-party requests.
+      </div>
+      <div class="footer-links">
+        <a href="index.html">Overview</a>
+        <a href="spec.html">Spec</a>
+        <a href="announcements/index.html">Announcements</a>
+        <a href="security.html">Security</a>
+        <a href=".well-known/gram-release-key.txt">Release Key</a>
+        <a href="https://github.com/xhimnijx/gram" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </div>
+  </footer>
+  <script src="assets/site.js" defer></script>
+</body>
+</html>

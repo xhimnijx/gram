@@ -1,0 +1,11 @@
+# Gram Project - Official Post-Quantum Release Signing Key
+# Canonical URL: https://gram.maximgil.com/.well-known/gram-release-key.txt
+# Minisign 2 .pub mirror: https://gram.maximgil.com/keys/gram-release-minisign2.pub
+# DNS TXT verification: _gram-release-key.gram.maximgil.com
+
+status: PRE-LAUNCH-PLACEHOLDER (not yet stamped with permanent mainnet SLH-DSA key)
+algorithm: Minisign 2 / SLH-DSA (FIPS 205, stateless hash-based signatures; key prefix U0)
+forbidden_algorithms: Ed25519 (Minisign 1 / prefix RW), RSA, ECDSA, secp256k1
+public_key: PRE-LAUNCH-PLACEHOLDER-NOT-MAINNET-SLH-DSA-KEY-RUN-SET-RELEASE-KEY
+dns_txt_record: _gram-release-key.gram.maximgil.com. 3600 IN TXT "v=gram-minisign2; alg=slh-dsa; pub=PRE-LAUNCH-PLACEHOLDER-NOT-MAINNET-SLH-DSA-KEY-RUN-SET-RELEASE-KEY"
+verify_command: minisign -Vm SHA256SUMS -x SHA256SUMS.minisig2 -P "PRE-LAUNCH-PLACEHOLDER-NOT-MAINNET-SLH-DSA-KEY-RUN-SET-RELEASE-KEY"

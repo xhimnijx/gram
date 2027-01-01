@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
-# Automated verification suite for gram.maximgil.com (Phase V1-6e).
+# Automated verification suite for gram.maximgil.com (Phases V1-6e & V1-6e.1).
 #
 # Proves:
 #   1. All internal HTML/CSS/JS/SVG/PNG/text link targets exist (0 broken links).
 #   2. Zero external URLs loaded as <script>, <link rel="stylesheet">, <iframe>, or <img>.
-#   3. Strict LF-only line endings & zero UTF-8 BOM on signed/key/headers/script files.
-#   4. rebuild_announcements.py round-trips a mock signed announcement pair cleanly and
-#      rejects CRLF line endings or missing .minisig2 signatures.
-#   5. set_release_key.sh stamps a valid SLH-DSA (U0...) public key across all 5 files
+#   3. Strict CSP hygiene: ZERO inline <script> tags and ZERO inline on*= event handlers.
+#   4. Responsive & Simple/Advanced invariants across all 5 HTML pages:
+#      - <meta name="viewport">, mode.js, Simple|Advanced toggle, native <details class="nav-drawer">,
+#        .only-simple / .only-advanced sections, and every <table> wrapped inside .table-wrap.
+#   5. Zero PRE-LAUNCH-PLACEHOLDER occurrences in live site pages or trust-anchor key files.
+#   6. Strict LF-only line endings & zero UTF-8 BOM on signed/key/headers/script files.
+#   7. rebuild_announcements.py round-trip preserves mode.js, nav-drawer, toggle & Simple/Advanced
+#      views, and rejects CRLF line endings or missing .minisig2 signatures.
+#   8. set_release_key.sh stamps a valid SLH-DSA (U0...) public key across all 5 files
 #      and rejects malformed keys, classical Ed25519 (RW...) keys, and .key secret files.
 set -euo pipefail
 
@@ -19,18 +24,18 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "== 1 & 2. Internal links, zero third-party embeds, and strict LF/BOM checks =="
+echo "== 1 & 2. Links, zero third-party embeds, CSP, responsive markup & LF/BOM checks =="
 python3 - "$WEBSITE_ROOT" <<'PYEOF'
 import html.parser
-import os
+import re
 import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
 root = Path(sys.argv[1]).resolve()
 html_files = sorted(root.rglob("*.html"))
-if not html_files:
-    sys.exit("verify_site: no HTML files found")
+if len(html_files) < 5:
+    sys.exit(f"verify_site: expected at least 5 HTML files, found {len(html_files)}")
 
 errors: list[str] = []
 
@@ -38,14 +43,56 @@ class SiteAuditor(html.parser.HTMLParser):
     def __init__(self, page: Path):
         super().__init__()
         self.page = page
+        self.has_viewport = False
+        self.has_mode_js = False
+        self.has_simple_btn = False
+        self.has_advanced_btn = False
+        self.has_nav_drawer = False
+        self.has_only_simple = False
+        self.has_only_advanced = False
+        self.table_count = 0
+        self.stack: list[tuple[str, set[str]]] = []
 
     def handle_starttag(self, tag: str, attrs):
         attr_map = {k.lower(): (v or "") for k, v in attrs}
+        classes = set(attr_map.get("class", "").split())
 
-        # Strict zero third-party resource embed rule
-        if tag == "script" and "src" in attr_map:
-            self._check_no_external(tag, "src", attr_map["src"])
-            self._check_local_exists(attr_map["src"])
+        # Strict CSP: ban ALL inline event handlers (onclick=, onload=, etc.)
+        for k in attr_map:
+            if k.startswith("on"):
+                errors.append(f"{self.page}: forbidden inline event handler attribute '{k}' on <{tag}>")
+
+        if tag == "meta" and attr_map.get("name", "").lower() == "viewport":
+            self.has_viewport = True
+
+        if "only-simple" in classes:
+            self.has_only_simple = True
+        if "only-advanced" in classes:
+            self.has_only_advanced = True
+        if tag == "details" and "nav-drawer" in classes:
+            self.has_nav_drawer = True
+        if attr_map.get("data-set-mode") == "simple":
+            self.has_simple_btn = True
+        if attr_map.get("data-set-mode") == "advanced":
+            self.has_advanced_btn = True
+
+        if tag == "table":
+            self.table_count += 1
+            wrapped = any("table-wrap" in cset for _, cset in self.stack)
+            if not wrapped:
+                errors.append(f"{self.page}: <table> is not wrapped in a .table-wrap container")
+
+        # Strict zero third-party resource embed & zero inline <script> rule
+        if tag == "script":
+            src = attr_map.get("src", "").strip()
+            if not src:
+                errors.append(f"{self.page}: forbidden inline <script> without local src=")
+            else:
+                self._check_no_external(tag, "src", src)
+                self._check_local_exists(src)
+                src_clean = src.split("?", 1)[0].split("#", 1)[0]
+                if src_clean.endswith("assets/mode.js"):
+                    self.has_mode_js = True
         elif tag == "link" and "href" in attr_map:
             rel = attr_map.get("rel", "").lower().split()
             if "stylesheet" in rel or "icon" in rel or "preload" in rel:
@@ -62,10 +109,18 @@ class SiteAuditor(html.parser.HTMLParser):
             if href and not href.startswith(("#", "mailto:")):
                 parsed = urlparse(href)
                 if parsed.scheme in ("http", "https"):
-                    # Outbound navigation links (e.g. GitHub) are allowed, never embeds.
                     pass
                 else:
                     self._check_local_exists(href)
+
+        if tag not in {"meta", "link", "img", "br", "hr", "input", "source", "area", "base", "col", "embed", "param", "track", "wbr"}:
+            self.stack.append((tag, classes))
+
+    def handle_endtag(self, tag: str):
+        for i in range(len(self.stack) - 1, -1, -1):
+            if self.stack[i][0] == tag:
+                del self.stack[i:]
+                break
 
     def _check_no_external(self, tag: str, attr: str, value: str):
         parsed = urlparse(value.strip())
@@ -93,9 +148,32 @@ class SiteAuditor(html.parser.HTMLParser):
         elif not target.is_file():
             errors.append(f"{self.page}: broken internal link: {raw_ref} -> {target}")
 
+total_tables = 0
 for page in html_files:
+    text = page.read_text(encoding="utf-8")
     parser = SiteAuditor(page)
-    parser.feed(page.read_text(encoding="utf-8"))
+    parser.feed(text)
+    total_tables += parser.table_count
+    if not parser.has_viewport:
+        errors.append(f"{page}: missing <meta name=\"viewport\">")
+    if not parser.has_mode_js:
+        errors.append(f"{page}: missing pre-paint assets/mode.js <script>")
+    if not (parser.has_simple_btn and parser.has_advanced_btn):
+        errors.append(f"{page}: missing Simple/Advanced data-set-mode toggle buttons")
+    if not parser.has_nav_drawer:
+        errors.append(f"{page}: missing zero-JS mobile <details class=\"nav-drawer\">")
+    if not (parser.has_only_simple and parser.has_only_advanced):
+        errors.append(f"{page}: missing .only-simple or .only-advanced content blocks")
+    if "PRE-LAUNCH-PLACEHOLDER" in text:
+        errors.append(f"{page}: contains stale PRE-LAUNCH-PLACEHOLDER text")
+
+# Check trust-anchor files for zero PRE-LAUNCH-PLACEHOLDER
+for anchor in (
+    root / "keys" / "gram-release-minisign2.pub",
+    root / ".well-known" / "gram-release-key.txt",
+):
+    if anchor.is_file() and "PRE-LAUNCH-PLACEHOLDER" in anchor.read_text(encoding="utf-8"):
+        errors.append(f"{anchor}: contains stale PRE-LAUNCH-PLACEHOLDER text")
 
 # Strict LF-only and zero UTF-8 BOM checks on all signed/key/headers/script files
 lf_targets: list[Path] = []
@@ -125,11 +203,10 @@ for path in lf_targets:
         errors.append(f"{path}: contains forbidden CR/CRLF byte")
 
 # Also check CSS for external url(http...) imports and verify local @font-face files exist
-import re as _re
 css = (root / "assets" / "style.css").read_text(encoding="utf-8")
 if "http://" in css or "https://" in css or "@import" in css:
     errors.append("assets/style.css contains forbidden external URL or @import")
-for font_ref in _re.findall(r'url\(["\']?([^"\')]+)["\']?\)', css):
+for font_ref in re.findall(r'url\(["\']?([^"\')]+)["\']?\)', css):
     if font_ref.startswith(("http://", "https://", "//")):
         errors.append(f"assets/style.css references forbidden external url: {font_ref}")
     elif not font_ref.startswith("data:"):
@@ -142,7 +219,11 @@ if errors:
         print(f"[FAIL] {e}", file=sys.stderr)
     sys.exit(1)
 
-print(f"[OK] Checked {len(html_files)} HTML pages: 0 broken internal links, 0 third-party embeds")
+print(
+    f"[OK] Checked {len(html_files)} HTML pages ({total_tables} wrapped tables): "
+    "0 broken links, 0 third-party embeds, 0 inline scripts/handlers, 0 placeholders, "
+    "mode.js + Simple/Advanced toggle + mobile nav drawer verified on every page"
+)
 print(f"[OK] Strict LF & no-BOM verified on {len(lf_targets)} trust-anchor/config/script files")
 PYEOF
 
@@ -162,10 +243,23 @@ printf 'untrusted comment: signature from mock SLH-DSA test key\nU01MOCKSIGNATUR
 
 python3 "$TMP_SITE/scripts/rebuild_announcements.py" --root "$TMP_SITE"
 python3 "$TMP_SITE/scripts/rebuild_announcements.py" --root "$TMP_SITE" --check
-grep -q '2027-01-06-identity.txt' "$TMP_SITE/announcements/index.html"
-grep -q '2027-01-06-identity.txt.minisig2' "$TMP_SITE/announcements/index.html"
-grep -q 'Gram Mainnet Genesis Identity Anchor' "$TMP_SITE/announcements/index.html"
-echo "[OK] rebuild_announcements.py round-trip passed"
+for needle in \
+  '2027-01-06-identity.txt' \
+  '2027-01-06-identity.txt.minisig2' \
+  'Gram Mainnet Genesis Identity Anchor' \
+  'assets/mode.js' \
+  'data-set-mode="simple"' \
+  'data-set-mode="advanced"' \
+  'class="nav-drawer"' \
+  'only-simple' \
+  'only-advanced' \
+  'Cryptographically Signed'; do
+  grep -F -q -- "$needle" "$TMP_SITE/announcements/index.html" || {
+    echo "[FAIL] rebuild_announcements.py output missing: $needle" >&2
+    exit 1
+  }
+done
+echo "[OK] rebuild_announcements.py round-trip preserved mode.js, mobile drawer, toggle & Simple/Advanced views"
 
 # 4b. Reject missing .minisig2
 printf 'Unsigned notice\n' > "$TMP_SITE/announcements/2027-01-07-unsigned.txt"
@@ -187,7 +281,6 @@ rm -f "$TMP_SITE/announcements/2027-01-08-crlf.txt" "$TMP_SITE/announcements/202
 echo "[OK] rebuild_announcements.py rejected CRLF announcement"
 
 echo "== 5. Test set_release_key.sh stamping and malformed/Ed25519/secret-key rejection =="
-# Generate a valid Minisign 2 SLH-DSA test pubkey (2-byte "SL" header + 8-byte key ID + 32-byte key = 42 bytes -> base64 starts with U0)
 TEST_PUB="$TMP_SITE/test_slh_dsa.pub"
 TEST_PUB_LINE="$(python3 - <<'PY'
 import base64

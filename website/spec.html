@@ -1,13 +1,14 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" class="no-js">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Technical Specification — Gram</title>
-  <meta name="description" content="Verified protocol constants for Gram pool_v1: Argon2d v1.3 PoW, integer ASERT, emission schedule, Plonky3 STARKs, ML-KEM-1024 notes, redb pruning, and V1-7a public wallet RPC.">
+  <meta name="description" content="How Gram works in plain English and verified protocol constants for Gram pool_v1: Argon2d v1.3 PoW, integer ASERT, emission schedule, Plonky3 STARKs, ML-KEM-1024 notes, redb pruning, and V1-7a public wallet RPC.">
   <link rel="icon" type="image/svg+xml" href="favicon.svg?v=2">
   <link rel="icon" type="image/png" href="favicon.png">
-  <link rel="stylesheet" href="assets/style.css?v=2">
+  <link rel="stylesheet" href="assets/style.css?v=3">
+  <script src="assets/mode.js?v=1"></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -20,305 +21,403 @@
         <span class="brand-sep">/</span>
         <span class="brand-rev">pool_v1</span>
       </a>
-      <nav class="site-nav" aria-label="Primary navigation">
-        <a href="index.html">Overview</a>
-        <a href="spec.html" aria-current="page">Spec</a>
-        <a href="downloads.html">Downloads</a>
-        <a href="announcements/index.html">Announcements</a>
-        <a href="security.html">Security</a>
-      </nav>
+      <div class="header-controls">
+        <nav class="site-nav" aria-label="Primary navigation">
+          <a href="index.html">Overview</a>
+          <a href="spec.html" aria-current="page">Spec</a>
+          <a href="downloads.html">Downloads</a>
+          <a href="announcements/index.html">Announcements</a>
+          <a href="security.html">Security</a>
+        </nav>
+        <div class="mode-toggle" role="group" aria-label="Reading mode">
+          <button type="button" class="mode-btn" data-set-mode="simple" aria-pressed="true">Simple</button>
+          <button type="button" class="mode-btn" data-set-mode="advanced" aria-pressed="false">Advanced</button>
+        </div>
+        <details class="nav-drawer">
+          <summary class="nav-menu-btn" aria-label="Toggle navigation menu">Menu</summary>
+          <div class="nav-drawer-panel">
+            <nav class="nav-drawer-links" aria-label="Mobile navigation">
+              <a href="index.html">Overview</a>
+              <a href="spec.html" aria-current="page">Spec</a>
+              <a href="downloads.html">Downloads</a>
+              <a href="announcements/index.html">Announcements</a>
+              <a href="security.html">Security</a>
+            </nav>
+          </div>
+        </details>
+      </div>
     </div>
   </header>
 
   <main id="main">
-    <section class="page-head">
-      <div class="shell page-head-grid">
-        <div class="page-doc-id">DOC / SPEC-V1</div>
-        <div>
-          <h1>Protocol Specification</h1>
-          <p class="lead">
-            Every constant below is read directly from the frozen consensus and wallet crates
-            (<code>gram-pow</code>, <code>gram-circuit-v1</code>, <code>gram-storage</code>, <code>core/gram-wallet</code>, <code>gram-net</code>, and <code>gram-cli-v1</code>).
-          </p>
-        </div>
-      </div>
-    </section>
-
-    <section class="band" id="consensus">
-      <div class="shell section-grid">
-        <div class="section-rail">
-          <span class="section-num">&sect; 01</span>
-          <div class="section-label">Consensus &amp;<br>Proof-of-Work</div>
-          <ul class="toc-list" aria-label="Specification sections">
-            <li><a href="#consensus">01 Consensus</a></li>
-            <li><a href="#monetary">02 Monetary Policy</a></li>
-            <li><a href="#crypto">03 Shielded STARKs</a></li>
-            <li><a href="#storage">04 Pruning &amp; Storage</a></li>
-            <li><a href="#public-rpc">05 V1-7a Public RPC</a></li>
-          </ul>
-        </div>
-        <div class="section-body">
-          <h2>Argon2d v1.3, Integer ASERT &amp; Block Rules</h2>
-          <div class="table-scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>Parameter</th>
-                  <th>Value</th>
-                  <th>Source Definition</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td><strong>Header Wire Layout</strong></td>
-                  <td>Canonical <code>316</code> bytes, version <code>1</code>, little-endian (no serde framing)</td>
-                  <td><code>gram-pow: HEADER_LEN = 316, HEADER_VERSION = 1</code></td>
-                </tr>
-                <tr>
-                  <td><strong>Proof-of-Work Profile</strong></td>
-                  <td><strong>Argon2d v1.3</strong> (<code>V0x13</code>), <code>m = 8,192 KiB</code>, <code>t = 1</code>, <code>p = 1</code>, 32-byte tag; salt and AD derived from 64-byte <code>chain_id</code></td>
-                  <td><code>gram-pow: argon2d_profile()</code></td>
-                </tr>
-                <tr>
-                  <td><strong>Block Spacing</strong></td>
-                  <td><code>120</code> seconds (2 minutes)</td>
-                  <td><code>gram-pow: TARGET_SPACING = 120</code></td>
-                </tr>
-                <tr>
-                  <td><strong>Max Target</strong></td>
-                  <td><code>2^244 &minus; 1</code> (top 12 bits zero)</td>
-                  <td><code>gram-pow: MAX_TARGET</code></td>
-                </tr>
-                <tr>
-                  <td><strong>Difficulty Adjustment</strong></td>
-                  <td>Exact-integer Block-1-anchored <strong>ASERT</strong> (<code>Q = 2^32</code>, 3-term fixed-point polynomial; zero floating-point)</td>
-                  <td><code>gram-pow: asert_target_from_anchor()</code></td>
-                </tr>
-                <tr>
-                  <td><strong>ASERT Era 1</strong></td>
-                  <td>Half-life <code>14,400</code> s (<strong>4 hours</strong>) across heights <code>2..=1,051,200</code></td>
-                  <td><code>gram-pow: ASERT_HALFLIFE_ERA1_SECS = 14_400</code></td>
-                </tr>
-                <tr>
-                  <td><strong>ASERT Era 2</strong></td>
-                  <td>Half-life <code>172,800</code> s (<strong>48 hours</strong>) for heights <code>&gt; 1,051,200</code>, re-anchored at height <code>1,051,200</code></td>
-                  <td><code>gram-pow: ASERT_HALFLIFE_ERA2_SECS = 172_800, ASERT_ERA2_ANCHOR_HEIGHT = 1_051_200</code></td>
-                </tr>
-                <tr>
-                  <td><strong>Timestamps</strong></td>
-                  <td>Strict <code>timestamp &gt; MTP(11)</code>; local future wall-clock cap <code>+600 s</code> (relay) / <code>+7,200 s</code> (local)</td>
-                  <td><code>gram-pow: validate_mtp(), FUTURE_RELAY_SECONDS, FUTURE_MAX_LOCAL_SECONDS</code></td>
-                </tr>
-                <tr>
-                  <td><strong>Block Limits</strong></td>
-                  <td><code>8 MiB</code> (<code>8,388,608</code> B) max block; up to <code>16</code> regular transactions and <code>1..=128</code> coinbase outputs</td>
-                  <td><code>gram-pow: MAX_BLOCK_BYTES, MAX_REGULAR_TXS = 16, COINBASE_V1_MAX_OUTPUTS = 128</code></td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section class="band" id="monetary">
-      <div class="shell section-grid">
-        <div class="section-rail">
-          <span class="section-num">&sect; 02</span>
-          <div class="section-label">Monetary Policy &amp;<br>Maturity</div>
-        </div>
-        <div class="section-body">
-          <h2>Emission Schedule &amp; Coinbase Spendability</h2>
-          <div class="table-scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>Parameter</th>
-                  <th>Value</th>
-                  <th>Rule</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td><strong>Subunit</strong></td>
-                  <td><code>1 GRAM = 100,000,000 atoms</code></td>
-                  <td>Exact integer <code>u64</code> accounting (8 decimal places; <code>ATOMS_PER_GRAM</code>).</td>
-                </tr>
-                <tr>
-                  <td><strong>Genesis Block 0</strong></td>
-                  <td><code>0 GRAM</code></td>
-                  <td>0% premine, 0% ICO, 0% dev tax (<code>subsidy_atoms(0) == 0</code>).</td>
-                </tr>
-                <tr>
-                  <td><strong>Initial Reward</strong></td>
-                  <td><code>50.00000000 GRAM</code></td>
-                  <td><code>INITIAL_SUBSIDY_ATOMS = 5_000_000_000</code> atoms starting at height 1.</td>
-                </tr>
-                <tr>
-                  <td><strong>Halving Interval</strong></td>
-                  <td><code>1,051,200</code> blocks (~4 years)</td>
-                  <td>6 halving eras: <code>50 &rarr; 25 &rarr; 12.5 &rarr; 6.25 &rarr; 3.125 &rarr; 1.5625 GRAM</code>.</td>
-                </tr>
-                <tr>
-                  <td><strong>Pre-Tail Supply</strong></td>
-                  <td><code>103,477,500 GRAM</code></td>
-                  <td>Exact cumulative subsidy across blocks <code>1..=6,307,200</code> (<code>cumulative_pretail_atoms()</code>).</td>
-                </tr>
-                <tr>
-                  <td><strong>Perpetual Tail</strong></td>
-                  <td><code>0.78125 GRAM</code> / block</td>
-                  <td><code>TAIL_SUBSIDY_ATOMS = 78_125_000</code> atoms from height <code>6,307,201+</code> onward (~205,312.5 GRAM/year).</td>
-                </tr>
-                <tr>
-                  <td><strong>Consensus Activation</strong></td>
-                  <td><code>H + 100</code></td>
-                  <td><code>MATURITY_BLOCKS = 100</code> (identical across <code>mainnet</code>, <code>testnet</code>, and <code>regtest</code>).</td>
-                </tr>
-                <tr>
-                  <td><strong>Wallet Spendable</strong></td>
-                  <td><code>H + 105</code> (106 total confs)</td>
-                  <td><code>COINBASE_WALLET_CONFIRMATIONS = 6</code> confirmations after activation (<code>H + 100 + max(6, normal_confs) &minus; 1</code>).</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section class="band" id="crypto">
-      <div class="shell section-grid">
-        <div class="section-rail">
-          <span class="section-num">&sect; 03</span>
-          <div class="section-label">Shielded Proofs &amp;<br>Cryptography</div>
-        </div>
-        <div class="section-body">
-          <h2>Plonky3 STARKs, ML-KEM-1024 Notes &amp; Invariant Bans</h2>
-
-          <div class="split-2 mt-md">
-            <div class="col-rule">
-              <span class="meta-tag is-emerald">gram-circuit-v1</span>
-              <h3>Hiding FRI STARK Configuration</h3>
-              <ul class="spec-list">
-                <li><strong>Field:</strong> KoalaBear prime (<code>p = 2^31 &minus; 2^24 + 1</code>), quartic challenge extension (<code>124</code> bits).</li>
-                <li><strong>Hashes:</strong> Native <strong>Poseidon1</strong> sponge (12-word / 48-byte canonical <code>DigestV1</code>, 372-bit digest, ~124-bit BHT quantum target) + full <strong>SHA-512</strong> outer FRI Merkle trees (256-bit classical / ~170-bit BHT quantum collision resistance).</li>
-                <li><strong>FRI PCS:</strong> <code>HidingFriPcs</code> with <code>LOG_BLOWUP = 3</code>, <code>NUM_QUERIES = 40</code>, <code>NUM_RANDOM_CODEWORDS = 4</code>, <code>SALT_ELEMS = 4</code> (124-bit leaf hiding), and <code>20</code>-bit grinding on batch, commit, and query phases.</li>
-                <li><strong>AIR &amp; Soundness:</strong> Trace <code>16,384 &times; 130</code> (<code>551</code> symbolic constraints). Reported <code>p3-security</code> bounds: <strong>105-bit conjectured</strong>, <strong>79-bit proven LDR</strong>, <strong>53-bit proven UDR</strong> (runtime floor check &ge; 100 conjectured bits).</li>
-                <li><strong>Wire Sizes:</strong> <code>StatementV1 = 345</code> B (88 public values); <code>ProofV1</code> ceiling <code>524,288</code> B (512 KiB; typical ~322&ndash;329 KiB); recent anchor ring <code>ANCHOR_WINDOW = 2,000</code> roots.</li>
-              </ul>
-            </div>
-
-            <div class="col-rule">
-              <span class="meta-tag">core/gram-wallet &amp; gram-pow</span>
-              <h3>Addresses, Ciphertexts, Memos &amp; Payment Proofs</h3>
-              <ul class="spec-list">
-                <li><strong><code>AddressV1</code>:</strong> Lowercase Bech32 with network prefix (<code>gram1</code> mainnet, <code>tgram1</code> testnet, <code>rgram1</code> regtest), 1,618-byte payload (version + network + 48-byte <code>pk</code> + 1,568-byte ML-KEM-1024 key) + 8-byte SHA-512 checksum (~2,608 chars). Cross-network sends are refused before proving.</li>
-                <li><strong>Ciphertext (<code>CT_V1_LEN = 1,852</code> B):</strong> Version (1 B) + view tag (1 B) + ML-KEM-1024 ciphertext (1,568 B) + AES-256-GCM AEAD (282 B: 266 B padded plaintext + 16 B tag).</li>
-                <li><strong>Encrypted Memos:</strong> Fixed 226-byte padded region; direct UTF-8 memos up to <code>224</code> bytes (<code>type 0x01</code>) and authenticated outgoing/change records (<code>type 0x02</code>, private <code>ovk</code> MAC) carrying up to <code>88</code> UTF-8 bytes.</li>
-                <li><strong>Selective Disclosure:</strong> Self-contained offline <code>PaymentProofV1</code> proves recipient, exact amount, and memo without revealing the sender's spend key or remaining balance.</li>
-              </ul>
-            </div>
-          </div>
-
-          <div class="notice notice-emerald mt-lg">
-            <div class="notice-title">Compile-Time Banned Crates (scripts/check_invariants.sh)</div>
-            <p>
-              Across all 11 active V1 crates (<code>default</code> and <code>--all-features</code>), normal and build dependency graphs are gated to reject classical PK, pairing, legacy-TLS, and GUI GPU crates:
-              <code>rsa</code>, <code>k256</code>, <code>p256</code>, <code>p384</code>, <code>p521</code>, <code>ed25519*</code>, <code>curve25519*</code>, <code>x25519*</code>, <code>secp256*</code>, <code>ecdsa*</code>, <code>elliptic*</code>, <code>groth16</code>, <code>ark-*</code>, <code>halo2*</code>, <code>risc0*</code>, <code>ml-dsa*</code>, <code>libcrux-ml-dsa*</code>, <code>pqcrypto*</code>, <code>openssl*</code>, <code>ring</code>, <code>rustls*</code>, <code>reqwest*</code>, <code>native-tls*</code>, and in <code>gram-gui-v1</code> zero GPU crates (<code>wgpu*</code>, <code>naga*</code>, <code>vulkan*</code>, <code>d3d12</code>, <code>metal</code>, <code>glow</code>).
+    <!-- ==================== SIMPLE MODE ==================== -->
+    <div class="only-simple">
+      <section class="page-head">
+        <div class="shell page-head-grid">
+          <div class="page-doc-id">GUIDE</div>
+          <div>
+            <h1>How Gram Works</h1>
+            <p class="lead">
+              A plain-English overview of how Gram protects your privacy, handles mining rewards, and keeps storage light on everyday computers.
             </p>
           </div>
         </div>
-      </div>
-    </section>
+      </section>
 
-    <section class="band" id="storage">
-      <div class="shell section-grid">
-        <div class="section-rail">
-          <span class="section-num">&sect; 04</span>
-          <div class="section-label">Storage &amp;<br>Pruning</div>
-        </div>
-        <div class="section-body">
-          <h2><code>redb</code> Schema v2 &amp; ~98% Historical Disk Reduction</h2>
-          <p>
-            Every full node validates 100% of Plonky3 STARK proofs on block connection and writes state atomically via pure-Rust <code>redb</code> (<code>Durability::Immediate</code> with resumable journaled reorgs) before applying its configured pruning policy (<code>MIN_KEEP_BLOCKS = 2,000</code>).
-          </p>
-          <div class="table-scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>Mode</th>
-                  <th>Retained Beyond <code>keep_blocks &ge; 2,000</code></th>
-                  <th>Historical Size</th>
-                  <th>Genesis Wallet Sync</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td><strong><code>Archive</code></strong></td>
-                  <td>Full headers, coinbases, statements, ciphertexts, and ~322&ndash;329 KiB STARK proofs for every height.</td>
-                  <td>100% baseline</td>
-                  <td>Full (<code>getblock</code> + <code>getstrippedblockrange</code>)</td>
-                </tr>
-                <tr>
-                  <td><strong><code>Proofs</code></strong> (GUI default)</td>
-                  <td>Full proofs for newest <code>2,000</code> blocks; strips older proofs while keeping headers, coinbases, 345 B <code>StatementV1</code>, and <code>2 &times; 1,852</code> B ciphertexts.</td>
-                  <td><strong>~2% (~98% savings)</strong></td>
-                  <td><strong>Full</strong> (from genesis via <code>getstrippedblockrange</code>)</td>
-                </tr>
-                <tr>
-                  <td><strong><code>Consensus</code></strong></td>
-                  <td>Headers, consensus state trees (commitment tree, nullifier SMT, anchor ring, immature queue, exit ledger), and newest <code>2,000</code> full blocks.</td>
-                  <td>Minimal</td>
-                  <td>No (historical privacy-sync returns <code>ERR_PRUNED</code>)</td>
-                </tr>
-              </tbody>
-            </table>
+      <section class="band">
+        <div class="shell section-grid">
+          <div class="section-rail">
+            <span class="section-num">4 TOPICS</span>
+            <div class="section-label">Plain-English<br>Walkthrough</div>
           </div>
-        </div>
-      </div>
-    </section>
+          <div class="section-body">
+            <h2>Under the Hood, Without the Jargon</h2>
 
-    <section class="band" id="public-rpc">
-      <div class="shell section-grid">
-        <div class="section-rail">
-          <span class="section-num">&sect; 05</span>
-          <div class="section-label">V1-7a Public<br>Wallet RPC</div>
-        </div>
-        <div class="section-body">
-          <h2>Strict 9-Method Read-Only &amp; Broadcast Gateway</h2>
-          <p>
-            Available in <code>gram-cli-v1</code> and as a one-click pairing toggle in <code>gram-gui-v1</code>. Requests outside the 9 methods below (such as <code>getblocktemplate</code>, <code>submitblock</code>, or <code>getpeerinfo</code>) are rejected with HTTP <code>403</code> / JSON-RPC <code>-32601</code> before contacting the loopback node, and the internal admin token is never exposed.
-          </p>
+            <div class="ruled-list">
+              <div class="ruled-row">
+                <div class="ruled-term">
+                  Privacy
+                  <span class="sub is-emerald">Hidden by default</span>
+                </div>
+                <div class="ruled-desc">
+                  Every Gram payment encrypts the recipient, amount, and optional memo before it touches the network. The network checks a mathematical proof that you had enough funds to spend without learning who you are, how much you hold, or where the money went. Whenever you need proof for a merchant or accountant, you can export a private one-time payment receipt for that transaction alone.
+                </div>
+              </div>
 
-          <div class="split-2 mt-md">
-            <div class="col-rule-emerald">
-              <span class="meta-tag is-emerald">PUBLIC_WALLET_METHODS (9)</span>
-              <ol class="spec-list">
-                <li><code>getblockchaininfo</code> &mdash; chain ID, tip height, prune mode, commitment root</li>
-                <li><code>getmempoolinfo</code> &mdash; mempool transaction count and bytes</li>
-                <li><code>getblockheader</code> &mdash; canonical header lookup across all prune modes</li>
-                <li><code>getblock</code> &mdash; full or proof-stripped block data</li>
-                <li><code>getstrippedblock</code> &mdash; single proof-stripped block for scanning</li>
-                <li><code>getstrippedblockrange</code> &mdash; bounded batch wallet scan</li>
-                <li><code>getcommitmentpath</code> &mdash; 32-level Merkle witness for a leaf</li>
-                <li><code>getanchorroots</code> &mdash; recent anchor roots within the 2,000-block window</li>
-                <li><code>sendrawtransaction</code> &mdash; broadcast a locally proved transaction</li>
-              </ol>
+              <div class="ruled-row">
+                <div class="ruled-term">
+                  Future-Proof Security
+                  <span class="sub is-emerald">Post-quantum from block zero</span>
+                </div>
+                <div class="ruled-desc">
+                  Most older coins use elliptic-curve signatures that a large quantum computer could eventually break. Gram avoids those curves completely: transactions are checked with hash-based proofs, wallet addresses use modern post-quantum encryption (ML-KEM-1024), and official software releases are signed with post-quantum hash signatures.
+                </div>
+              </div>
+
+              <div class="ruled-row">
+                <div class="ruled-term">
+                  Fair Launch &amp; Mining
+                  <span class="sub">~2-minute blocks &middot; ~3.5-hour reward unlock</span>
+                </div>
+                <div class="ruled-desc">
+                  New blocks are mined roughly every 2 minutes using memory-hard Proof-of-Work built to run on ordinary desktop CPUs. Block 0 holds 0 GRAM, and the mainnet starting seed will be anchored to a future Bitcoin block announced in advance so nobody can get a head start.
+                  <p class="mt-sm">
+                    If you mine a block, your reward appears in your wallet immediately as <strong>Pending / Immature</strong> and takes about <strong>3.5 hours (106 blocks)</strong> to unlock and become spendable. That waiting window keeps freshly mined coins safe from short chain reorganizations.
+                  </p>
+                </div>
+              </div>
+
+              <div class="ruled-row">
+                <div class="ruled-term">
+                  Small Storage Size
+                  <span class="sub">~98% smaller long-term disk footprint</span>
+                </div>
+                <div class="ruled-desc">
+                  Post-quantum privacy proofs are larger than classical proofs while a block is new. Once blocks are safely buried (~2,000 blocks, or roughly 2.8 days old), the desktop wallet&rsquo;s default pruning mode automatically trims the heavy proof bytes while keeping the tiny encrypted transaction records. That saves roughly <strong>98% of long-term disk space</strong> while still allowing any wallet to recover its full history from block zero.
+                </div>
+              </div>
             </div>
-            <div class="col-rule">
-              <span class="meta-tag">Edge Hardening Controls</span>
-              <ul class="spec-list">
-                <li><strong>POST single-object only:</strong> Batch arrays return HTTP <code>400</code>; non-POST rejected.</li>
-                <li><strong>Bounded request bodies:</strong> <code>512 KiB</code> regular cap; bounded <code>2 MiB + 64 KiB</code> ceiling exclusively for <code>sendrawtransaction</code>.</li>
-                <li><strong>Per-IP token buckets:</strong> Reads burst <code>60</code> / refill <code>20/s</code>; <code>sendrawtransaction</code> burst <code>5</code> / refill <code>1/s</code> (4,096 IP cap).</li>
-                <li><strong>Independent public bearer auth:</strong> Optional <code>0600</code> token verified via <code>subtle::ConstantTimeEq</code> and forbidden from matching the internal admin token.</li>
-                <li><strong>Local keys &amp; proving:</strong> Remote wallets never send keys to the gateway; scanning decryption and STARK proving stay local.</li>
-              </ul>
+
+            <div class="simple-callout mt-lg">
+              <p>Looking for exact byte sizes, ASERT half-life formulas, emission numbers, STARK soundness bounds, or the 9-method wallet RPC specification?</p>
+              <button type="button" class="btn btn-primary btn-sm" data-set-mode="advanced">View Exact Protocol Constants</button>
             </div>
           </div>
         </div>
-      </div>
-    </section>
+      </section>
+    </div>
+
+    <!-- ==================== ADVANCED MODE ==================== -->
+    <div class="only-advanced">
+      <section class="page-head">
+        <div class="shell page-head-grid">
+          <div class="page-doc-id">DOC / SPEC-V1</div>
+          <div>
+            <h1>Protocol Specification</h1>
+            <p class="lead">
+              Every constant below is read directly from the frozen consensus and wallet crates
+              (<code>gram-pow</code>, <code>gram-circuit-v1</code>, <code>gram-storage</code>, <code>core/gram-wallet</code>, <code>gram-net</code>, and <code>gram-cli-v1</code>).
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section class="band" id="consensus">
+        <div class="shell section-grid">
+          <div class="section-rail">
+            <span class="section-num">&sect; 01</span>
+            <div class="section-label">Consensus &amp;<br>Proof-of-Work</div>
+            <ul class="toc-list" aria-label="Specification sections">
+              <li><a href="#consensus">01 Consensus</a></li>
+              <li><a href="#monetary">02 Monetary Policy</a></li>
+              <li><a href="#crypto">03 Shielded STARKs</a></li>
+              <li><a href="#storage">04 Pruning &amp; Storage</a></li>
+              <li><a href="#public-rpc">05 V1-7a Public RPC</a></li>
+            </ul>
+          </div>
+          <div class="section-body">
+            <h2>Argon2d v1.3, Integer ASERT &amp; Block Rules</h2>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Parameter</th>
+                    <th>Value</th>
+                    <th>Source Definition</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><strong>Header Wire Layout</strong></td>
+                    <td>Canonical <code>316</code> bytes, version <code>1</code>, little-endian (no serde framing)</td>
+                    <td><code>gram-pow: HEADER_LEN = 316, HEADER_VERSION = 1</code></td>
+                  </tr>
+                  <tr>
+                    <td><strong>Proof-of-Work Profile</strong></td>
+                    <td><strong>Argon2d v1.3</strong> (<code>V0x13</code>), <code>m = 8,192 KiB</code>, <code>t = 1</code>, <code>p = 1</code>, 32-byte tag; salt and AD derived from 64-byte <code>chain_id</code></td>
+                    <td><code>gram-pow: argon2d_profile()</code></td>
+                  </tr>
+                  <tr>
+                    <td><strong>Block Spacing</strong></td>
+                    <td><code>120</code> seconds (2 minutes)</td>
+                    <td><code>gram-pow: TARGET_SPACING = 120</code></td>
+                  </tr>
+                  <tr>
+                    <td><strong>Max Target</strong></td>
+                    <td><code>2^244 &minus; 1</code> (top 12 bits zero)</td>
+                    <td><code>gram-pow: MAX_TARGET</code></td>
+                  </tr>
+                  <tr>
+                    <td><strong>Difficulty Adjustment</strong></td>
+                    <td>Exact-integer Block-1-anchored <strong>ASERT</strong> (<code>Q = 2^32</code>, 3-term fixed-point polynomial; zero floating-point)</td>
+                    <td><code>gram-pow: asert_target_from_anchor()</code></td>
+                  </tr>
+                  <tr>
+                    <td><strong>ASERT Era 1</strong></td>
+                    <td>Half-life <code>14,400</code> s (<strong>4 hours</strong>) across heights <code>2..=1,051,200</code></td>
+                    <td><code>gram-pow: ASERT_HALFLIFE_ERA1_SECS = 14_400</code></td>
+                  </tr>
+                  <tr>
+                    <td><strong>ASERT Era 2</strong></td>
+                    <td>Half-life <code>172,800</code> s (<strong>48 hours</strong>) for heights <code>&gt; 1,051,200</code>, re-anchored at height <code>1,051,200</code></td>
+                    <td><code>gram-pow: ASERT_HALFLIFE_ERA2_SECS = 172_800, ASERT_ERA2_ANCHOR_HEIGHT = 1_051_200</code></td>
+                  </tr>
+                  <tr>
+                    <td><strong>Timestamps</strong></td>
+                    <td>Strict <code>timestamp &gt; MTP(11)</code>; local future wall-clock cap <code>+600 s</code> (relay) / <code>+7,200 s</code> (local)</td>
+                    <td><code>gram-pow: validate_mtp(), FUTURE_RELAY_SECONDS, FUTURE_MAX_LOCAL_SECONDS</code></td>
+                  </tr>
+                  <tr>
+                    <td><strong>Block Limits</strong></td>
+                    <td><code>8 MiB</code> (<code>8,388,608</code> B) max block; up to <code>16</code> regular transactions and <code>1..=128</code> coinbase outputs</td>
+                    <td><code>gram-pow: MAX_BLOCK_BYTES, MAX_REGULAR_TXS = 16, COINBASE_V1_MAX_OUTPUTS = 128</code></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="band" id="monetary">
+        <div class="shell section-grid">
+          <div class="section-rail">
+            <span class="section-num">&sect; 02</span>
+            <div class="section-label">Monetary Policy &amp;<br>Maturity</div>
+          </div>
+          <div class="section-body">
+            <h2>Emission Schedule &amp; Coinbase Spendability</h2>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Parameter</th>
+                    <th>Value</th>
+                    <th>Rule</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><strong>Subunit</strong></td>
+                    <td><code>1 GRAM = 100,000,000 atoms</code></td>
+                    <td>Exact integer <code>u64</code> accounting (8 decimal places; <code>ATOMS_PER_GRAM</code>).</td>
+                  </tr>
+                  <tr>
+                    <td><strong>Genesis Block 0</strong></td>
+                    <td><code>0 GRAM</code></td>
+                    <td>0% premine, 0% ICO, 0% dev tax (<code>subsidy_atoms(0) == 0</code>).</td>
+                  </tr>
+                  <tr>
+                    <td><strong>Initial Reward</strong></td>
+                    <td><code>50.00000000 GRAM</code></td>
+                    <td><code>INITIAL_SUBSIDY_ATOMS = 5_000_000_000</code> atoms starting at height 1.</td>
+                  </tr>
+                  <tr>
+                    <td><strong>Halving Interval</strong></td>
+                    <td><code>1,051,200</code> blocks (~4 years)</td>
+                    <td>6 halving eras: <code>50 &rarr; 25 &rarr; 12.5 &rarr; 6.25 &rarr; 3.125 &rarr; 1.5625 GRAM</code>.</td>
+                  </tr>
+                  <tr>
+                    <td><strong>Pre-Tail Supply</strong></td>
+                    <td><code>103,477,500 GRAM</code></td>
+                    <td>Exact cumulative subsidy across blocks <code>1..=6,307,200</code> (<code>cumulative_pretail_atoms()</code>).</td>
+                  </tr>
+                  <tr>
+                    <td><strong>Perpetual Tail</strong></td>
+                    <td><code>0.78125 GRAM</code> / block</td>
+                    <td><code>TAIL_SUBSIDY_ATOMS = 78_125_000</code> atoms from height <code>6,307,201+</code> onward (~205,312.5 GRAM/year).</td>
+                  </tr>
+                  <tr>
+                    <td><strong>Consensus Activation</strong></td>
+                    <td><code>H + 100</code></td>
+                    <td><code>MATURITY_BLOCKS = 100</code> (identical across <code>mainnet</code>, <code>testnet</code>, and <code>regtest</code>).</td>
+                  </tr>
+                  <tr>
+                    <td><strong>Wallet Spendable</strong></td>
+                    <td><code>H + 105</code> (106 total confs)</td>
+                    <td><code>COINBASE_WALLET_CONFIRMATIONS = 6</code> confirmations after activation (<code>H + 100 + max(6, normal_confs) &minus; 1</code>).</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="band" id="crypto">
+        <div class="shell section-grid">
+          <div class="section-rail">
+            <span class="section-num">&sect; 03</span>
+            <div class="section-label">Shielded Proofs &amp;<br>Cryptography</div>
+          </div>
+          <div class="section-body">
+            <h2>Plonky3 STARKs, ML-KEM-1024 Notes &amp; Invariant Bans</h2>
+
+            <div class="split-2 mt-md">
+              <div class="col-rule">
+                <span class="meta-tag is-emerald">gram-circuit-v1</span>
+                <h3>Hiding FRI STARK Configuration</h3>
+                <ul class="spec-list">
+                  <li><strong>Field:</strong> KoalaBear prime (<code>p = 2^31 &minus; 2^24 + 1</code>), quartic challenge extension (<code>124</code> bits).</li>
+                  <li><strong>Hashes:</strong> Native <strong>Poseidon1</strong> sponge (12-word / 48-byte canonical <code>DigestV1</code>, 372-bit digest, ~124-bit BHT quantum target) + full <strong>SHA-512</strong> outer FRI Merkle trees (256-bit classical / ~170-bit BHT quantum collision resistance).</li>
+                  <li><strong>FRI PCS:</strong> <code>HidingFriPcs</code> with <code>LOG_BLOWUP = 3</code>, <code>NUM_QUERIES = 40</code>, <code>NUM_RANDOM_CODEWORDS = 4</code>, <code>SALT_ELEMS = 4</code> (124-bit leaf hiding), and <code>20</code>-bit grinding on batch, commit, and query phases.</li>
+                  <li><strong>AIR &amp; Soundness:</strong> Trace <code>16,384 &times; 130</code> (<code>551</code> symbolic constraints). Reported <code>p3-security</code> bounds: <strong>105-bit conjectured</strong>, <strong>79-bit proven LDR</strong>, <strong>53-bit proven UDR</strong> (runtime floor check &ge; 100 conjectured bits).</li>
+                  <li><strong>Wire Sizes:</strong> <code>StatementV1 = 345</code> B (88 public values); <code>ProofV1</code> ceiling <code>524,288</code> B (512 KiB; typical ~322&ndash;329 KiB); recent anchor ring <code>ANCHOR_WINDOW = 2,000</code> roots.</li>
+                </ul>
+              </div>
+
+              <div class="col-rule">
+                <span class="meta-tag">core/gram-wallet &amp; gram-pow</span>
+                <h3>Addresses, Ciphertexts, Memos &amp; Payment Proofs</h3>
+                <ul class="spec-list">
+                  <li><strong><code>AddressV1</code>:</strong> Lowercase Bech32 with network prefix (<code>gram1</code> mainnet, <code>tgram1</code> testnet, <code>rgram1</code> regtest), 1,618-byte payload (version + network + 48-byte <code>pk</code> + 1,568-byte ML-KEM-1024 key) + 8-byte SHA-512 checksum (~2,608 chars). Cross-network sends are refused before proving.</li>
+                  <li><strong>Ciphertext (<code>CT_V1_LEN = 1,852</code> B):</strong> Version (1 B) + view tag (1 B) + ML-KEM-1024 ciphertext (1,568 B) + AES-256-GCM AEAD (282 B: 266 B padded plaintext + 16 B tag).</li>
+                  <li><strong>Encrypted Memos:</strong> Fixed 226-byte padded region; direct UTF-8 memos up to <code>224</code> bytes (<code>type 0x01</code>) and authenticated outgoing/change records (<code>type 0x02</code>, private <code>ovk</code> MAC) carrying up to <code>88</code> UTF-8 bytes.</li>
+                  <li><strong>Selective Disclosure:</strong> Self-contained offline <code>PaymentProofV1</code> proves recipient, exact amount, and memo without revealing the sender's spend key or remaining balance.</li>
+                </ul>
+              </div>
+            </div>
+
+            <div class="notice notice-emerald mt-lg">
+              <div class="notice-title">Compile-Time Banned Crates (scripts/check_invariants.sh)</div>
+              <p>
+                Across all 11 active V1 crates (<code>default</code> and <code>--all-features</code>), normal and build dependency graphs are gated to reject classical PK, pairing, legacy-TLS, and GUI GPU crates:
+                <code>rsa</code>, <code>k256</code>, <code>p256</code>, <code>p384</code>, <code>p521</code>, <code>ed25519*</code>, <code>curve25519*</code>, <code>x25519*</code>, <code>secp256*</code>, <code>ecdsa*</code>, <code>elliptic*</code>, <code>groth16</code>, <code>ark-*</code>, <code>halo2*</code>, <code>risc0*</code>, <code>ml-dsa*</code>, <code>libcrux-ml-dsa*</code>, <code>pqcrypto*</code>, <code>openssl*</code>, <code>ring</code>, <code>rustls*</code>, <code>reqwest*</code>, <code>native-tls*</code>, and in <code>gram-gui-v1</code> zero GPU crates (<code>wgpu*</code>, <code>naga*</code>, <code>vulkan*</code>, <code>d3d12</code>, <code>metal</code>, <code>glow</code>).
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="band" id="storage">
+        <div class="shell section-grid">
+          <div class="section-rail">
+            <span class="section-num">&sect; 04</span>
+            <div class="section-label">Storage &amp;<br>Pruning</div>
+          </div>
+          <div class="section-body">
+            <h2><code>redb</code> Schema v2 &amp; ~98% Historical Disk Reduction</h2>
+            <p>
+              Every full node validates 100% of Plonky3 STARK proofs on block connection and writes state atomically via pure-Rust <code>redb</code> (<code>Durability::Immediate</code> with resumable journaled reorgs) before applying its configured pruning policy (<code>MIN_KEEP_BLOCKS = 2,000</code>).
+            </p>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Mode</th>
+                    <th>Retained Beyond <code>keep_blocks &ge; 2,000</code></th>
+                    <th>Historical Size</th>
+                    <th>Genesis Wallet Sync</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><strong><code>Archive</code></strong></td>
+                    <td>Full headers, coinbases, statements, ciphertexts, and ~322&ndash;329 KiB STARK proofs for every height.</td>
+                    <td>100% baseline</td>
+                    <td>Full (<code>getblock</code> + <code>getstrippedblockrange</code>)</td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>Proofs</code></strong> (GUI default)</td>
+                    <td>Full proofs for newest <code>2,000</code> blocks; strips older proofs while keeping headers, coinbases, 345 B <code>StatementV1</code>, and <code>2 &times; 1,852</code> B ciphertexts.</td>
+                    <td><strong>~2% (~98% savings)</strong></td>
+                    <td><strong>Full</strong> (from genesis via <code>getstrippedblockrange</code>)</td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>Consensus</code></strong></td>
+                    <td>Headers, consensus state trees (commitment tree, nullifier SMT, anchor ring, immature queue, exit ledger), and newest <code>2,000</code> full blocks.</td>
+                    <td>Minimal</td>
+                    <td>No (historical privacy-sync returns <code>ERR_PRUNED</code>)</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="band" id="public-rpc">
+        <div class="shell section-grid">
+          <div class="section-rail">
+            <span class="section-num">&sect; 05</span>
+            <div class="section-label">V1-7a Public<br>Wallet RPC</div>
+          </div>
+          <div class="section-body">
+            <h2>Strict 9-Method Read-Only &amp; Broadcast Gateway</h2>
+            <p>
+              Available in <code>gram-cli-v1</code> and as a one-click pairing toggle in <code>gram-gui-v1</code>. Requests outside the 9 methods below (such as <code>getblocktemplate</code>, <code>submitblock</code>, or <code>getpeerinfo</code>) are rejected with HTTP <code>403</code> / JSON-RPC <code>-32601</code> before contacting the loopback node, and the internal admin token is never exposed.
+            </p>
+
+            <div class="split-2 mt-md">
+              <div class="col-rule-emerald">
+                <span class="meta-tag is-emerald">PUBLIC_WALLET_METHODS (9)</span>
+                <ol class="spec-list">
+                  <li><code>getblockchaininfo</code> &mdash; chain ID, tip height, prune mode, commitment root</li>
+                  <li><code>getmempoolinfo</code> &mdash; mempool transaction count and bytes</li>
+                  <li><code>getblockheader</code> &mdash; canonical header lookup across all prune modes</li>
+                  <li><code>getblock</code> &mdash; full or proof-stripped block data</li>
+                  <li><code>getstrippedblock</code> &mdash; single proof-stripped block for scanning</li>
+                  <li><code>getstrippedblockrange</code> &mdash; bounded batch wallet scan</li>
+                  <li><code>getcommitmentpath</code> &mdash; 32-level Merkle witness for a leaf</li>
+                  <li><code>getanchorroots</code> &mdash; recent anchor roots within the 2,000-block window</li>
+                  <li><code>sendrawtransaction</code> &mdash; broadcast a locally proved transaction</li>
+                </ol>
+              </div>
+              <div class="col-rule">
+                <span class="meta-tag">Edge Hardening Controls</span>
+                <ul class="spec-list">
+                  <li><strong>POST single-object only:</strong> Batch arrays return HTTP <code>400</code>; non-POST rejected.</li>
+                  <li><strong>Bounded request bodies:</strong> <code>512 KiB</code> regular cap; bounded <code>2 MiB + 64 KiB</code> ceiling exclusively for <code>sendrawtransaction</code>.</li>
+                  <li><strong>Per-IP token buckets:</strong> Reads burst <code>60</code> / refill <code>20/s</code>; <code>sendrawtransaction</code> burst <code>5</code> / refill <code>1/s</code> (4,096 IP cap).</li>
+                  <li><strong>Independent public bearer auth:</strong> Optional <code>0600</code> token verified via <code>subtle::ConstantTimeEq</code> and forbidden from matching the internal admin token.</li>
+                  <li><strong>Local keys &amp; proving:</strong> Remote wallets never send keys to the gateway; scanning decryption and STARK proving stay local.</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
   </main>
 
   <footer class="site-footer">
@@ -334,6 +433,6 @@
       </div>
     </div>
   </footer>
-  <script src="assets/site.js" defer></script>
+  <script src="assets/site.js?v=2" defer></script>
 </body>
 </html>

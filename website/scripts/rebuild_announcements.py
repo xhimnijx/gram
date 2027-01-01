@@ -4,7 +4,8 @@
 Scans website/announcements/*.txt, enforces strict UTF-8 (no BOM) and LF-only
 line endings on both each .txt file and its matching .txt.minisig2 signature,
 reads the current release public key from website/keys/gram-release-minisign2.pub,
-and regenerates website/announcements/index.html deterministically.
+and regenerates website/announcements/index.html deterministically with both
+Simple and Advanced reading modes, mode.js bootstrap, and mobile nav drawer.
 
 Usage:
   python3 website/scripts/rebuild_announcements.py
@@ -111,20 +112,30 @@ def render_html(entries: list[dict[str, str]], pubkey: str, is_placeholder: bool
     )
 
     if not entries:
-        archive_html = """          <div class="notice notice-caution">
-            <div class="notice-title">Pre-Launch Archive &mdash; 0 Bulletins Published</div>
-            <p>
-              No signed announcements have been published yet. The initial identity and launch-schedule anchor
-              (<code>2027-01-06-identity.txt</code> + <code>2027-01-06-identity.txt.minisig2</code>) will appear here ahead of the
-              <strong>January 16, 2027</strong> mainnet target, followed by the Bitcoin genesis-seed block height notice.
-            </p>
-            <p class="mt-sm">
-              Each bulletin is published as a strict UTF-8 / LF plain-text file paired with its detached Minisign 2 SLH-DSA signature
-              signed via <code>scripts/sign_release.sh --announcement</code> or <code>Gram-Signer.ps1</code>.
-            </p>
-          </div>"""
+        simple_archive_html = """            <div class="notice notice-caution">
+              <div class="notice-title">Pre-Launch &mdash; No Updates Published Yet</div>
+              <p>
+                Official launch updates will appear here ahead of the <strong>January 16, 2027</strong> mainnet target, starting with the identity notice and the fair-launch genesis announcement.
+              </p>
+              <p class="mt-sm">
+                Every update posted on this page is cryptographically signed offline so nobody can forge a post or silently edit history.
+              </p>
+            </div>"""
+        adv_archive_html = """            <div class="notice notice-caution">
+              <div class="notice-title">Pre-Launch Archive &mdash; 0 Bulletins Published</div>
+              <p>
+                No signed announcements have been published yet. The initial identity and launch-schedule anchor
+                (<code>2027-01-06-identity.txt</code> + <code>2027-01-06-identity.txt.minisig2</code>) will appear here ahead of the
+                <strong>January 16, 2027</strong> mainnet target, followed by the Bitcoin genesis-seed block height notice.
+              </p>
+              <p class="mt-sm">
+                Each bulletin is published as a strict UTF-8 / LF plain-text file paired with its detached Minisign 2 SLH-DSA signature
+                signed via <code>scripts/sign_release.sh --announcement</code> or <code>Gram-Signer.ps1</code>.
+              </p>
+            </div>"""
     else:
-        rows: list[str] = []
+        simple_rows: list[str] = []
+        adv_rows: list[str] = []
         for item in entries:
             fname = html.escape(item["filename"], quote=True)
             sname = html.escape(item["sig_filename"], quote=True)
@@ -133,9 +144,21 @@ def render_html(entries: list[dict[str, str]], pubkey: str, is_placeholder: bool
             sha = html.escape(item["sha256"])
             nbytes = html.escape(item["bytes"])
             excerpt_block = (
-                f'            <p class="mt-sm">{html.escape(item["excerpt"])}</p>\n'
+                f'              <p class="mt-sm">{html.escape(item["excerpt"])}</p>\n'
                 if item["excerpt"]
                 else ""
+            )
+            simple_rows.append(
+                f"""            <article class="announcement-row">
+              <div class="announcement-meta">
+                <span class="signed-badge">Cryptographically Signed</span>
+                <span>{date_s}</span>
+              </div>
+              <h3><a href="{fname}">{title}</a></h3>
+{excerpt_block}              <div class="key-actions">
+                <a class="btn btn-primary btn-sm" href="{fname}">Read Update</a>
+              </div>
+            </article>"""
             )
             verify_cmd = (
                 f"curl -fsSLO https://gram.maximgil.com/announcements/{fname}\n"
@@ -143,40 +166,42 @@ def render_html(entries: list[dict[str, str]], pubkey: str, is_placeholder: bool
                 f'minisign -Vm {fname} -x {sname} \\\n'
                 f'  -P "<!-- GRAM_RELEASE_PUBKEY_START -->{esc_pub}<!-- GRAM_RELEASE_PUBKEY_END -->"'
             )
-            rows.append(
-                f"""          <article class="announcement-row">
-            <div class="announcement-meta">
-              <span class="signed-flag">SLH-DSA Signed</span>
-              <span>{date_s}</span>
-              <span>{nbytes} B (UTF-8 / LF)</span>
-              <span>SHA-256 {sha[:16]}&hellip;{sha[-12:]}</span>
-            </div>
-            <h3><a href="{fname}">{title}</a></h3>
-{excerpt_block}            <div class="key-actions">
-              <a class="btn btn-primary btn-sm" href="{fname}">Read {fname}</a>
-              <a class="text-link" href="{sname}">Download .minisig2</a>
-            </div>
-            <div class="code-block mt-md">
-              <div class="code-header">
-                <span>bash &middot; verify {fname}</span>
-                <button type="button" class="copy-btn">Copy</button>
+            adv_rows.append(
+                f"""            <article class="announcement-row">
+              <div class="announcement-meta">
+                <span class="signed-flag">SLH-DSA Signed</span>
+                <span>{date_s}</span>
+                <span>{nbytes} B (UTF-8 / LF)</span>
+                <span>SHA-256 {sha[:16]}&hellip;{sha[-12:]}</span>
               </div>
-              <pre><code>{verify_cmd}</code></pre>
-            </div>
-          </article>"""
+              <h3><a href="{fname}">{title}</a></h3>
+{excerpt_block}              <div class="key-actions">
+                <a class="btn btn-primary btn-sm" href="{fname}">Read {fname}</a>
+                <a class="text-link" href="{sname}">Download .minisig2</a>
+              </div>
+              <div class="code-block mt-md">
+                <div class="code-header">
+                  <span>bash &middot; verify {fname}</span>
+                  <button type="button" class="copy-btn">Copy</button>
+                </div>
+                <pre><code>{verify_cmd}</code></pre>
+              </div>
+            </article>"""
             )
-        archive_html = "\n".join(rows)
+        simple_archive_html = "\n".join(simple_rows)
+        adv_archive_html = "\n".join(adv_rows)
 
     return f"""<!DOCTYPE html>
-<html lang="en">
+<html lang="en" class="no-js">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Signed Announcements — Gram</title>
-  <meta name="description" content="Canonical archive of SLH-DSA (Minisign 2) signed plain-text bulletins for Gram at gram.maximgil.com/announcements/.">
+  <meta name="description" content="Official tamper-proof updates and canonical SLH-DSA (Minisign 2) signed plain-text bulletins for Gram at gram.maximgil.com/announcements/.">
   <link rel="icon" type="image/svg+xml" href="../favicon.svg?v=2">
   <link rel="icon" type="image/png" href="../favicon.png">
-  <link rel="stylesheet" href="../assets/style.css?v=2">
+  <link rel="stylesheet" href="../assets/style.css?v=3">
+  <script src="../assets/mode.js?v=1"></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -189,81 +214,139 @@ def render_html(entries: list[dict[str, str]], pubkey: str, is_placeholder: bool
         <span class="brand-sep">/</span>
         <span class="brand-rev">pool_v1</span>
       </a>
-      <nav class="site-nav" aria-label="Primary navigation">
-        <a href="../index.html">Overview</a>
-        <a href="../spec.html">Spec</a>
-        <a href="../downloads.html">Downloads</a>
-        <a href="index.html" aria-current="page">Announcements</a>
-        <a href="../security.html">Security</a>
-      </nav>
+      <div class="header-controls">
+        <nav class="site-nav" aria-label="Primary navigation">
+          <a href="../index.html">Overview</a>
+          <a href="../spec.html">Spec</a>
+          <a href="../downloads.html">Downloads</a>
+          <a href="index.html" aria-current="page">Announcements</a>
+          <a href="../security.html">Security</a>
+        </nav>
+        <div class="mode-toggle" role="group" aria-label="Reading mode">
+          <button type="button" class="mode-btn" data-set-mode="simple" aria-pressed="true">Simple</button>
+          <button type="button" class="mode-btn" data-set-mode="advanced" aria-pressed="false">Advanced</button>
+        </div>
+        <details class="nav-drawer">
+          <summary class="nav-menu-btn" aria-label="Toggle navigation menu">Menu</summary>
+          <div class="nav-drawer-panel">
+            <nav class="nav-drawer-links" aria-label="Mobile navigation">
+              <a href="../index.html">Overview</a>
+              <a href="../spec.html">Spec</a>
+              <a href="../downloads.html">Downloads</a>
+              <a href="index.html" aria-current="page">Announcements</a>
+              <a href="../security.html">Security</a>
+            </nav>
+          </div>
+        </details>
+      </div>
     </div>
   </header>
 
   <main id="main">
-    <section class="page-head">
-      <div class="shell page-head-grid">
-        <div class="page-doc-id">DOC / ARCHIVE</div>
-        <div>
-          <h1>Signed Announcements</h1>
-          <p class="lead">
-            Canonical archive of Gram launch notices, genesis anchors, and security advisories. Every bulletin is published as strict UTF-8 / LF plain text
-            (<code>YYYY-MM-DD-&lt;slug&gt;.txt</code>) with a detached <strong>Minisign 2 SLH-DSA (FIPS 205)</strong> signature (<code>.txt.minisig2</code>).
-          </p>
-        </div>
-      </div>
-    </section>
-
-    <section class="band">
-      <div class="shell section-grid">
-        <div class="section-rail">
-          <span class="section-num">&sect; 01</span>
-          <div class="section-label">Independent<br>Verification</div>
-        </div>
-        <div class="section-body">
-          <h2>Verify Directly With <code>curl</code> and <code>minisign</code></h2>
-          <p>
-            Do not trust screenshots or reposts. Download the raw text and signature files directly and verify against the official SLH-DSA public key
-            (cross-checked via <a href="../.well-known/gram-release-key.txt">/.well-known/gram-release-key.txt</a> and DNS <code>TXT _gram-release-key.gram.maximgil.com</code>).
-          </p>
-
-          <div class="key-block">
-            <div class="key-block-head">
-              <span><!-- GRAM_RELEASE_KEY_STATUS_START -->{status_label}<!-- GRAM_RELEASE_KEY_STATUS_END --></span>
-              <span>Mirror: <a href="../keys/gram-release-minisign2.pub">/keys/gram-release-minisign2.pub</a></span>
-            </div>
-            <div class="key-value" id="ann-pubkey"><!-- GRAM_RELEASE_PUBKEY_START -->{esc_pub}<!-- GRAM_RELEASE_PUBKEY_END --></div>
-            <div class="key-actions">
-              <button type="button" class="copy-btn" data-copy-target="ann-pubkey">Copy key</button>
-              <a class="text-link" href="../keys/gram-release-minisign2.pub">Download .pub</a>
+    <!-- ==================== SIMPLE MODE ==================== -->
+    <div class="only-simple">
+      <section class="page-head">
+        <div class="shell page-head-grid">
+          <div class="page-doc-id">UPDATES</div>
+          <div>
+            <h1>Official Announcements</h1>
+            <p class="lead">
+              Launch dates, security notices, and major milestones directly from the Gram project.
+              Every post is cryptographically signed offline so nobody can fake or silently alter an announcement.
+            </p>
+            <div class="mt-md">
+              <span class="signed-badge">Cryptographically Signed Archive</span>
             </div>
           </div>
+        </div>
+      </section>
 
-          <div class="code-block">
-            <div class="code-header">
-              <span>bash &middot; verify any bulletin</span>
-              <button type="button" class="copy-btn">Copy</button>
+      <section class="band">
+        <div class="shell section-grid">
+          <div class="section-rail">
+            <span class="section-num">UPDATES</span>
+            <div class="section-label">Official<br>Feed ({len(entries)})</div>
+          </div>
+          <div class="section-body">
+            <h2>Recent Posts</h2>
+{simple_archive_html}
+
+            <div class="simple-callout mt-lg">
+              <p>Want raw <code>.minisig2</code> signatures, the SLH-DSA public key mirror, and <code>curl</code> + <code>minisign</code> verification commands?</p>
+              <button type="button" class="btn btn-sm" data-set-mode="advanced">Switch to Advanced View</button>
             </div>
-            <pre><code>curl -fsSLO https://gram.maximgil.com/announcements/2027-01-06-identity.txt
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- ==================== ADVANCED MODE ==================== -->
+    <div class="only-advanced">
+      <section class="page-head">
+        <div class="shell page-head-grid">
+          <div class="page-doc-id">DOC / ARCHIVE</div>
+          <div>
+            <h1>Signed Announcements</h1>
+            <p class="lead">
+              Canonical archive of Gram launch notices, genesis anchors, and security advisories. Every bulletin is published as strict UTF-8 / LF plain text
+              (<code>YYYY-MM-DD-&lt;slug&gt;.txt</code>) with a detached <strong>Minisign 2 SLH-DSA (FIPS 205)</strong> signature (<code>.txt.minisig2</code>).
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section class="band">
+        <div class="shell section-grid">
+          <div class="section-rail">
+            <span class="section-num">&sect; 01</span>
+            <div class="section-label">Independent<br>Verification</div>
+          </div>
+          <div class="section-body">
+            <h2>Verify Directly With <code>curl</code> and <code>minisign</code></h2>
+            <p>
+              Do not trust screenshots or reposts. Download the raw text and signature files directly and verify against the official SLH-DSA public key
+              (cross-checked via <a href="../.well-known/gram-release-key.txt">/.well-known/gram-release-key.txt</a> and DNS <code>TXT _gram-release-key.gram.maximgil.com</code>).
+            </p>
+
+            <div class="key-block">
+              <div class="key-block-head">
+                <span><!-- GRAM_RELEASE_KEY_STATUS_START -->{status_label}<!-- GRAM_RELEASE_KEY_STATUS_END --></span>
+                <span>Mirror: <a href="../keys/gram-release-minisign2.pub">/keys/gram-release-minisign2.pub</a></span>
+              </div>
+              <div class="key-value" id="ann-pubkey"><!-- GRAM_RELEASE_PUBKEY_START -->{esc_pub}<!-- GRAM_RELEASE_PUBKEY_END --></div>
+              <div class="key-actions">
+                <button type="button" class="copy-btn" data-copy-target="ann-pubkey">Copy key</button>
+                <a class="text-link" href="../keys/gram-release-minisign2.pub">Download .pub</a>
+              </div>
+            </div>
+
+            <div class="code-block">
+              <div class="code-header">
+                <span>bash &middot; verify any bulletin</span>
+                <button type="button" class="copy-btn">Copy</button>
+              </div>
+              <pre><code>curl -fsSLO https://gram.maximgil.com/announcements/2027-01-06-identity.txt
 curl -fsSLO https://gram.maximgil.com/announcements/2027-01-06-identity.txt.minisig2
 minisign -Vm 2027-01-06-identity.txt -x 2027-01-06-identity.txt.minisig2 \\
   -P "<!-- GRAM_RELEASE_PUBKEY_START -->{esc_pub}<!-- GRAM_RELEASE_PUBKEY_END -->"</code></pre>
+            </div>
           </div>
         </div>
-      </div>
-    </section>
+      </section>
 
-    <section class="band">
-      <div class="shell section-grid">
-        <div class="section-rail">
-          <span class="section-num">&sect; 02</span>
-          <div class="section-label">Published<br>Bulletins ({len(entries)})</div>
+      <section class="band">
+        <div class="shell section-grid">
+          <div class="section-rail">
+            <span class="section-num">&sect; 02</span>
+            <div class="section-label">Published<br>Bulletins ({len(entries)})</div>
+          </div>
+          <div class="section-body">
+            <h2>Archive Index</h2>
+{adv_archive_html}
+          </div>
         </div>
-        <div class="section-body">
-          <h2>Archive Index</h2>
-{archive_html}
-        </div>
-      </div>
-    </section>
+      </section>
+    </div>
   </main>
 
   <footer class="site-footer">
@@ -279,7 +362,7 @@ minisign -Vm 2027-01-06-identity.txt -x 2027-01-06-identity.txt.minisig2 \\
       </div>
     </div>
   </footer>
-  <script src="../assets/site.js" defer></script>
+  <script src="../assets/site.js?v=2" defer></script>
 </body>
 </html>
 """

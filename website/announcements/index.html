@@ -72,19 +72,21 @@
         <div class="shell section-grid">
           <div class="section-rail">
             <span class="section-num">UPDATES</span>
-            <div class="section-label">Official<br>Feed (0)</div>
+            <div class="section-label">Official<br>Feed (1)</div>
           </div>
           <div class="section-body">
             <h2>Recent Posts</h2>
-            <div class="notice notice-caution">
-              <div class="notice-title">Pre-Launch &mdash; No Updates Published Yet</div>
-              <p>
-                Official launch updates will appear here ahead of the <strong>January 16, 2027</strong> mainnet target, starting with the identity notice and the fair-launch genesis announcement.
-              </p>
-              <p class="mt-sm">
-                Every update posted on this page is cryptographically signed offline so nobody can forge a post or silently edit history.
-              </p>
-            </div>
+            <article class="announcement-row">
+              <div class="announcement-meta">
+                <span class="signed-badge">Cryptographically Signed</span>
+                <span>2027-01-01</span>
+              </div>
+              <h3><a href="2027-01-01-identity.txt">Public Repository, Website Launch &amp; Official Release Key</a></h3>
+              <p class="mt-sm">The Gram source repository and https://gram.maximgil.com/ are now public ahead of our January 16, 2027 fair-launch mainnet target.</p>
+              <div class="key-actions">
+                <a class="btn btn-primary btn-sm" href="2027-01-01-identity.txt">Read Update</a>
+              </div>
+            </article>
 
             <div class="simple-callout mt-lg">
               <p>Want raw <code>.minisig2</code> signatures, the SLH-DSA public key mirror, and <code>curl</code> + <code>minisign</code> verification commands?</p>
@@ -140,9 +142,9 @@
                 <span>bash &middot; verify any bulletin</span>
                 <button type="button" class="copy-btn">Copy</button>
               </div>
-              <pre><code>curl -fsSLO https://gram.maximgil.com/announcements/2027-01-06-identity.txt
-curl -fsSLO https://gram.maximgil.com/announcements/2027-01-06-identity.txt.minisig2
-minisign -Vm 2027-01-06-identity.txt -x 2027-01-06-identity.txt.minisig2 \
+              <pre><code>curl -fsSLO https://gram.maximgil.com/announcements/2027-01-01-identity.txt
+curl -fsSLO https://gram.maximgil.com/announcements/2027-01-01-identity.txt.minisig2
+minisign -Vm 2027-01-01-identity.txt -x 2027-01-01-identity.txt.minisig2 \
   -P "<!-- GRAM_RELEASE_PUBKEY_START -->U0wo7pUMkYJt5HGxFUPDgS/ASQUHGduCbNvkqJjVGRFb9LQWI5Zu4Qxh<!-- GRAM_RELEASE_PUBKEY_END -->"</code></pre>
             </div>
           </div>
@@ -153,22 +155,34 @@ minisign -Vm 2027-01-06-identity.txt -x 2027-01-06-identity.txt.minisig2 \
         <div class="shell section-grid">
           <div class="section-rail">
             <span class="section-num">&sect; 02</span>
-            <div class="section-label">Published<br>Bulletins (0)</div>
+            <div class="section-label">Published<br>Bulletins (1)</div>
           </div>
           <div class="section-body">
             <h2>Archive Index</h2>
-            <div class="notice notice-caution">
-              <div class="notice-title">Pre-Launch Archive &mdash; 0 Bulletins Published</div>
-              <p>
-                No signed announcements have been published yet. The initial identity and launch-schedule anchor
-                (<code>2027-01-06-identity.txt</code> + <code>2027-01-06-identity.txt.minisig2</code>) will appear here ahead of the
-                <strong>January 16, 2027</strong> mainnet target, followed by the Bitcoin genesis-seed block height notice.
-              </p>
-              <p class="mt-sm">
-                Each bulletin is published as a strict UTF-8 / LF plain-text file paired with its detached Minisign 2 SLH-DSA signature
-                signed via <code>scripts/sign_release.sh --announcement</code> or <code>Gram-Signer.ps1</code>.
-              </p>
-            </div>
+            <article class="announcement-row">
+              <div class="announcement-meta">
+                <span class="signed-flag">SLH-DSA Signed</span>
+                <span>2027-01-01</span>
+                <span>1182 B (UTF-8 / LF)</span>
+                <span>SHA-256 3069f405d4829d54&hellip;06898ff4df0c</span>
+              </div>
+              <h3><a href="2027-01-01-identity.txt">Public Repository, Website Launch &amp; Official Release Key</a></h3>
+              <p class="mt-sm">The Gram source repository and https://gram.maximgil.com/ are now public ahead of our January 16, 2027 fair-launch mainnet target.</p>
+              <div class="key-actions">
+                <a class="btn btn-primary btn-sm" href="2027-01-01-identity.txt">Read 2027-01-01-identity.txt</a>
+                <a class="text-link" href="2027-01-01-identity.txt.minisig2">Download .minisig2</a>
+              </div>
+              <div class="code-block mt-md">
+                <div class="code-header">
+                  <span>bash &middot; verify 2027-01-01-identity.txt</span>
+                  <button type="button" class="copy-btn">Copy</button>
+                </div>
+                <pre><code>curl -fsSLO https://gram.maximgil.com/announcements/2027-01-01-identity.txt
+curl -fsSLO https://gram.maximgil.com/announcements/2027-01-01-identity.txt.minisig2
+minisign -Vm 2027-01-01-identity.txt -x 2027-01-01-identity.txt.minisig2 \
+  -P "<!-- GRAM_RELEASE_PUBKEY_START -->U0wo7pUMkYJt5HGxFUPDgS/ASQUHGduCbNvkqJjVGRFb9LQWI5Zu4Qxh<!-- GRAM_RELEASE_PUBKEY_END -->"</code></pre>
+              </div>
+            </article>
           </div>
         </div>
       </section>

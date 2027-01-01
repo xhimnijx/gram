@@ -55,14 +55,34 @@ def extract_title_and_excerpt(text: str, filename: str) -> tuple[str, str]:
     non_empty = [line.strip() for line in text.split("\n") if line.strip()]
     if not non_empty:
         return filename, ""
-    raw_title = non_empty[0]
-    for prefix in ("Subject:", "Title:", "# ", "## "):
-        if raw_title.startswith(prefix):
-            raw_title = raw_title[len(prefix):].strip()
+
+    header_prefixes = ("Subject:", "Title:")
+    meta_prefixes = ("Date:", "From:", "Author:", "Subject:", "Title:", "---", "===")
+
+    raw_title = ""
+    title_idx = -1
+    for idx, line in enumerate(non_empty[:6]):
+        for prefix in header_prefixes:
+            if line.startswith(prefix):
+                raw_title = line[len(prefix):].strip()
+                title_idx = idx
+                break
+        if raw_title:
             break
+
+    if not raw_title:
+        raw_title = non_empty[0]
+        title_idx = 0
+        for prefix in ("# ", "## "):
+            if raw_title.startswith(prefix):
+                raw_title = raw_title[len(prefix):].strip()
+                break
+
     excerpt = ""
-    for line in non_empty[1:]:
-        if line.startswith(("Date:", "From:", "Author:", "---", "===")):
+    for idx, line in enumerate(non_empty):
+        if idx <= title_idx:
+            continue
+        if line.startswith(meta_prefixes):
             continue
         excerpt = line
         break
@@ -125,7 +145,7 @@ def render_html(entries: list[dict[str, str]], pubkey: str, is_placeholder: bool
               <div class="notice-title">Pre-Launch Archive &mdash; 0 Bulletins Published</div>
               <p>
                 No signed announcements have been published yet. The initial identity and launch-schedule anchor
-                (<code>2027-01-06-identity.txt</code> + <code>2027-01-06-identity.txt.minisig2</code>) will appear here ahead of the
+                (<code>2027-01-01-identity.txt</code> + <code>2027-01-01-identity.txt.minisig2</code>) will appear here ahead of the
                 <strong>January 16, 2027</strong> mainnet target, followed by the Bitcoin genesis-seed block height notice.
               </p>
               <p class="mt-sm">
@@ -325,9 +345,9 @@ def render_html(entries: list[dict[str, str]], pubkey: str, is_placeholder: bool
                 <span>bash &middot; verify any bulletin</span>
                 <button type="button" class="copy-btn">Copy</button>
               </div>
-              <pre><code>curl -fsSLO https://gram.maximgil.com/announcements/2027-01-06-identity.txt
-curl -fsSLO https://gram.maximgil.com/announcements/2027-01-06-identity.txt.minisig2
-minisign -Vm 2027-01-06-identity.txt -x 2027-01-06-identity.txt.minisig2 \\
+              <pre><code>curl -fsSLO https://gram.maximgil.com/announcements/2027-01-01-identity.txt
+curl -fsSLO https://gram.maximgil.com/announcements/2027-01-01-identity.txt.minisig2
+minisign -Vm 2027-01-01-identity.txt -x 2027-01-01-identity.txt.minisig2 \\
   -P "<!-- GRAM_RELEASE_PUBKEY_START -->{esc_pub}<!-- GRAM_RELEASE_PUBKEY_END -->"</code></pre>
             </div>
           </div>

@@ -1,0 +1,25 @@
+GRAM OFFICIAL ANNOUNCEMENT
+Date: 2027-01-01 (UTC)
+Title: Public Repository, Website Launch & Official Release Key
+
+The Gram source repository and https://gram.maximgil.com/ are now public ahead of our January 16, 2027 fair-launch mainnet target.
+
+1. Official Identity & Channels
+- Website: https://gram.maximgil.com/
+- GitHub: https://github.com/xhimnijx/gram
+- Signed Announcements: https://gram.maximgil.com/announcements/
+
+2. Official Release Signing Key (Minisign 2 / SLH-DSA-SHA2-128s)
+- Key ID: E46D82910C95EE28
+- Public Key: U0wo7pUMkYJt5HGxFUPDgS/ASQUHGduCbNvkqJjVGRFb9LQWI5Zu4Qxh
+- Mirrors:
+  * https://gram.maximgil.com/.well-known/gram-release-key.txt
+  * https://gram.maximgil.com/keys/gram-release-minisign2.pub
+  * DNS TXT: _gram-release-key.gram.maximgil.com
+
+3. Fair-Launch Guarantee
+- 0% premine, 0% ICO, 0% dev tax.
+- Mainnet genesis will be anchored to an unpredictable future Bitcoin block hash announced ahead of January 16, 2027. Any chain launched before that announcement is not Gram mainnet.
+
+Verify this bulletin with:
+  minisign -Vm 2027-01-01-identity.txt -x 2027-01-01-identity.txt.minisig2 -P "U0wo7pUMkYJt5HGxFUPDgS/ASQUHGduCbNvkqJjVGRFb9LQWI5Zu4Qxh"
